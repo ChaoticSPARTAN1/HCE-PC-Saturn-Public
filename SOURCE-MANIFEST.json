@@ -4,8 +4,8 @@
     "sha256": "40bf23b2573b4c21740017a36d9701b2acfd2b06551a69bbd7d68e96a12a2286"
   },
   "INSTALLER-SETUP.md": {
-    "bytes": 2831,
-    "sha256": "e265d15450102022639a483acdad5c5f55f6a1829a4875144d6bf6f81bae638d"
+    "bytes": 2897,
+    "sha256": "7aa3254032d0487b2ce2cd02b3cb69f2ce50e5a5c7d279e5a5c3aa5e46cf4ebe"
   },
   "INSTALLER.cmd": {
     "bytes": 189,
@@ -14,6 +14,10 @@
   "NOTICES.md": {
     "bytes": 1357,
     "sha256": "d3c383fdd846a86e185b4bda4d6f256abcae72d6b71646032de64e8f6c74147c"
+  },
+  "README.md": {
+    "bytes": 306,
+    "sha256": "f30468b2cd3a2ce5e4c11edf35ee8aee2f9405867f4798609fb67395af2ed135"
   },
   "include/hc/actor_color_sprite.h": {
     "bytes": 959,

@@ -1,5 +1,7 @@
 # Build a local Saturn disc
 
+**Proof-of-concept build.** Community contributions are welcome.
+
 Run these steps from the checkout on Windows x64. The installer uses Python with Tk, Git, two Python packages, and locally verified build tools. [Publisher and third-party notices](NOTICES.md)
 
 ## Set up Windows dependencies
