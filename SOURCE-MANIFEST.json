@@ -1,0 +1,942 @@
+{
+  "INSTALLER.cmd": {
+    "bytes": 83,
+    "sha256": "6cc57b6bd10dde80f60fe9bc0496900f1381868e2d6f1a0f6602f4576cafdbb2"
+  },
+  "NOTICES.md": {
+    "bytes": 1357,
+    "sha256": "d3c383fdd846a86e185b4bda4d6f256abcae72d6b71646032de64e8f6c74147c"
+  },
+  "include/hc/actor_color_sprite.h": {
+    "bytes": 959,
+    "sha256": "f12ddf4af9f0156a0c4878f4092288572c145b29e3bfe41aa08b3cd541b8bb3f"
+  },
+  "include/hc/assets.h": {
+    "bytes": 923,
+    "sha256": "4180665f4c3a3005b2603a36612c25538e00498c0dbfee72bc1b5cc0401232a5"
+  },
+  "include/hc/audio.h": {
+    "bytes": 832,
+    "sha256": "82c8ea46d962a19d0a41a9975fa6a53c1f7b3fbde5a9dfa37d4f61155abf926c"
+  },
+  "include/hc/audio_pcm.h": {
+    "bytes": 818,
+    "sha256": "5d484280b30ce2df6630916e2070caba455ba677b0dfaf043a9b6f2a030212c7"
+  },
+  "include/hc/collision.h": {
+    "bytes": 1695,
+    "sha256": "f5e38df81a8ce897eae7ffc569afbc2ffa27315032f079427237a646b29d0309"
+  },
+  "include/hc/collision_loader.h": {
+    "bytes": 2061,
+    "sha256": "cbafe239c63167acdf488ea5149fad1fda14b6719cc9f77bbc2b05208d806f94"
+  },
+  "include/hc/collision_materials.h": {
+    "bytes": 1157,
+    "sha256": "8019c54cde52aefafce10438c629f7366d3c23ed04b869af373fc1622589dcdc"
+  },
+  "include/hc/collision_sweep.h": {
+    "bytes": 2321,
+    "sha256": "b445cba7591777a13b1d281476f64150b4d8a403a11973c27b77c5a1f09502e2"
+  },
+  "include/hc/core.h": {
+    "bytes": 3275,
+    "sha256": "9331e644bb1a60dfd7c7dfc24279a55b76c1bebf407f11c63b0d8bd2d2f8a5e5"
+  },
+  "include/hc/effect_blend.h": {
+    "bytes": 2523,
+    "sha256": "8cd93a0efe4a32d505ceac00bd8595ee19aaedc6facb6dcba5bb6969dcbcb243"
+  },
+  "include/hc/fp_sprite.h": {
+    "bytes": 2422,
+    "sha256": "b7ec6afe9c637e90d2f78b110b2646e285b9f289ac6231507d2af8616ce86f58"
+  },
+  "include/hc/game_sfx.h": {
+    "bytes": 2533,
+    "sha256": "15627ffbebe08bdea104a3205a25dfd00d1ca1bf282fafcf3b3f402a911b2f98"
+  },
+  "include/hc/grenade_vfx.h": {
+    "bytes": 1707,
+    "sha256": "02c624274ac7dee3f50a1ed8519010fb7c0a7e835d14b658b0eca687a3d7bf8f"
+  },
+  "include/hc/input.h": {
+    "bytes": 6486,
+    "sha256": "8ba2ff71c93dbfcdfc47dee8fee3a544b88c420949927071fe7d1d6b74cf0cca"
+  },
+  "include/hc/input_calibration.h": {
+    "bytes": 3581,
+    "sha256": "7f5ded24c6765950b44614e590a402a570ebfe72695b0bcab9d74b4cdc81736e"
+  },
+  "include/hc/input_capture.h": {
+    "bytes": 2308,
+    "sha256": "35037d1322e3071b99c4a469f6cc254458150e1eb2ca1348bbf83771d2cda56d"
+  },
+  "include/hc/map_bank.h": {
+    "bytes": 7244,
+    "sha256": "b3fd04c6c4c33652ddb2d48864da3e5e5c1149f980e3e136fa9aedfb9389b46b"
+  },
+  "include/hc/match_voice.h": {
+    "bytes": 1260,
+    "sha256": "5eb4deb2e1849ce3662391b25fa777b06118aec23f9e79dfcff93ece9ace1564"
+  },
+  "include/hc/menu.h": {
+    "bytes": 2881,
+    "sha256": "3afd18aa190771db03a80dd3783bac3903f142e388b27914b568f7c31ede4ff1"
+  },
+  "include/hc/platform.h": {
+    "bytes": 917,
+    "sha256": "153a3053a3a31728bdf2a38ed35a32c0eba1cd81c4efbf1b6372c223988119b8"
+  },
+  "include/hc/pose.h": {
+    "bytes": 1075,
+    "sha256": "adccd36ab59ae91caab1e119beed5ea32cc9b31daf86d856d46d79432d04e25f"
+  },
+  "include/hc/pose_direction.h": {
+    "bytes": 786,
+    "sha256": "e02cec78e3cdd2b5da35533e7910da2cd0a176bdcfd1f888bcfe801836e3071c"
+  },
+  "include/hc/profiling.h": {
+    "bytes": 1591,
+    "sha256": "259ba0ace76143a847af4a8e269fd9511e6ca3c6906e1350f583a10b4ac05cdb"
+  },
+  "include/hc/render.h": {
+    "bytes": 1525,
+    "sha256": "22da051e8877fd6355243a06d4370f32c33630d99580313b06eb1890fdf786b1"
+  },
+  "include/hc/render_patch_bank.h": {
+    "bytes": 1365,
+    "sha256": "e3692ec259ff27271b30d5bcecf5c8cce11b5dc0c6b117f11dafc030d1b2d1c0"
+  },
+  "include/hc/session.h": {
+    "bytes": 2045,
+    "sha256": "832a6a6726c5c5013b0adbfbcfe84d4b0a6c4f758ca9f958b47df5f991d166cd"
+  },
+  "include/hc/sim.h": {
+    "bytes": 12695,
+    "sha256": "d3cb061728819839bf944be855e7e19664cef0e3a837994951bfc1f3ac96dcfe"
+  },
+  "include/hc/storage.h": {
+    "bytes": 866,
+    "sha256": "548d7262134bdb6713ddf67a9fff3cd79c17a260bd5a4069393b6559eedca805"
+  },
+  "include/hc/timing.h": {
+    "bytes": 1203,
+    "sha256": "b22d8da4764e42685c4b7e0401c518a8eef036dbc0c5e19956e6eecf78804e85"
+  },
+  "include/hc/ui.h": {
+    "bytes": 2294,
+    "sha256": "add351276645477d0abc1ed687427a202106fad0e188009fc54cc4c4c5d0cad5"
+  },
+  "include/hc/vehicle_motion.h": {
+    "bytes": 1067,
+    "sha256": "7a6fca38a957f85cd38af84a5497b007e3864626d0b3b6eca2e51bfc2043424b"
+  },
+  "include/hc/visibility.h": {
+    "bytes": 2026,
+    "sha256": "17020519f19c57d02454912f24708d5d023fd9c819f65bbf307f27ab8acbecee"
+  },
+  "include/hc/weapon_vent.h": {
+    "bytes": 814,
+    "sha256": "7c36ac2f00705ac265b7a7bc102d17f65ae20927621e66e43b25542bb56b8f42"
+  },
+  "include/hc/world.h": {
+    "bytes": 1083,
+    "sha256": "e6ff38679887f03db6ef72bee92b4f6b7864e918e4d9a69dbaf0367921a9bf20"
+  },
+  "installer/__init__.py": {
+    "bytes": 75,
+    "sha256": "22f31a2b4583be6cf674b1245caae16815263b4c451ccaa567010ef79d208111"
+  },
+  "installer/__main__.py": {
+    "bytes": 2627,
+    "sha256": "6f6f9d6219b0c65d9fdbc6452fb27324d3cc3b45163c134876d84f21f5087644"
+  },
+  "installer/audio_decode.py": {
+    "bytes": 11117,
+    "sha256": "9372f69f179c73e032de56c54f14476167370dc017e276e42688490b6bc5e173"
+  },
+  "installer/build_disc.py": {
+    "bytes": 5922,
+    "sha256": "5de7d159b0a2c7b6729e8eca9188bb78f0099c36781636b8c93e7ef6f972172d"
+  },
+  "installer/build_sources.py": {
+    "bytes": 9701,
+    "sha256": "55d80ca9abf7d114006292f8ba959c48a50f03f41af4a57e176cb3523a7331d3"
+  },
+  "installer/cache_reader.py": {
+    "bytes": 15169,
+    "sha256": "c8243fedb3cde42881b9d9950c059b84047acf0913d0e2cc8c7e64e0a9e4ea7c"
+  },
+  "installer/collision_features.py": {
+    "bytes": 3907,
+    "sha256": "530815d8014603d8d3fa93f6dceaeff117ed387e6ad4a7600d6ec9688f6dcf8c"
+  },
+  "installer/collision_materials.py": {
+    "bytes": 8080,
+    "sha256": "433845da1b477789c946ddaab435449f6684de0abac5d0195546c7b19d2940bf"
+  },
+  "installer/collision_pack.py": {
+    "bytes": 7272,
+    "sha256": "d068a530a01a45b097167f3078ea6ab7ddb3c610346a3bd4545a6683ee5046a2"
+  },
+  "installer/dependencies.py": {
+    "bytes": 7232,
+    "sha256": "09ee391fd2a0ea5965025a138c7ce7ff17fcb84fddb34a30e1f3e1cb96301276"
+  },
+  "installer/disc_image.py": {
+    "bytes": 9949,
+    "sha256": "a0b72f0d761a8f82756cb3129dcd22171d38df567a22b334acf0dbb472032377"
+  },
+  "installer/environment_materials.py": {
+    "bytes": 14569,
+    "sha256": "df8a86352e18540b0efc0e39a295cc42354c4d5765c2bdab808c9e847a2f06d0"
+  },
+  "installer/game_data.py": {
+    "bytes": 11934,
+    "sha256": "e18fc5c0af834292cc6c74c6ebaed7b11f036ebbeb91da35904aa07ea62af816"
+  },
+  "installer/gameplay_actor_colors.py": {
+    "bytes": 9140,
+    "sha256": "88be8738564977b075718a0a1fb1ef67c240d9c8a80b2352da8c1046e0145844"
+  },
+  "installer/gameplay_ammo_hud.py": {
+    "bytes": 7485,
+    "sha256": "882733a5c710a132160d29bf1e977c7063510f04574332990f5820e55309f6e1"
+  },
+  "installer/gameplay_ctf_flags.py": {
+    "bytes": 11498,
+    "sha256": "6f8c5e6ea9a0ea43875858f0e2cfe9c4a96a8aa0af51d3de6b3fbc148bfad0a8"
+  },
+  "installer/gameplay_effects.py": {
+    "bytes": 33868,
+    "sha256": "437f73c973d6a193a7bb5cad564b36be9761d02baf1790aa218f4d0010875bb7"
+  },
+  "installer/gameplay_muzzle.py": {
+    "bytes": 13567,
+    "sha256": "22b96ad780ebc320c9fdb992fca964cfcc36e83814282d05e770c0e4facc4a3b"
+  },
+  "installer/gameplay_plasma_vent.py": {
+    "bytes": 13703,
+    "sha256": "fd0d19f8b26a275e9ea5f477d55560723d738b5d4b7d3cda40b30bc16b4d8ef1"
+  },
+  "installer/gameplay_player_hud.py": {
+    "bytes": 20699,
+    "sha256": "7b07ab80dbbaa5d42a944e96951a46356084c0af673b2e702601950529f14d20"
+  },
+  "installer/gameplay_reticles.py": {
+    "bytes": 10911,
+    "sha256": "44a08d448cd97e878254cbf15f5b438e9a3b3fa0c297fc4fde913df531d963dd"
+  },
+  "installer/gameplay_rifle_display.py": {
+    "bytes": 10247,
+    "sha256": "d763afb3cd739bc1f901ae79929a41cd87c519827141d5131ff5d3901d7bb86d"
+  },
+  "installer/gameplay_runtime.py": {
+    "bytes": 68471,
+    "sha256": "c5e484d2243a4c89b31fe1ceece0dc16bad73537410d961f1551e58a36c8d0fa"
+  },
+  "installer/gameplay_runtime_audio.py": {
+    "bytes": 24524,
+    "sha256": "ec9edcc1b2ba4801b843d717d036b31484865e54a58d22699045e1c236552d91"
+  },
+  "installer/gameplay_runtime_sprites.py": {
+    "bytes": 33388,
+    "sha256": "a641221a928a1fc59bd96067daa3ba68dd949e7cab25bda7bb8e149d7e8915b2"
+  },
+  "installer/gameplay_vehicle_sources.py": {
+    "bytes": 11672,
+    "sha256": "d8513e8ee891d3d228e4b565a2b1fd87c026323816d9ef98ac6f551a1f21ad47"
+  },
+  "installer/gameplay_weapon_icons.py": {
+    "bytes": 6171,
+    "sha256": "f4f514dfca641c82105324042f0699e5ad4cefd86308720b689054ef9f81d35e"
+  },
+  "installer/gui.py": {
+    "bytes": 24437,
+    "sha256": "0ad6de72993a329c6b71fdbd4f602f53d957a8bc68d06cff0f38da2a8432735f"
+  },
+  "installer/identify.py": {
+    "bytes": 4582,
+    "sha256": "bb941c7cc64b78c3a92b3dea63bf227a7fa1da82910aef5265f62a78487f0c3a"
+  },
+  "installer/map_runtime.py": {
+    "bytes": 31461,
+    "sha256": "8b0220f02060f2d1f136d8e3e41b1a8cdf3a537b473806624e8978c86e63a717"
+  },
+  "installer/map_runtime_ladders.py": {
+    "bytes": 2311,
+    "sha256": "2b2602203d50d1ecf22a14a92be33e3317e9f9d45128e9a1e28d426409b50f5b"
+  },
+  "installer/map_runtime_placements.py": {
+    "bytes": 10488,
+    "sha256": "9d9c97d0898bf9b87ea2aaf559f1f79de7bd0f2b85121943ced7d930e45ac9b7"
+  },
+  "installer/map_runtime_vehicle.py": {
+    "bytes": 7283,
+    "sha256": "4e320529c4aac22468f1280645d32a424d19214ae56080537a702e48a9e01608"
+  },
+  "installer/menu_runtime.py": {
+    "bytes": 25606,
+    "sha256": "262e3eec6f937923a323cf4d30ec2abe9e9b2bdb04d844ff3f36b6da214fbad7"
+  },
+  "installer/menu_runtime_mapcards.py": {
+    "bytes": 11619,
+    "sha256": "0b4790318cb3fcd28b294c233d69c66dfcf15c485008c703a75e38df4e189d95"
+  },
+  "installer/menu_runtime_vehicle.py": {
+    "bytes": 2604,
+    "sha256": "455581149f005c00530124295223abdf192b539f2a663f2c57c4890c577006fa"
+  },
+  "installer/menu_title_scene.py": {
+    "bytes": 11927,
+    "sha256": "9ca8dbbe2f41a37fc455e21543e9dcffa21280262ac5aff7429cf0c2f040d1b3"
+  },
+  "installer/multiplayer_audio.py": {
+    "bytes": 12374,
+    "sha256": "1a9548b6d9f3154ea74a36cf3a501d385778d652c907573bce6ac6d80226961d"
+  },
+  "installer/ogg_frames.py": {
+    "bytes": 2959,
+    "sha256": "02fd09435f054f31cdf002549aa3c4d3cce636feb66beae20b19ba5db049e989"
+  },
+  "installer/pc_cache_reader.py": {
+    "bytes": 3073,
+    "sha256": "25143783beeb5be257cd42d2d36f76ac0133cea7c2bcf3b78519d10a55addf35"
+  },
+  "installer/pipeline.py": {
+    "bytes": 2513,
+    "sha256": "5a4c6177a548bb0b0ed63df2b03ae9db18cfdbfca8c265ee5b7ab69e7cbb93aa"
+  },
+  "installer/plasma_meter_runtime.py": {
+    "bytes": 6880,
+    "sha256": "4f72ceb7b6f8eca7fcfbfaa6607994e2a3a052488db715a91024de3514e79fb6"
+  },
+  "installer/provenance.py": {
+    "bytes": 4216,
+    "sha256": "2ceb69c46a2bb78ded2deb7890467205d662223fe5dfd8e225e4aea28ae52a91"
+  },
+  "installer/render_runtime.py": {
+    "bytes": 30124,
+    "sha256": "64cb2f782cd7e20438bf2856c981018d1bf13115dfa9c9c17b1c65ea2f8cbd9b"
+  },
+  "installer/saturn_winding.py": {
+    "bytes": 1022,
+    "sha256": "61c7fe9f7b8453f25f30b451241273bee5caa1a9487e0e67dea74fb97f45cd0b"
+  },
+  "installer/scsp_pcm.py": {
+    "bytes": 1134,
+    "sha256": "4737b5637d8ddb51a8603aa082c139b4abb99da53c83ec74501f896a31781df9"
+  },
+  "installer/source_actor_materials.py": {
+    "bytes": 10399,
+    "sha256": "1649944df1546e0947d9cc9e36a2ccb7d7718a5c1c5eddd9ee65e4cbde5a1357"
+  },
+  "installer/source_animations.py": {
+    "bytes": 26639,
+    "sha256": "9ae4c22251cf7a3a7dd87ca4140dbbdebcf7b0cc4b96d08136c7ce76cb63bec2"
+  },
+  "installer/source_audio.py": {
+    "bytes": 17391,
+    "sha256": "5de9c98bd27ae0a408766c1c3264a3c695ae349df00c868ecb952165d4dbe09a"
+  },
+  "installer/source_bitmaps.py": {
+    "bytes": 13518,
+    "sha256": "3c5d1d09f87d35b35544e8afa9ef548ba396d5e41c8656bba9fab5cd60be5f17"
+  },
+  "installer/source_catalog.py": {
+    "bytes": 6442,
+    "sha256": "0c7c4f1d888c72589888493a9708c2d57d7dd3574f4c2fa1e25f635b1faf3ddc"
+  },
+  "installer/source_collision.py": {
+    "bytes": 7603,
+    "sha256": "325242f5a6668e3909d0b89cd2dd2aab17b7599b45a8e0a6f020bcff42b0d87f"
+  },
+  "installer/source_diagnostic.py": {
+    "bytes": 12298,
+    "sha256": "41069f4d5e60d084efc073a4b1a66f91990bf8bd9ba41874aff3db2c9492c99e"
+  },
+  "installer/source_directions.py": {
+    "bytes": 2266,
+    "sha256": "7c5fecc451f458ec3cf6b5283f1242c46554f1ec4dcf38c88f40480abce5196c"
+  },
+  "installer/source_frustum.py": {
+    "bytes": 17499,
+    "sha256": "2c224bcded135d426192f131318ea7d8fbca974350b4fc7f316f8a372e81da56"
+  },
+  "installer/source_models.py": {
+    "bytes": 26312,
+    "sha256": "f4a620e7174523644600540e96ec2912457255783761aa04c4465bc7b08ccd9e"
+  },
+  "installer/source_pack.py": {
+    "bytes": 22880,
+    "sha256": "d9fbcd47d6bc7a6e373c57c23ebdd6886ef59a6bccc086324ea302d35e25e950"
+  },
+  "installer/source_pc_bitmaps.py": {
+    "bytes": 12682,
+    "sha256": "0a1aba6585685b2df5b614e1cf18531650982dcd3d3b71d11cb285bb9aa33e0a"
+  },
+  "installer/source_pc_pack.py": {
+    "bytes": 12228,
+    "sha256": "2738066846beb10ed3c036340764d86493bcb31c21d1165e9fe1df26926f6d0a"
+  },
+  "installer/source_pc_world.py": {
+    "bytes": 8965,
+    "sha256": "6fd86fff61a9a4a938cfd795837432cc5d30e2f507108d479a2cb0e7eeadc8a8"
+  },
+  "installer/source_pose.py": {
+    "bytes": 5978,
+    "sha256": "accfa0a8c9355c06176885fb2d0e09d0c609d9d8cb039548335d8f2f41b5cd7f"
+  },
+  "installer/source_projection.py": {
+    "bytes": 9383,
+    "sha256": "204ca8b27d4dea13c7e3979a36daff2cc941e64eb3757ec73ca8eeabdf3dfc22"
+  },
+  "installer/source_residency.py": {
+    "bytes": 12685,
+    "sha256": "03df552c6d867fb0c828d9f7a2d0cbea3308cbb4a02112de675bf57d632225d0"
+  },
+  "installer/source_rules.py": {
+    "bytes": 7842,
+    "sha256": "c2b1977fc9f12bb1ad45245697b16b55627d100b147ae4395d50a04f8375e945"
+  },
+  "installer/source_surface_cache.py": {
+    "bytes": 11245,
+    "sha256": "78a59bef27c59c3be7bdcc4ebfd75513b23bc3780d8f886b5fb447d8071d84e5"
+  },
+  "installer/source_target_visibility.py": {
+    "bytes": 10978,
+    "sha256": "de04768f1ea5253136267a52a883c8cf90f213add28e88d6414592f9e6309039"
+  },
+  "installer/source_ui_assets.py": {
+    "bytes": 5867,
+    "sha256": "e691a04ac1be594737290bef0aaa16b02ddea0914aa4f5fc173e88c8561fb2bd"
+  },
+  "installer/source_visibility.py": {
+    "bytes": 31275,
+    "sha256": "31598dc9739598a7154d46aa152ac8fc135f1be4fb29d8325e6024f610df3711"
+  },
+  "installer/source_world.py": {
+    "bytes": 17073,
+    "sha256": "5d25c1ecb28823c3cd3564f41f059aafc0ac37bb2d14cc2031237a48500aa2f0"
+  },
+  "installer/space_theme.py": {
+    "bytes": 6417,
+    "sha256": "921850d5103a2a92a92dc35d59bd38c40e0bfa163f56d1f5d24f28e87e556b3f"
+  },
+  "installer/viewmodel_reservation.py": {
+    "bytes": 6870,
+    "sha256": "bcb76f7604fd0fa89dd29bea3e1157cc77072fe01ae0f10f14657248b21e6277"
+  },
+  "installer/weapon_impact_runtime.py": {
+    "bytes": 9823,
+    "sha256": "33d09cddd50b010fb65b482432402ebaf6ff8794b26098c56d000c03a554ca82"
+  },
+  "installer/xiso.py": {
+    "bytes": 13908,
+    "sha256": "1084474987ad91244739da3330d8bc53c9e27f77ba6c818f32191f52a8a8292c"
+  },
+  "src/actor_color_sprite.c": {
+    "bytes": 3196,
+    "sha256": "d8a77514e4ea370f53c19797723055fa623facbd49b6eb85cc31b3bb2ab31818"
+  },
+  "src/assets.c": {
+    "bytes": 1827,
+    "sha256": "9f647657e10ced023edae6a988d5edc4216bf77d357913f96eca40f0deefbdcd"
+  },
+  "src/audio.c": {
+    "bytes": 1586,
+    "sha256": "26be901e5a48053e9592b68e24781c74f41c741398c037c1d82d5f2c68b68859"
+  },
+  "src/audio_pcm.c": {
+    "bytes": 1429,
+    "sha256": "435596b1e079c49ea4a882267fa5f7496ef47bf95fb04b48c455f86794062daa"
+  },
+  "src/collision.c": {
+    "bytes": 2828,
+    "sha256": "e163b5624d0f2dd196e2cfc85c7f096ef49a190d2dac829069173dfaa38aa61c"
+  },
+  "src/collision_loader.c": {
+    "bytes": 10202,
+    "sha256": "3b14e2d4de5abf2a054715c1426170d6cab9221450a216a6b3e13aada4d970ad"
+  },
+  "src/collision_materials.c": {
+    "bytes": 11175,
+    "sha256": "18933bd6149e8faf07f634a3460239a88e5805a2328b75a3321b46eba4a984ce"
+  },
+  "src/collision_sweep.c": {
+    "bytes": 14082,
+    "sha256": "b6c937d171397fb9d3ee594410baaae3911fd8ceb8b7cd8c46f0a2431576cd23"
+  },
+  "src/collision_wire_impl.h": {
+    "bytes": 3454,
+    "sha256": "1740cbe3bcb73569393c9fa9ea900b4ace572249e035565882f3196bb5c7ea22"
+  },
+  "src/core.c": {
+    "bytes": 2333,
+    "sha256": "75a3fa9f608840a437881bf71f5b4308ebd5702cd58bd380f589e1ab4e2a0cf0"
+  },
+  "src/effect_blend.c": {
+    "bytes": 11626,
+    "sha256": "2ef7334c32004b690fd37bcb443605dc572d03eb49657bd5b219a7a249fd180a"
+  },
+  "src/fp_sprite.c": {
+    "bytes": 10212,
+    "sha256": "0ab2c47b37c3f854e880e95c1e2f867919ae681f016666cfc282a85d729fa20f"
+  },
+  "src/game_sfx.c": {
+    "bytes": 8257,
+    "sha256": "0f5bea6daa98f0e73873d7dbb7db52527b7e27b4836d8f0c73c475e350add08d"
+  },
+  "src/grenade_vfx.c": {
+    "bytes": 5719,
+    "sha256": "281b1bee4cab28f1a10f64805eed8ec5c02357a8e6243dd2d3276140ae6c5b8d"
+  },
+  "src/input.c": {
+    "bytes": 21008,
+    "sha256": "676559bd203325ef3f1781cb8f79a084e8b388909df0789136f58d393ea8fa01"
+  },
+  "src/input_calibration.c": {
+    "bytes": 13365,
+    "sha256": "30d2104adbf9db03651a4210ea13457a5e857a3c4475ab1f6448f9e3c035ed81"
+  },
+  "src/input_capture.c": {
+    "bytes": 3884,
+    "sha256": "ca4d001ce2b67065ddf025aeaf89c825e2092f9e0324f59e0c8468e21bd2ab6f"
+  },
+  "src/map_bank.c": {
+    "bytes": 34331,
+    "sha256": "4bb72507139c539c1172a2513721d5e497f80a0c3d8d562c77b37cf28fd421ac"
+  },
+  "src/match_voice.c": {
+    "bytes": 3836,
+    "sha256": "1a064ddba9cebb18e18d7756ddb2668feeacd3a1feacbf8d305e304e9d4c4676"
+  },
+  "src/menu.c": {
+    "bytes": 27550,
+    "sha256": "54fddc0dcf219f5cd51a56dc61102c8af7b702ded1ea6d46956b25095612817c"
+  },
+  "src/platform.c": {
+    "bytes": 1775,
+    "sha256": "49b60e5b1cf21f68a4a0b2bcfc3407f4736a931dca817cc21a733fbe25f21ed9"
+  },
+  "src/pose.c": {
+    "bytes": 2593,
+    "sha256": "c7c27062b4d61a02001514cb7c24c0c1d2fcffcd05099ccaee822a2356604d2c"
+  },
+  "src/pose_direction.c": {
+    "bytes": 1896,
+    "sha256": "b23253263e501fe1da74d70b892999039f547972fa4cbffe44c0566685069378"
+  },
+  "src/profiling.c": {
+    "bytes": 3460,
+    "sha256": "7c9001fc50ee35645db43303807c1b828eeaee18bbcdcd7977ff0e81f0f4d836"
+  },
+  "src/registry.c": {
+    "bytes": 2185,
+    "sha256": "6ae8a5686a5a6336b1b660182b22366858888b0ff34ba964fef70499d161cc71"
+  },
+  "src/render.c": {
+    "bytes": 2551,
+    "sha256": "cce59b1037027de3587c633a6762d2a0e397f1723e6464508241976a70ae9bfd"
+  },
+  "src/render_patch_bank.c": {
+    "bytes": 6479,
+    "sha256": "19baefc11c810111d48f7607b49a58392ad8a7a79559824afdba2a0913afaca8"
+  },
+  "src/session.c": {
+    "bytes": 10252,
+    "sha256": "daf1ead67cc4e11a96c2255c6c3bdad34da34f1503dd2a2e1bb6b2c2adabf6cd"
+  },
+  "src/sim.c": {
+    "bytes": 138052,
+    "sha256": "d0e6202a0bcd2a77b944c16783ff7f7768a62c60215f4681def076e142783e57"
+  },
+  "src/storage.c": {
+    "bytes": 1597,
+    "sha256": "732fdabb2ab234858c1c46d60d548afe9918abd76fe6b9febbbe0cfa62ae81a7"
+  },
+  "src/timing.c": {
+    "bytes": 2368,
+    "sha256": "fe3ad8981f93f7258677ec07ac13e728422321fefa596fcb8f93b7e3cfadfdc9"
+  },
+  "src/ui.c": {
+    "bytes": 2425,
+    "sha256": "c265429dc60770b53fbf607c4e72eb0c99478cba767b3e019e53872ae60ca4d1"
+  },
+  "src/vehicle_motion.c": {
+    "bytes": 5236,
+    "sha256": "a626a46125cc5be5b3ed18f1ad1da0b5ea7d5675b446214ed0cf585d645f7e09"
+  },
+  "src/visibility.c": {
+    "bytes": 9780,
+    "sha256": "5ccb77f379721b3090458d24399dbc6068b477aba47f03fa2c15d731027ce197"
+  },
+  "src/weapon_vent.c": {
+    "bytes": 1242,
+    "sha256": "aff6ce53d2163cd174e253e29620ca573a568af9270416cb4fb392d98352afaa"
+  },
+  "src/world.c": {
+    "bytes": 2258,
+    "sha256": "a9ccde63c8e4b4ed30d4c4127b467321257dcd35c7ac452c5d41ff6e0fd6f808"
+  },
+  "target/saturn/THIRD-PARTY-NOTICES.txt": {
+    "bytes": 42938,
+    "sha256": "b30be9e9191a6dbef3d6b2e9d2c5d8dc49cdadf3f9c34d64355e70b86ec48faa"
+  },
+  "target/saturn/actor_layer.c": {
+    "bytes": 8502,
+    "sha256": "f5b04089bd85f28a186fd92f03e4a597faa8c93296e3df2b2ba7f8d635d59878"
+  },
+  "target/saturn/actor_layer.h": {
+    "bytes": 712,
+    "sha256": "140af743e76b26d979f47f6330c032c732422270012b4714f88982c8bd0c06b9"
+  },
+  "target/saturn/actor_wireframe.c": {
+    "bytes": 4936,
+    "sha256": "7bf3ce90cc1130b3552734736a8b6be67368bac8bb62ec2a56cb05612c93053e"
+  },
+  "target/saturn/ammo_hud.c": {
+    "bytes": 5012,
+    "sha256": "00e5d71c16840b971505f2f7548c9aedd8451bb53c791f05e856f33af9551b9a"
+  },
+  "target/saturn/ammo_hud.h": {
+    "bytes": 738,
+    "sha256": "d05b6b33016454878c3ad7fa0a3c3ecf636261a648efa99b868698e9068dd04b"
+  },
+  "target/saturn/audio_diagnostic.c": {
+    "bytes": 1923,
+    "sha256": "0e2b5564cd978af98a1f71b9bf4692becfe64fac7d19b476a6756aeb05ade085"
+  },
+  "target/saturn/charge_audio.c": {
+    "bytes": 14981,
+    "sha256": "82bf0a5aee5045c666a9bd8ed1f77ee05b60fc300d121e2fee3ed5f5d11cb627"
+  },
+  "target/saturn/charge_audio.h": {
+    "bytes": 1505,
+    "sha256": "a038ef317ac62f4d5dff5de9f14143258f7de773da8be69fe98a54545cab1d8a"
+  },
+  "target/saturn/ctf_flag_layer.c": {
+    "bytes": 7252,
+    "sha256": "4c7379dead23074471849bca5c74c7ea84811878e9503b49eb704374cb458b5e"
+  },
+  "target/saturn/ctf_flag_layer.h": {
+    "bytes": 764,
+    "sha256": "c22c5d2663f13df63934e41e1730c142faec84d17a2644849f5586e7417d2262"
+  },
+  "target/saturn/disc_io.c": {
+    "bytes": 3506,
+    "sha256": "e1e052425fbd840b72dd01f86120a7a45ca393fb725e245bb14d9d082b86e031"
+  },
+  "target/saturn/disc_io.h": {
+    "bytes": 1145,
+    "sha256": "34676a052fe5155d90b7b2dad03383a01edde326ea9556a0543faf2072129d2d"
+  },
+  "target/saturn/game_input.c": {
+    "bytes": 8985,
+    "sha256": "b0d008c75f13a082bc13b831a733531cb506cb561db6a26c25e035c6ef30f93a"
+  },
+  "target/saturn/game_input.h": {
+    "bytes": 1750,
+    "sha256": "7d59790ea125d04a150ffc33ae5a8ae6322de9c4a333d8404e82d036a8a2a43e"
+  },
+  "target/saturn/game_runtime.c": {
+    "bytes": 12936,
+    "sha256": "87ceb907f10b10a5037a78e2aab405ecf33a533f59404efe06460893ddace7fe"
+  },
+  "target/saturn/game_runtime.h": {
+    "bytes": 3173,
+    "sha256": "d9f598a78b3c3af5e7187a5bfcd0b401037b14bdad1c836ecd693701ccd0cfc5"
+  },
+  "target/saturn/game_sfx_player.c": {
+    "bytes": 28566,
+    "sha256": "a88fcaee471c4107e65a4c8a2a2c666ed9d66960c0461603ef5ee2a9dfb938c0"
+  },
+  "target/saturn/game_sfx_player.h": {
+    "bytes": 4584,
+    "sha256": "9d56176b3dcc8afa5da478c72d846728a8c173fb8a2ad5d14c481f2ac8dbe9cf"
+  },
+  "target/saturn/input_action_bridge.c": {
+    "bytes": 5763,
+    "sha256": "fab59544b80fe912a30ac88b0a5cadfb5e45a46882c2af0fc15fd33cd62e65ff"
+  },
+  "target/saturn/input_action_bridge.h": {
+    "bytes": 1749,
+    "sha256": "d78839f8533879cb494be901422e8df7452b098fff44a3b4c9ee8ad44dde6ec6"
+  },
+  "target/saturn/input_proof.c": {
+    "bytes": 12072,
+    "sha256": "421187df63f949982cef19d35d0ebdb40ca931879a92dc94e31f274d915713f9"
+  },
+  "target/saturn/map_io_probe.c": {
+    "bytes": 82712,
+    "sha256": "d13c964993bc5177660d91554965ab9ce40204dbf752a16f7b9b75aab8296e23"
+  },
+  "target/saturn/map_render.c": {
+    "bytes": 38190,
+    "sha256": "def74adf747a8f2da03a69095ea3216cb895c8d873ecf12dc893e3e16944fd0a"
+  },
+  "target/saturn/map_render.h": {
+    "bytes": 3229,
+    "sha256": "fce669df88b44c6e70951e518e58c9b4b05eeeaa7683077a381f7b3006e92590"
+  },
+  "target/saturn/match_driver.c": {
+    "bytes": 5974,
+    "sha256": "f6a545090543a7f60cd828a0f19e87c6caf4a199f354e89bf3fa36309a5f30eb"
+  },
+  "target/saturn/match_driver.h": {
+    "bytes": 1489,
+    "sha256": "3f342c41d1f5da10690ce2b430447661443639bec9488f4e57b094165e61c2b1"
+  },
+  "target/saturn/match_voice_audio.c": {
+    "bytes": 16821,
+    "sha256": "9074ea546290aaf769bbd906b1f9527fe3faae2a58ad2a72a856bc99e8e929e8"
+  },
+  "target/saturn/match_voice_audio.h": {
+    "bytes": 2206,
+    "sha256": "603cc100c6d6b3c5f2b681b2b7d710ef55f12678e0504e7cb4332835dea14aec"
+  },
+  "target/saturn/menu_diagnostic.c": {
+    "bytes": 6718,
+    "sha256": "c8c4a4a2c96a8b4efff09b5c15ab4bb72647a5cf4335bd2ff13738116ae4c6de"
+  },
+  "target/saturn/menu_frontend.c": {
+    "bytes": 10291,
+    "sha256": "2acb0a89576896c17d3d5428d40fb7dee1c1ac35b3ca6c8bf0f4b150275aae3e"
+  },
+  "target/saturn/menu_frontend.h": {
+    "bytes": 1466,
+    "sha256": "e1c1ad2a13d695f18453fdd51768abfe72e6bfdccaf2646b3e5f02dfd0186dc3"
+  },
+  "target/saturn/menu_mapcards.c": {
+    "bytes": 3243,
+    "sha256": "d503f1bad6b9ee3dfa7bfd7560e9e4d4d60ac05fb77782faebda23385d7d3957"
+  },
+  "target/saturn/menu_mapcards.h": {
+    "bytes": 1065,
+    "sha256": "b13b9877bfdfb514f6c126fba0492b55903c6a655d579b6e80157573bdea6732"
+  },
+  "target/saturn/menu_retail_proof.c": {
+    "bytes": 11413,
+    "sha256": "0f983778c3d3615a6509575b36fae011d3598a4d28d02a13a84a6796fa7b92a3"
+  },
+  "target/saturn/menu_runtime.c": {
+    "bytes": 50397,
+    "sha256": "fec909a25e59a207dca0d68a05c14bf369db9ebc21ddae0612d1964f9c174703"
+  },
+  "target/saturn/menu_runtime.h": {
+    "bytes": 4904,
+    "sha256": "358a202ca9cba5741463a6535a7c4fbd48b36894d1a3357564f202b1fb6b00a6"
+  },
+  "target/saturn/muzzle_layer.c": {
+    "bytes": 7446,
+    "sha256": "3ebc686534965ec98dcdff8c3a49a9a3262f140eb5909cbeebc7f0d6981ed71e"
+  },
+  "target/saturn/muzzle_layer.h": {
+    "bytes": 625,
+    "sha256": "5b1eacbbcd1dd73815e21920050e03115b100a7a8539e3dec90890b2b2750fd5"
+  },
+  "target/saturn/pad_capture.c": {
+    "bytes": 3952,
+    "sha256": "7c883ced707c0c3e0421619a45952d0a5858ab15c5255ed9a7942c2178008ecf"
+  },
+  "target/saturn/pad_capture.h": {
+    "bytes": 830,
+    "sha256": "6c79c31460b6e20829a12e81122dbc6de5664cc32a1ca5b3987a022d2a5eae76"
+  },
+  "target/saturn/plasma_meter_layer.c": {
+    "bytes": 4516,
+    "sha256": "effeba442f0ac0edb30a2e54c6d8895c1ea34b31319973fae2adf78ba4650186"
+  },
+  "target/saturn/plasma_meter_layer.h": {
+    "bytes": 349,
+    "sha256": "9f6dcc6f5126f0ce7654e2fa4f31d6e1d064b848be589f37d714de03d3770236"
+  },
+  "target/saturn/plasma_vent_layer.c": {
+    "bytes": 6825,
+    "sha256": "fc208c90dccf8f740130bffbe46b917f987c3b33df2b9ae8ab98ee2c89e504d5"
+  },
+  "target/saturn/plasma_vent_layer.h": {
+    "bytes": 383,
+    "sha256": "7547cb41c9787fa221f5fe5cd5b429ea72303aba3f521de9b4cdfd3397603341"
+  },
+  "target/saturn/player_hud.c": {
+    "bytes": 41485,
+    "sha256": "f17c9892c35c314184caf48159ba509ef38f3c5fd98707757b2a19c908ffab2c"
+  },
+  "target/saturn/player_hud.h": {
+    "bytes": 1685,
+    "sha256": "ba1359fd7da0d3d7d271f34e2c652db38c5cfe016ba500c889151ea37a59f6d4"
+  },
+  "target/saturn/portal_probe.c": {
+    "bytes": 7519,
+    "sha256": "a7a4e8edd9919965697a7b56a30d77a16b7212f0d5eae2b41b79987539f11ddf"
+  },
+  "target/saturn/portal_visibility.c": {
+    "bytes": 16620,
+    "sha256": "6b7235d91ee1f94b346668a0b9b0633dc83d6beb0c63905e65b68732178bbbdf"
+  },
+  "target/saturn/portal_visibility.h": {
+    "bytes": 2758,
+    "sha256": "68b4da9ed5d357b176ddb9866f3d77eff89adcf6bece9924a6eb0ebdfc4dbd62"
+  },
+  "target/saturn/pose_direction_probe.c": {
+    "bytes": 2193,
+    "sha256": "c9bfa2691746575e2abc5b5fa33025e22178752c0eaddc11878e37257548383e"
+  },
+  "target/saturn/pose_probe.c": {
+    "bytes": 1837,
+    "sha256": "502c4bcc8aedcddf1f700cb2f99441d834bff4781e2b087ee8e09761bcbb8796"
+  },
+  "target/saturn/projection_probe.c": {
+    "bytes": 6236,
+    "sha256": "d84db6beddd0d7b4dd867de043a5069a97061da7cc8abbe82d9f558f6cf711a9"
+  },
+  "target/saturn/proof.c": {
+    "bytes": 2926,
+    "sha256": "1715a0cbd0a092a40a4530bd602f0db6373a234d6840b25ed399e7f4c278e7ff"
+  },
+  "target/saturn/render_patch_cache.c": {
+    "bytes": 16630,
+    "sha256": "6f0b4074994063dbf89566aeeefd7ea9978d0b1f06f4930a9ee989e3692a2746"
+  },
+  "target/saturn/render_patch_cache.h": {
+    "bytes": 2122,
+    "sha256": "7c553db4fc8a6d5fbf7d9eb20859dfd3f627d678532c7da94c1230a9e6233a9b"
+  },
+  "target/saturn/render_profile.c": {
+    "bytes": 2235,
+    "sha256": "5920be9748e0ba62cce899c7002ff4a4ec38a7faee954d380617f4a1dc16a1ef"
+  },
+  "target/saturn/render_profile.h": {
+    "bytes": 857,
+    "sha256": "0955a34a1d47e69ac84977ab9008747e08d0ed97c3ae0554bc403936bab1aeab"
+  },
+  "target/saturn/render_scene_probe.c": {
+    "bytes": 137973,
+    "sha256": "55152ad5ade092badf826d323415fce69c2a6c5d856c42a38dbcf5b34bf3ea55"
+  },
+  "target/saturn/reticle_layer.c": {
+    "bytes": 3220,
+    "sha256": "499a81ec9afbe308d42c5e8268d7254f2fece69bed2fbdd76568bc6df2c2e2fd"
+  },
+  "target/saturn/reticle_layer.h": {
+    "bytes": 527,
+    "sha256": "a325176e1f24105e99a5ebb75d5324c604d2d2816f7b0022e6680b54082f9a49"
+  },
+  "target/saturn/rifle_display.c": {
+    "bytes": 7683,
+    "sha256": "3a3394cf027cb2e325f89c135a8d5f0b4c1d4fcac1ac825f5ced64a76d9bf109"
+  },
+  "target/saturn/rifle_display.h": {
+    "bytes": 1196,
+    "sha256": "29fa8105405e9f5a6c6a45abeb496fce85ebc40bce63f72cb2a58ac5071a23db"
+  },
+  "target/saturn/runtime_map.c": {
+    "bytes": 12688,
+    "sha256": "2493cb11bfb124a0ce7d59c11f00b3f0dda32c65f6c51455aa2b9d8fc18dcca6"
+  },
+  "target/saturn/runtime_map.h": {
+    "bytes": 2749,
+    "sha256": "8c9804b9d0089a572f2c50ff4f8c23f6cb7e27704df0859495fe8c1f9d3eb01c"
+  },
+  "target/saturn/scene_order.c": {
+    "bytes": 2254,
+    "sha256": "351a67ade484c5736878f4219c52fd8c4f92d8c885730ec1b6c6ba041709a8b7"
+  },
+  "target/saturn/scene_order.h": {
+    "bytes": 561,
+    "sha256": "6a5b8ff077cef09bf37a19bc9a812d6dd1813a16c4c2aacb4e1a788d86a0b14d"
+  },
+  "target/saturn/scene_transaction.c": {
+    "bytes": 30333,
+    "sha256": "4047d26d397737514599f71264724fbe47b51b842227d3c60b84ce330ca1fae4"
+  },
+  "target/saturn/scene_transaction.h": {
+    "bytes": 3611,
+    "sha256": "da4f28020b0fc9381597fcd2ad786f7ac8aea841204de4b84d1452fd8ef35fdb"
+  },
+  "target/saturn/sound_layout.h": {
+    "bytes": 767,
+    "sha256": "3c2cfd32768647dfc924aed97c77e32010a79f3d82eef0cb82922e669f89f03e"
+  },
+  "target/saturn/source_camera_guard.c": {
+    "bytes": 6755,
+    "sha256": "774d7b66e0a503a0213b34f1dbb30c5ef721ef4e5cddcf8cb659acc37f6028a5"
+  },
+  "target/saturn/source_camera_guard.h": {
+    "bytes": 1798,
+    "sha256": "3e77446f2f2e08455c25bbbcae9594d3c5bb1dee779654f047932e8615184319"
+  },
+  "target/saturn/tracer_layer.c": {
+    "bytes": 11579,
+    "sha256": "45bffd2f45a3e7b2e7ccdddfcd5b71b30e2afb31f2b6ebc91513263002f2a81d"
+  },
+  "target/saturn/tracer_layer.h": {
+    "bytes": 401,
+    "sha256": "8062ac9d74ad3c146c1d97ae7c26eed1aef3a779d0c50da09452cf55700764ad"
+  },
+  "target/saturn/viewmodel_layer.c": {
+    "bytes": 26010,
+    "sha256": "8eee1090155e437cbd697c8f3d812a4386c3c3d72ee8cc72c4c70af519b56adc"
+  },
+  "target/saturn/viewmodel_layer.h": {
+    "bytes": 4255,
+    "sha256": "bc2b0122dfb8bda14be140d29e4e67a9664d32ff87ac7886cad7afcf7ca0fd8d"
+  },
+  "target/saturn/weapon_icons.c": {
+    "bytes": 3175,
+    "sha256": "bd29902fbc703e45e9f6cc5e9c2d4d2cac4321a8e03b99a84d66f5f02926dd34"
+  },
+  "target/saturn/weapon_icons.h": {
+    "bytes": 723,
+    "sha256": "8f840c9e65ab1a472461078bdd4af19e07873f0be560dff0a533f58abd0f18e2"
+  },
+  "target/saturn/weapon_impact_layer.c": {
+    "bytes": 5385,
+    "sha256": "97f9a7ce0de666a77254a9be309b04db673787210aaf962997abbc7f595f8c56"
+  },
+  "target/saturn/weapon_impact_layer.h": {
+    "bytes": 314,
+    "sha256": "082a87c2ca9275621a7f26e7c3ea0293711354c67c95e445921c2e6586b35660"
+  },
+  "target/saturn/world_clip.c": {
+    "bytes": 4219,
+    "sha256": "f9a7bf8d0fdcbd2108ab125c30ed25ed86e32aa4971d782662f50c3f437d8c97"
+  },
+  "target/saturn/world_clip.h": {
+    "bytes": 1024,
+    "sha256": "ec364946989277014932527e1ef975e1c0f5ad4835cceba148fd514b7bfd7866"
+  },
+  "target/saturn/world_clut.c": {
+    "bytes": 3981,
+    "sha256": "caae50e99de8bf723a62c01202704ca59f4dba81b8ea127e7588ec6497c4bbfa"
+  },
+  "target/saturn/world_interaction.c": {
+    "bytes": 8656,
+    "sha256": "12aab62706022c09d869548b9686993a0c3fc55844b6fbe02e2ba4b465d58145"
+  },
+  "target/saturn/world_navigation.c": {
+    "bytes": 10629,
+    "sha256": "e5b1830398020c5c4c2c9a184008266686e86eeb6d460d602561b8e29a815430"
+  },
+  "target/saturn/world_view.c": {
+    "bytes": 3835,
+    "sha256": "bdbdede4c424f75ab8bf9b317d50134b6fe0583dcd331de781e4df7fa4afff94"
+  },
+  "tools/build_saturn_proof.py": {
+    "bytes": 8821,
+    "sha256": "26bb5bb085108966687f70571019bb21c265d807b930f472185113ea4696744c"
+  },
+  "tools/build_saturn_render_scene.py": {
+    "bytes": 77780,
+    "sha256": "f0532697c7dee5ac9cee050225790d7f1c9526627d2e8889bab4cb9dd7443f71"
+  },
+  "tools/build_saturn_retail_menu.py": {
+    "bytes": 10280,
+    "sha256": "444fbae2c6f02e97bbeaafca50c010acaaaa1c324db14a30fd2751a1baa9ddbf"
+  },
+  "tools/deploy_sd.py": {
+    "bytes": 13354,
+    "sha256": "dfa9a483227bcc7a007fc2a59f4127838c9c0b5cd5ee84b49741c75ae77d2f5b"
+  }
+}

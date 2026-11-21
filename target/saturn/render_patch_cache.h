@@ -1,0 +1,47 @@
+#ifndef HC_SATURN_RENDER_PATCH_CACHE_H
+#define HC_SATURN_RENDER_PATCH_CACHE_H
+
+#include "hc/render_patch_bank.h"
+#include "map_render.h"
+#include "scene_transaction.h"
+
+typedef struct {
+    const HcRenderPatchBank *bank;
+    HcSaturnMapRead read;
+    void *read_context;
+    uint8_t *sector, *needed;
+    uint16_t *patch_slot, *slot_patch;
+    uint32_t slots, cursor, sector_offset, vram_offset;
+    uint32_t uploads, sector_reads, evictions;
+#ifdef HC_RENDER_WORLD_CLIP
+    uint32_t clip_vram_offset;
+#endif
+    int first_sprite, proxy;
+    uint8_t default_plane, resident;
+} HcSaturnPatchCache;
+
+size_t hc_saturn_patch_cache_workspace(const HcRenderPatchBank *, uint32_t slots);
+/* Whole patch rows leave the requested later VDP1 bytes and sprite IDs free. */
+uint32_t hc_saturn_patch_cache_fit(uint32_t patches, size_t later_bytes, unsigned later_sprites);
+/* After persistent sprite allocation, before scene building. A failed
+   allocation releases its own reservations. Work RAM is 4-byte aligned,
+   disjoint from immutable indexes and exclusive until close. */
+HcStatus hc_saturn_patch_cache_open(HcSaturnPatchCache *, const HcRenderPatchBank *,
+                                   HcSaturnMapRead, void *, HcBuffer, uint32_t slots, uint8_t default_plane);
+/* Requires all scenes quiescent and the cache allocation at the end of the
+   sprite arena. Other resources allocated later must be released first. */
+HcStatus hc_saturn_patch_cache_close(HcSaturnPatchCache *);
+/* Loading screen operation for a bank that fits the reserved slots. The
+   renderer must be quiescent. Successful fill releases the read source and
+   batch binding uses only resident patches. */
+HcStatus hc_saturn_patch_cache_prefill(HcSaturnPatchCache *);
+HcStatus hc_saturn_patch_style(void *, const HcMapMaterial *, uint32_t, jo_3d_polygon_attribute *);
+HcStatus hc_saturn_patch_bind_batch(void *, jo_vdp1_command *, size_t);
+
+#ifdef HC_RENDER_WORLD_CLIP
+enum { HC_SATURN_PATCHES_PER_CLIP_BATCH = 64 };
+void hc_saturn_patch_clip_reset(void);
+bool hc_saturn_patch_clip_mark(jo_vdp1_command *, const int32_t coordinates[4][2]);
+#endif
+
+#endif
