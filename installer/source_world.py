@@ -80,6 +80,14 @@ def load_layouts(*, reader_path, definition_root, manifest_path):
     return definitions
 
 
+def matches_layout_receipt(definitions, manifest_sha256, reader_sha256):
+    if definitions.source_manifest_sha256 != manifest_sha256:
+        return False
+    # The built-in reader produces the same layouts for the pinned schemas.
+    return (definitions.reader_sha256 == reader_sha256 or
+            (isinstance(definitions, tag_layouts.TagLayouts) and reader_sha256 == LAYOUT_READER_SHA256))
+
+
 def fields(definitions, name):
     return {field.name: (offset, field) for offset, field in definitions.fields(name)}
 

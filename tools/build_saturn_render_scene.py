@@ -22,7 +22,7 @@ from installer.plasma_meter_runtime import meter_header
 from installer.saturn_winding import winding_fix
 from installer.source_pack import inspect_pack
 from installer.source_catalog import MAPS
-from installer.source_world import fields, load_layouts
+from installer.source_world import fields, load_layouts, matches_layout_receipt
 from installer.viewmodel_reservation import reservation_header
 from installer.weapon_impact_runtime import impact_header
 from installer.xiso import _private_output
@@ -416,8 +416,7 @@ def effect_fixture(pack, expected, world=False, timed=False, selected=None):
     deps = world_dependencies(ROOT)
     layouts = load_layouts(reader_path=deps["layout_reader"], definition_root=deps["definitions_root"],
                            manifest_path=deps["layout_manifest"])
-    if (layouts.source_manifest_sha256 != metadata["layout_sha256"] or
-            layouts.reader_sha256 != metadata["layout_reader_sha256"]):
+    if not matches_layout_receipt(layouts, metadata["layout_sha256"], metadata["layout_reader_sha256"]):
         raise SourceError("INTEGRITY", "Effect fixture tag definitions differ from the cook")
     state_fields = fields(layouts, "ParticleSystemTypeParticleState")
     chunks = {row["name"]: row for row in metadata["chunks"]}

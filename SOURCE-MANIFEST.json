@@ -428,8 +428,8 @@
     "sha256": "31598dc9739598a7154d46aa152ac8fc135f1be4fb29d8325e6024f610df3711"
   },
   "installer/source_world.py": {
-    "bytes": 17476,
-    "sha256": "aa89107d2d7e2271bf7a063a70b189e8affb81e23a7122f7d15c66fff4b999a7"
+    "bytes": 17873,
+    "sha256": "ec5ac62eecacf585202dde990e9abc16665272b4a0e5446e8741f027344dfb30"
   },
   "installer/space_theme.py": {
     "bytes": 6417,
@@ -444,8 +444,8 @@
     "sha256": "bcb76f7604fd0fa89dd29bea3e1157cc77072fe01ae0f10f14657248b21e6277"
   },
   "installer/weapon_impact_runtime.py": {
-    "bytes": 9823,
-    "sha256": "33d09cddd50b010fb65b482432402ebaf6ff8794b26098c56d000c03a554ca82"
+    "bytes": 9819,
+    "sha256": "eaac5c0e1d8c8f9645d8f9d116864419cb43ed93129959c9d993a83e328caba6"
   },
   "installer/xiso.py": {
     "bytes": 13908,
@@ -948,8 +948,8 @@
     "sha256": "26bb5bb085108966687f70571019bb21c265d807b930f472185113ea4696744c"
   },
   "tools/build_saturn_render_scene.py": {
-    "bytes": 77780,
-    "sha256": "f0532697c7dee5ac9cee050225790d7f1c9526627d2e8889bab4cb9dd7443f71"
+    "bytes": 77765,
+    "sha256": "56785386d469a72c239782aedd6964fa452040ac3bb9e5fee058211ac6ccf7e2"
   },
   "tools/build_saturn_retail_menu.py": {
     "bytes": 10280,

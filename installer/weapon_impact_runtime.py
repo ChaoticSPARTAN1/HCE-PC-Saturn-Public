@@ -8,7 +8,7 @@ import struct
 from .cache_reader import SourceError
 from .gameplay_effects import MAX_WEAPON_EFFECT_PACK
 from .source_pack import inspect_pack
-from .source_world import fields
+from .source_world import fields, matches_layout_receipt
 
 
 @dataclass(frozen=True)
@@ -114,8 +114,8 @@ def impact_header(path, expected_sha, selected_maps, definitions):
     if hashlib.sha256(raw).hexdigest() != expected_sha:
         raise SourceError("INTEGRITY", "Weapon impact source pack differs from its receipt")
     doc = inspect_pack(raw, limit=MAX_WEAPON_EFFECT_PACK)
-    if (doc.get("content") != "weapon-firing-sprites-v1" or doc["layout_sha256"] != definitions.source_manifest_sha256 or
-            doc["layout_reader_sha256"] != definitions.reader_sha256):
+    if (doc.get("content") != "weapon-firing-sprites-v1" or
+            not matches_layout_receipt(definitions, doc["layout_sha256"], doc["layout_reader_sha256"])):
         raise SourceError("INTEGRITY", "Weapon impact source layout differs")
     payload = (16 + struct.unpack_from(">I", raw, 8)[0] + 15) & ~15
     chunks = {row["name"]: row for row in doc["chunks"]}
