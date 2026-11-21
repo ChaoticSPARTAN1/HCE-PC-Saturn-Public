@@ -871,8 +871,14 @@ static HcStatus diagnostic_style(void *context, const HcMapMaterial *material, u
     HcStatus status = hc_saturn_patch_style(context, material, surface, out);
     if (status == HC_NOT_READY) {
         unsigned int plane = (material->flags & HC_MAP_MATERIAL_TWO_SIDED) ? JO_3D_DUAL_PLANE : JO_3D_SINGLE_PLANE;
+#ifdef HC_RENDER_PROBE_COMBINED
+        /* Keep unresolved geometry depth-sorted without the diagnostic marker. */
+        const uint16_t fallback = JO_COLOR_RGB(36, 40, 47);
+#else
+        const uint16_t fallback = JO_COLOR_Red;
+#endif
         *out = (jo_3d_polygon_attribute)JO_3D_ATTRIBUTE(
-            plane, JO_3D_SORT_CENTER, JO_3D_NO_TEXTURE, JO_COLOR_Red, JO_VDP1_NO_GOURAUD,
+            plane, JO_3D_SORT_CENTER, JO_3D_NO_TEXTURE, fallback, JO_VDP1_NO_GOURAUD,
             JO_VDP1_COLOR_MODE_RGB, JO_VDP1_POLYGON, JO_3D_NO_OPTION);
         ++unresolved;
         return HC_OK;
