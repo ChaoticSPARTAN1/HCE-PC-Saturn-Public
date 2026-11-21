@@ -9,7 +9,7 @@ from tkinter import filedialog, ttk
 
 from .identify import check_game_files
 from .cache_reader import Cancelled, SourceError
-from .dependencies import decoder_tools, save_dependencies, world_dependencies
+from .dependencies import SETUP_PATHS, decoder_tools, save_dependencies, world_dependencies
 from .space_theme import COLORS, INSTALLER_NAME, SpaceHeader, apply_theme
 
 
@@ -105,6 +105,10 @@ class InstallerWindow(ttk.Frame):
             config = world_dependencies(self.project_root)
         except SourceError:
             config = {}
+        invader = self.project_root / ".private/deps/invader"
+        config.setdefault("definitions_root", invader / "src/tag/hek/definition")
+        config.setdefault("layout_manifest", self.project_root / "installer/layout-manifest.json")
+        config.setdefault("palette", invader / "src/bitmap/p8/p8_palette")
         config.setdefault("decoder_receipt", self.project_root / ".private/toolchain/audio-decoder-tools.json")
         config.setdefault("saturn_toolchain", self.project_root / ".private/deps/joengine")
 
@@ -118,7 +122,7 @@ class InstallerWindow(ttk.Frame):
                   style="Status.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
         variables = {}
         paths = (
-            ("layout_reader", "Tag-layout reader", False),
+            ("layout_reader", "External layout reader (optional)", False),
             ("definitions_root", "Tag definitions", True),
             ("layout_manifest", "Tag-layout receipt", False),
             ("palette", "Source palette", False),
@@ -142,8 +146,8 @@ class InstallerWindow(ttk.Frame):
 
         def verify():
             selection = {key: value.get().strip() for key, value in variables.items()}
-            if not all(selection.values()):
-                hint.set("Choose all six build dependencies.")
+            if not all(selection[key] for key in SETUP_PATHS):
+                hint.set("Choose each required build dependency.")
                 return
             dialog.destroy()
             self.operation = "setup"

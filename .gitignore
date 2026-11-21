@@ -1,0 +1,156 @@
+# Conservative planning-lane baseline, 2026-11-03.
+# Provenance: user-mandated privacy/no-retail-media gates and direct local card audit.
+# No sibling policy is represented as copied or freshly passed by these patterns.
+# Publishable policy, plans, source notes and sanitized inventories stay trackable.
+
+# Deliberately local-only evidence. Current audit Markdown includes machine paths
+# and private provenance; sanitize a separate allowlisted copy before export.
+# These requested deliverables remain visible on disk; ignoring is not deletion.
+local-audit/
+research_notes/
+
+# Private evidence, attestations, receipts and personal card inventories.
+.private/
+private/
+attestations/
+attestation/
+review-evidence/
+receipts/
+*-attestation.local.*
+*.attestation.local.*
+*.private.*
+
+# Owned retail originals/inputs and extracted or converted proprietary assets.
+originals/
+original-inputs/
+owned-inputs/
+retail/
+retail-inputs/
+retail-media/
+inputs/
+extracted/
+extracted-assets/
+derived/
+derived-assets/
+converted/
+converted-assets/
+asset-cache/
+assets/private/
+assets/retail/
+assets/derived/
+
+# Generated binaries, installers, packaging and working outputs.
+build/
+builds/
+out/
+output/
+outputs/
+artifacts/
+dist/
+release/
+releases/
+package/
+packages/
+staging/
+cache/
+.cache/
+__pycache__/
+*.pyc
+.venv/
+*.whl
+tmp/
+temp/
+logs/
+*.log
+*.elf
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.pdb
+*.bin
+*.iso
+*.cue
+*.chd
+*.cso
+*.img
+*.raw
+*.mdf
+*.mds
+*.ccd
+*.sub
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+
+# Retail source formats and cartridge/firmware/device images.
+*.map
+*.xiso
+*.xbe
+*.wad
+*.rom
+*.sfc
+*.smc
+*.gba
+*.z64
+*.n64
+*.v64
+*.rbf
+card-images/
+firmware/
+firmware-backups/
+backups/
+
+# Captures, audio/video derivatives, save data and local testing evidence.
+captures/
+capture/
+screenshots/
+recordings/
+audio-derived/
+video-derived/
+saves/
+save-data/
+*.sav
+*.srm
+*.state
+*.wav
+*.pcm
+*.ogg
+*.mp3
+*.flac
+*.mp4
+*.mkv
+*.avi
+
+# Credentials and machine-specific files; migration material never ships.
+.github-account.local.txt
+*github-account*receipt*
+*migration*.local.*
+.env
+.env.*
+!.env.example
+credentials/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+*credentials*.json
+*secrets*.json
+*.local.json
+*.local.toml
+*.local.yaml
+*.local.yml
+.DS_Store
+Thumbs.db
+desktop.ini
+# Local evidence can contain machine paths, source identities and private review context.
+# Core plans, policy docs and blank templates remain trackable.
+local-audit/
+research_notes/

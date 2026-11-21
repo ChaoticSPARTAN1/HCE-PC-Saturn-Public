@@ -1,7 +1,15 @@
 {
+  ".gitignore": {
+    "bytes": 2425,
+    "sha256": "40bf23b2573b4c21740017a36d9701b2acfd2b06551a69bbd7d68e96a12a2286"
+  },
+  "INSTALLER-SETUP.md": {
+    "bytes": 2831,
+    "sha256": "e265d15450102022639a483acdad5c5f55f6a1829a4875144d6bf6f81bae638d"
+  },
   "INSTALLER.cmd": {
-    "bytes": 83,
-    "sha256": "6cc57b6bd10dde80f60fe9bc0496900f1381868e2d6f1a0f6602f4576cafdbb2"
+    "bytes": 189,
+    "sha256": "a242100ec70a83a0e7309654930d40c70d86af075e131a316893270cb96de615"
   },
   "NOTICES.md": {
     "bytes": 1357,
@@ -160,8 +168,8 @@
     "sha256": "5de7d159b0a2c7b6729e8eca9188bb78f0099c36781636b8c93e7ef6f972172d"
   },
   "installer/build_sources.py": {
-    "bytes": 9701,
-    "sha256": "55d80ca9abf7d114006292f8ba959c48a50f03f41af4a57e176cb3523a7331d3"
+    "bytes": 9718,
+    "sha256": "4e599a0bbac5bbfca829b15bc0a942bbaa78260dafce706ff583903b3722cbc6"
   },
   "installer/cache_reader.py": {
     "bytes": 15169,
@@ -180,8 +188,8 @@
     "sha256": "d068a530a01a45b097167f3078ea6ab7ddb3c610346a3bd4545a6683ee5046a2"
   },
   "installer/dependencies.py": {
-    "bytes": 7232,
-    "sha256": "09ee391fd2a0ea5965025a138c7ce7ff17fcb84fddb34a30e1f3e1cb96301276"
+    "bytes": 7540,
+    "sha256": "4bf91213ee9d3c79ee40110076dfdfb65599c45b1c826596b65c1d8d8299b6ad"
   },
   "installer/disc_image.py": {
     "bytes": 9949,
@@ -252,12 +260,16 @@
     "sha256": "f4f514dfca641c82105324042f0699e5ad4cefd86308720b689054ef9f81d35e"
   },
   "installer/gui.py": {
-    "bytes": 24437,
-    "sha256": "0ad6de72993a329c6b71fdbd4f602f53d957a8bc68d06cff0f38da2a8432735f"
+    "bytes": 24807,
+    "sha256": "3ca4caebe83e6a2f36099452025866d5e91c95d339c001d976fc07a3271be526"
   },
   "installer/identify.py": {
     "bytes": 4582,
     "sha256": "bb941c7cc64b78c3a92b3dea63bf227a7fa1da82910aef5265f62a78487f0c3a"
+  },
+  "installer/layout-manifest.json": {
+    "bytes": 10005,
+    "sha256": "ab3f69817f4ab5095717ee6139a4edc967c7d607acdea1dd31f438bcdae65644"
   },
   "installer/map_runtime.py": {
     "bytes": 31461,
@@ -416,12 +428,16 @@
     "sha256": "31598dc9739598a7154d46aa152ac8fc135f1be4fb29d8325e6024f610df3711"
   },
   "installer/source_world.py": {
-    "bytes": 17073,
-    "sha256": "5d25c1ecb28823c3cd3564f41f059aafc0ac37bb2d14cc2031237a48500aa2f0"
+    "bytes": 17476,
+    "sha256": "aa89107d2d7e2271bf7a063a70b189e8affb81e23a7122f7d15c66fff4b999a7"
   },
   "installer/space_theme.py": {
     "bytes": 6417,
     "sha256": "921850d5103a2a92a92dc35d59bd38c40e0bfa163f56d1f5d24f28e87e556b3f"
+  },
+  "installer/tag_layouts.py": {
+    "bytes": 3458,
+    "sha256": "18b24fffa1be8fc802eaaa0b844bf5f8fc3ddebeb417e401da7877bb121dcd75"
   },
   "installer/viewmodel_reservation.py": {
     "bytes": 6870,
@@ -434,6 +450,10 @@
   "installer/xiso.py": {
     "bytes": 13908,
     "sha256": "1084474987ad91244739da3330d8bc53c9e27f77ba6c818f32191f52a8a8292c"
+  },
+  "requirements-installer-win-x64.txt": {
+    "bytes": 198,
+    "sha256": "0b2cf2f46ecd18132082ef815c8f68a8751e2b68a51fea1ac07bfd9cf91dfab5"
   },
   "src/actor_color_sprite.c": {
     "bytes": 3196,

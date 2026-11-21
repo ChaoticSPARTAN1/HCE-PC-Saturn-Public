@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import types
 from .cache_reader import Budget, CacheReader, SourceError, checked_path
+from . import tag_layouts
 
 LAYOUT_READER_SHA256 = "35bad3a73437fd8dc057d747bcd29572d67d65370b92c3201272eae3dbaec9cc"
 LAYOUT_MANIFEST_SHA256 = "d3171fc115e8d4c7f3bd00917248d730b5827559b488565fb1fc476359d73433"
@@ -27,20 +28,20 @@ class WorldLimits:
 
 
 def load_layouts(*, reader_path, definition_root, manifest_path):
-    """Load only the exact reviewed reader and hash-bound private definitions."""
-    reader_path = checked_path(reader_path)
-    if reader_path.stat().st_size > MAX_LAYOUT_READER_BYTES:
-        raise SourceError("CAPACITY", "Layout reader exceeds limit")
-    with reader_path.open("rb") as stream:
-        reader = stream.read(MAX_LAYOUT_READER_BYTES + 1)
-    if len(reader) > MAX_LAYOUT_READER_BYTES:
-        raise SourceError("CAPACITY", "Layout reader exceeds limit")
-    if hashlib.sha256(reader).hexdigest() != LAYOUT_READER_SHA256:
-        raise SourceError("INTEGRITY", "Layout reader differs from reviewed source")
+    """Load the reviewed tag definitions with a built-in or pinned reader."""
+    if reader_path:
+        with checked_path(reader_path).open("rb") as stream:
+            reader = stream.read(MAX_LAYOUT_READER_BYTES + 1)
+        if len(reader) > MAX_LAYOUT_READER_BYTES:
+            raise SourceError("CAPACITY", "Layout reader exceeds limit")
+        if hashlib.sha256(reader).hexdigest() != LAYOUT_READER_SHA256:
+            raise SourceError("INTEGRITY", "Layout reader differs from reviewed source")
     manifest_path = checked_path(manifest_path)
-    if manifest_path.stat().st_size > 1 << 20:
+    with manifest_path.open("rb") as stream:
+        receipt = stream.read((1 << 20) + 1)
+    if len(receipt) > 1 << 20:
         raise SourceError("CAPACITY", "Layout manifest exceeds limit")
-    manifest = json.loads(manifest_path.read_text())
+    manifest = json.loads(receipt)
     if hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != LAYOUT_MANIFEST_SHA256:
         raise SourceError("INTEGRITY", "Layout hash set differs from the reviewed revision")
     directory = Path(definition_root).absolute()
@@ -49,22 +50,33 @@ def load_layouts(*, reader_path, definition_root, manifest_path):
     if not 1 <= len(files) <= 256:
         raise SourceError("CAPACITY", "Layout file count exceeds limit")
     total = 0
-    for path in files + [base / "include/invader/hek/fourcc.hpp", base / "LICENSE.md", base / "gplv3.txt"]:
+    fourcc = "include/invader/hek/fourcc.hpp"
+    verified = {}
+    for path in files + [base / fourcc, base / "LICENSE.md", base / "gplv3.txt"]:
         path = checked_path(path)
-        total += path.stat().st_size
-        if path.stat().st_size > 4 << 20 or total > 32 << 20:
+        limit = min(4 << 20, (32 << 20) - total)
+        with path.open("rb") as stream:
+            payload = stream.read(limit + 1)
+        if len(payload) > limit:
             raise SourceError("CAPACITY", "Layout input exceeds size limit")
+        total += len(payload)
         relative = path.relative_to(base).as_posix()
-        if manifest.get(relative) != hashlib.sha256(path.read_bytes()).hexdigest():
+        if manifest.get(relative) != hashlib.sha256(payload).hexdigest():
             raise SourceError("INTEGRITY", "Tag layout differs from supplied hash manifest")
+        if not reader_path:
+            verified[relative] = payload
     expected_json = {key for key in manifest if key.startswith("src/tag/hek/definition/") and key.endswith(".json")}
     if expected_json != {path.relative_to(base).as_posix() for path in files}:
         raise SourceError("INTEGRITY", "Tag layout file set differs from manifest")
-    module = types.ModuleType("verified_tag_layouts")
-    exec(compile(reader, "<verified-tag-layout-reader>", "exec"), module.__dict__)
-    definitions = module.TagDefinitions(directory)
-    definitions.source_manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    definitions.reader_sha256 = LAYOUT_READER_SHA256
+    if reader_path:
+        module = types.ModuleType("verified_tag_layouts")
+        exec(compile(reader, "<verified-tag-layout-reader>", "exec"), module.__dict__)
+        definitions = module.TagDefinitions(directory)
+        definitions.reader_sha256 = LAYOUT_READER_SHA256
+    else:
+        definitions = tag_layouts.TagLayouts((verified[name] for name in sorted(expected_json)), verified[fourcc])
+        definitions.reader_sha256 = hashlib.sha256(Path(tag_layouts.__file__).read_bytes()).hexdigest()
+    definitions.source_manifest_sha256 = hashlib.sha256(receipt).hexdigest()
     return definitions
 
 

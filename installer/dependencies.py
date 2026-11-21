@@ -12,7 +12,7 @@ from .cache_reader import SourceError, checked_path
 from tools.build_saturn_proof import PIN
 
 
-WORLD_PATHS = ("layout_reader", "definitions_root", "layout_manifest", "palette")
+WORLD_PATHS = ("definitions_root", "layout_manifest", "palette")
 SETUP_PATHS = (*WORLD_PATHS, "decoder_receipt", "saturn_toolchain")
 
 
@@ -39,6 +39,9 @@ def world_dependencies(project):
     result = _configuration(project / ".private/installer/dependencies.json", "World converter setup")
     if result.get("schema") != 1 or not all(isinstance(result.get(key), str) and result[key] for key in WORLD_PATHS):
         raise SourceError("INTEGRITY", "World converter setup is incomplete. Open Build setup.")
+    reader = result.setdefault("layout_reader", None)
+    if reader is not None and not isinstance(reader, str):
+        raise SourceError("INTEGRITY", "The layout reader selection could not be read.")
     return result
 
 
@@ -124,6 +127,8 @@ def save_dependencies(project, selection):
     if not all(selection.get(key) for key in SETUP_PATHS):
         raise SourceError("MISSING_DEPENDENCY", "Choose each build dependency.")
     config = {"schema": 1, **{key: str(Path(selection[key]).absolute()) for key in SETUP_PATHS}}
+    reader = selection.get("layout_reader")
+    config["layout_reader"] = str(Path(reader).absolute()) if reader else None
     load_layouts(reader_path=config["layout_reader"], definition_root=config["definitions_root"],
                  manifest_path=config["layout_manifest"])
     load_palette(config["palette"])

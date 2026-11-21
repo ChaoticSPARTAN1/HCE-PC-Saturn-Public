@@ -64,7 +64,7 @@ def build_source_data(*, catalogue, output, layout_reader, definitions_root, lay
     def stopped():
         budget.check()
         return False
-    modules=("build_sources.py","cache_reader.py","pc_cache_reader.py","source_catalog.py","source_world.py",
+    modules=("build_sources.py","cache_reader.py","pc_cache_reader.py","source_catalog.py","source_world.py","tag_layouts.py",
              "source_pc_world.py","source_pack.py","source_pc_pack.py","source_bitmaps.py","source_pc_bitmaps.py",
              "environment_materials.py","provenance.py")
     directory=Path(__file__).parent
