@@ -1,6 +1,7 @@
 """Local source selection and cancellable identification window."""
 from datetime import datetime, timezone
 import hashlib
+import os
 from pathlib import Path
 import queue
 import threading
@@ -9,8 +10,64 @@ from tkinter import filedialog, ttk
 
 from .identify import check_game_files
 from .cache_reader import Cancelled, SourceError
-from .dependencies import SETUP_PATHS, decoder_tools, save_dependencies, world_dependencies
+from .dependencies import SETUP_PATHS, decoder_tools, find_blender, save_dependencies, world_dependencies
 from .space_theme import COLORS, INSTALLER_NAME, SpaceHeader, apply_theme
+
+SETUP_FIELDS = (
+    ("layout_reader", "External layout reader (optional)", False),
+    ("definitions_root", "Tag definitions", True),
+    ("layout_manifest", "Tag-layout receipt", False),
+    ("palette", "Source palette", False),
+    ("decoder_receipt", "Audio decoder receipt", False),
+    ("saturn_toolchain", "Saturn toolchain", True),
+    ("blender", "Blender executable (optional)", False),
+)
+
+STAGE_MESSAGES = {
+    "verify-executable": "Verifying original Xbox executable…",
+    "cook-maps": "Building Saturn map banks…",
+    "cook-render": "Preparing world textures…",
+    "cook-gameplay": "Reading original gameplay data…",
+    "gameplay-vehicles": "Reading original vehicle physics and driving data…",
+    "vehicle-sprites": "Preparing original vehicle textures…",
+    "vehicle-sites": "Checking original vehicle placements…",
+    "cook-match-audio": "Preparing original weapon sounds…",
+    "gameplay-multiplayer-audio": "Preparing original announcer and multiplayer audio…",
+    "gameplay-sprites": "Preparing original first-person weapon sprites…",
+    "gameplay-effects": "Preparing original grenade effect sprites…",
+    "gameplay-weapon-effects": "Preparing original muzzle flashes and projectile trails…",
+    "cook-proj-fx": "Preparing original projectile and tracer effects…",
+    "cook-shield-fx": "Preparing original energy shield effects…",
+    "cook-teleporter-fx": "Preparing original teleporter portal effects…",
+    "vehicle-blender-extract": "Extracting original 3D vehicle models…",
+    "vehicle-blender-cook": "Cooking 3D hybrid vehicle hulls in Blender…",
+    "vehicle-blender-blend": "Cooking 3D hybrid vehicle hulls in Blender…",
+    "gameplay-muzzle": "Preparing original first-person muzzle flashes…",
+    "gameplay-plasma-vent": "Preparing original plasma vent effects…",
+    "actor-color-sprites": "Preparing character sprites for profile colors…",
+    "cook-ctf-flags": "Preparing original Capture the Flag banners…",
+    "gameplay-reticles": "Preparing original weapon reticles…",
+    "gameplay-ammo-hud": "Preparing original ammo counters…",
+    "gameplay-weapon-icons": "Preparing original weapon HUD icons…",
+    "gameplay-rifle-display": "Preparing the original rifle display…",
+    "cook-menu": "Preparing original menu artwork and audio…",
+    "cook-menu-map-card": "Preparing original map preview cards…",
+    "gameplay-player-hud": "Preparing original player HUD elements…",
+    "cook-skyboxes": "Preparing original 360-degree skyboxes…",
+    "build-verify": "Verifying prepared game data…",
+    "build-vehicles": "Verifying original vehicle assets…",
+    "build-effects": "Verifying weapon effects and plasma banks…",
+    "build-compile": "Compiling the combined 19-map Saturn disc…",
+    "build-package": "Packaging and verifying the Saturn disc image…",
+}
+
+BUILD_STAGE_DETAILS = {
+    "build-verify": "Checking prepared 19-map banks, audio, weapons and HUD.",
+    "build-vehicles": "Checking vehicle sprites, map placements and driving sources.",
+    "build-effects": "Checking muzzle flashes, projectile trails, impacts and plasma packs.",
+    "build-compile": "Building the Saturn binary and staging all 19 maps and assets.",
+    "build-package": "Checking final disc hashes against the verified build receipt.",
+}
 
 
 class InstallerWindow(ttk.Frame):
@@ -111,6 +168,10 @@ class InstallerWindow(ttk.Frame):
         config.setdefault("palette", invader / "src/bitmap/p8/p8_palette")
         config.setdefault("decoder_receipt", self.project_root / ".private/toolchain/audio-decoder-tools.json")
         config.setdefault("saturn_toolchain", self.project_root / ".private/deps/joengine")
+        if not config.get("blender"):
+            detected_blender = find_blender()
+            if detected_blender:
+                config["blender"] = detected_blender
 
         dialog = tk.Toplevel(self.winfo_toplevel(), background=COLORS["space"])
         dialog.title("Build setup")
@@ -121,22 +182,19 @@ class InstallerWindow(ttk.Frame):
         ttk.Label(panel, text="Select the reviewed local converters and Saturn toolchain.",
                   style="Status.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
         variables = {}
-        paths = (
-            ("layout_reader", "External layout reader (optional)", False),
-            ("definitions_root", "Tag definitions", True),
-            ("layout_manifest", "Tag-layout receipt", False),
-            ("palette", "Source palette", False),
-            ("decoder_receipt", "Audio decoder receipt", False),
-            ("saturn_toolchain", "Saturn toolchain", True),
-        )
-        for row, (key, label, directory) in enumerate(paths, 1):
-            value = variables[key] = tk.StringVar(dialog, value=config.get(key, ""))
+        for row, (key, label, directory) in enumerate(SETUP_FIELDS, 1):
+            value = variables[key] = tk.StringVar(dialog, value=config.get(key) or "")
             ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=4)
             ttk.Entry(panel, textvariable=value, width=52).grid(row=row, column=1, sticky="ew", pady=4)
 
-            def browse(variable=value, choose_directory=directory, title=label):
+            def browse(variable=value, choose_directory=directory, title=label, field_key=key):
                 if choose_directory:
                     path = filedialog.askdirectory(parent=dialog, title=title, mustexist=True)
+                elif field_key == "blender" and os.name == "nt":
+                    path = filedialog.askopenfilename(
+                        parent=dialog, title=title,
+                        filetypes=(("Blender executable", "*.exe"), ("All files", "*.*")),
+                    )
                 else:
                     path = filedialog.askopenfilename(parent=dialog, title=title)
                 if path:
@@ -160,10 +218,12 @@ class InstallerWindow(ttk.Frame):
             self.worker.start()
 
         hint = tk.StringVar(dialog)
-        ttk.Label(panel, textvariable=hint, style="Muted.TLabel").grid(row=7, column=0, columnspan=2, sticky="w")
+        hint_row = len(SETUP_FIELDS) + 1
+        button_row = hint_row + 1
+        ttk.Label(panel, textvariable=hint, style="Muted.TLabel").grid(row=hint_row, column=0, columnspan=2, sticky="w")
         ttk.Button(panel, text="Verify and save", style="Primary.TButton",
-                   command=verify).grid(row=8, column=2, sticky="e", pady=(12, 0))
-        ttk.Button(panel, text="Cancel", command=dialog.destroy).grid(row=8, column=1, sticky="e", pady=(12, 0))
+                   command=verify).grid(row=button_row, column=2, sticky="e", pady=(12, 0))
+        ttk.Button(panel, text="Cancel", command=dialog.destroy).grid(row=button_row, column=1, sticky="e", pady=(12, 0))
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         dialog.grab_set()
 
@@ -266,8 +326,10 @@ class InstallerWindow(ttk.Frame):
             return
         self.cancel_requested.clear()
         self.operation = "build"
-        self.message.set("Building the Saturn playtest…")
-        self.detail.set("Assembling the combined image from the prepared local game data.")
+        self.progress["maximum"] = 5
+        self.progress["value"] = 0
+        self.message.set("Building the combined 19-map Saturn playtest…")
+        self.detail.set("Verifying prepared maps, weapons, effects and vehicles.")
         for widget in self.source_controls + [self.check_button, self.setup_button, self.convert_button, self.build_button]:
             widget.configure(state="disabled")
         self.cancel_button.configure(state="normal")
@@ -275,12 +337,17 @@ class InstallerWindow(ttk.Frame):
         self.worker.start()
 
     def build_worker(self, assets, receipt):
+        def progress(event):
+            try:
+                self.events.put_nowait(("progress", event))
+            except queue.Full:
+                pass
         try:
             from .build_disc import build_combined_playtest
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             output = self.project_root / ".private/installer/discs" / stamp
             result = build_combined_playtest(assets=assets, expected=receipt, output=output,
-                                             cancel=self.cancel_requested.is_set)
+                                             cancel=self.cancel_requested.is_set, progress=progress)
             self.events.put(("disc-built", result))
         except Cancelled:
             self.events.put(("cancelled", None))
@@ -320,40 +387,18 @@ class InstallerWindow(ttk.Frame):
             except queue.Empty:
                 break
             if kind == "progress":
-                if value.get("stage") == "cook-maps":
-                    self.message.set("Building Saturn map banks…")
-                if value.get("stage") == "cook-gameplay":
-                    self.message.set("Reading original gameplay data…")
-                if value.get("stage") == "cook-render":
-                    self.message.set("Preparing world textures…")
-                if value.get("stage") == "cook-match-audio":
-                    self.message.set("Preparing original weapon sounds…")
-                if value.get("stage") == "gameplay-sprites":
-                    self.message.set("Preparing original first-person weapon sprites…")
-                if value.get("stage") == "gameplay-effects":
-                    self.message.set("Preparing original grenade effect sprites…")
-                if value.get("stage") == "gameplay-weapon-effects":
-                    self.message.set("Preparing original muzzle flashes and projectile trails…")
-                if value.get("stage") == "gameplay-muzzle":
-                    self.message.set("Preparing original first-person muzzle flashes…")
-                if value.get("stage") == "actor-color-sprites":
-                    self.message.set("Preparing character sprites for profile colors…")
-                if value.get("stage") == "cook-ctf-flags":
-                    self.message.set("Preparing original Capture the Flag banners…")
-                if value.get("stage") == "gameplay-reticles":
-                    self.message.set("Preparing original weapon reticles…")
-                if value.get("stage") == "gameplay-ammo-hud":
-                    self.message.set("Preparing original ammo counters…")
-                if value.get("stage") == "gameplay-rifle-display":
-                    self.message.set("Preparing the original rifle display…")
-                if value.get("stage") == "gameplay-player-hud":
-                    self.message.set("Preparing original player HUD elements…")
-                if value.get("stage") == "cook-menu":
-                    self.message.set("Preparing original menu artwork and audio…")
+                stage = value.get("stage")
+                if stage in STAGE_MESSAGES:
+                    self.message.set(STAGE_MESSAGES[stage])
+                if stage in BUILD_STAGE_DETAILS:
+                    self.detail.set(BUILD_STAGE_DETAILS[stage])
                 if "maps_done" in value:
                     self.progress["maximum"] = value.get("maps_total", 19)
                     self.progress["value"] = value["maps_done"]
-                if value.get("stage") == "hash-disc":
+                if "build_done" in value:
+                    self.progress["maximum"] = value.get("build_total", 5)
+                    self.progress["value"] = value["build_done"]
+                if stage == "hash-disc":
                     total = max(value.get("bytes_total", 1), 1)
                     self.progress["maximum"] = 100
                     self.progress["value"] = value.get("bytes_done", 0) * 100 / total
@@ -363,6 +408,8 @@ class InstallerWindow(ttk.Frame):
                     self.progress["value"] = value["files_done"]
                 if "source" in value:
                     self.detail.set(("Checking " if self.operation == "check" else "Preparing ") + str(value["source"]))
+                elif "map" in value:
+                    self.detail.set("Preparing " + str(value["map"]))
             elif kind == "complete":
                 self.result = value
                 self.progress["value"] = value["required_file_count"]
@@ -385,12 +432,26 @@ class InstallerWindow(ttk.Frame):
                 self.prepared = (output, receipt)
                 self.progress["maximum"] = self.progress["value"] = value["map_count"]
                 self.message.set("Game assets prepared from the checked backups.")
-                self.detail.set(f"All 19 map banks are prepared, with original ladder surfaces on {value['ladder_map_count']} maps. Menu audio, weapon audio and effect sprites are ready for runtime integration.")
+                self.detail.set(f"All 19 map banks are prepared, with original ladder surfaces on {value['ladder_map_count']} maps. Weapons, effects, vehicles, HUD and audio are ready to build.")
                 self.finish()
             elif kind == "disc-built":
-                self.progress["maximum"] = self.progress["value"] = 1
+                self.progress["maximum"] = self.progress["value"] = 5
                 self.message.set(f"Combined Saturn playtest built with {value['map_count']} maps.")
-                self.detail.set(f"Open scene.cue from {value['output']} in a Saturn emulator.")
+                features = value.get("features") or {}
+                enabled = [label for key, label in (
+                    ("all_weapons", "all 10 weapons"),
+                    ("plasma", "plasma weapons"),
+                    ("weapon_effects", "weapon effects"),
+                    ("impact_effects", "impact effects"),
+                    ("vehicles", "vehicles"),
+                    ("vehicle_drive", "drivable vehicles"),
+                    ("vehicle_hybrid", "3D vehicles"),
+                    ("skyboxes", "skyboxes"),
+                    ("teleporters", "teleporters"),
+                    ("ctf_flags", "CTF flags"),
+                ) if features.get(key)]
+                summary = (" (" + ", ".join(enabled) + ")") if enabled else ""
+                self.detail.set(f"Ready{summary}. Open scene.cue from {value['output']} in a Saturn emulator.")
                 self.finish()
             elif kind in ("setup-complete", "setup-error"):
                 self.message.set("Build setup saved." if kind == "setup-complete" else value)
@@ -398,7 +459,8 @@ class InstallerWindow(ttk.Frame):
                                 if kind == "setup-complete" else "Open Build setup to review the selected inputs.")
                 self.finish()
             elif kind in ("cancelled", "error"):
-                self.message.set(("Check" if self.operation == "check" else "Preparation") + " cancelled." if kind == "cancelled" else value)
+                label = "Check" if self.operation == "check" else "Build" if self.operation == "build" else "Preparation"
+                self.message.set(label + " cancelled." if kind == "cancelled" else value)
                 self.detail.set("No game build or installed output was accepted.")
                 self.finish()
         if self.closing and (self.worker is None or not self.worker.is_alive()):

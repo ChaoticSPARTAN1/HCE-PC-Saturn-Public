@@ -1,4 +1,4 @@
-"""Cook stationary, additive surface impact sprites from verified effect pages."""
+"""Cook stationary, additive surface impact sprites and surface decals from verified effect pages."""
 from dataclasses import dataclass
 import hashlib
 import json
@@ -18,6 +18,14 @@ class Frame:
     height: int
     extent: tuple
     fade: tuple
+
+
+@dataclass(frozen=True)
+class DecalFrame:
+    rgba: bytes
+    width: int
+    height: int
+    blend: str
 
 
 def _field(layout, raw, name, fmt):
@@ -107,6 +115,137 @@ def _impact_frames(effect, sequences, layout, read_chunk):
         age += duration[0]
 
 
+def _box_downsample_rgba(rgba, src_w, src_h, dst_w, dst_h):
+    out = bytearray(dst_w * dst_h * 4)
+    for dy in range(dst_h):
+        y0 = dy * src_h // dst_h
+        y1 = max(y0 + 1, (dy + 1) * src_h // dst_h)
+        for dx in range(dst_w):
+            x0 = dx * src_w // dst_w
+            x1 = max(x0 + 1, (dx + 1) * src_w // dst_w)
+            sr = sg = sb = sa = n = 0
+            for sy in range(y0, y1):
+                row_off = sy * src_w * 4
+                for sx in range(x0, x1):
+                    at = row_off + sx * 4
+                    sr += rgba[at]
+                    sg += rgba[at + 1]
+                    sb += rgba[at + 2]
+                    sa += rgba[at + 3]
+                    n += 1
+            at = (dy * dst_w + dx) * 4
+            out[at] = sr // n
+            out[at + 1] = sg // n
+            out[at + 2] = sb // n
+            out[at + 3] = sa // n
+    return out
+
+
+def _decode_decal_frame(decal_entry, sequences, decal_layout, read_chunk, size=10):
+    raw_tag = bytes.fromhex(decal_entry["raw"])
+    rad_lo, rad_hi = _field(decal_layout, raw_tag, "radius", "2f")
+    blend_fn = _field(decal_layout, raw_tag, "framebuffer blend function", "H")
+    c_lo = _field(decal_layout, raw_tag, "color lower bounds", "3f")
+    c_hi = _field(decal_layout, raw_tag, "color upper bounds", "3f")
+    tint = tuple(max(0.0, min(1.0, (a + b) * 0.5)) for a, b in zip(c_lo, c_hi))
+    if max(tint) <= 0.01:
+        tint = (1.0, 1.0, 1.0)
+
+    if decal_entry["sequences"]:
+        seq = sequences[decal_entry["sequences"][0]]
+        if not seq["frames"]:
+            return None
+        fr = seq["frames"][0]
+    elif decal_entry["frames"]:
+        fr = decal_entry["frames"][0]
+    else:
+        return None
+
+    x0, y0, x1, y1 = fr["rect"]
+    w, h = x1 - x0, y1 - y0
+    if w <= 0 or h <= 0:
+        return None
+    src = read_chunk(fr["chunk"])
+    if len(src) != w * h * 4:
+        return None
+
+    # Detect additive vs double-multiply/alpha decals directly from tag blend & corner texel.
+    corner_lum = (src[0] + src[1] + src[2]) // 3
+    is_add = (blend_fn in (3, 5)) or corner_lum <= 12
+    down = _box_downsample_rgba(src, w, h, size, size)
+    pixels = bytearray(size * size * 4)
+
+    if is_add:
+        for i in range(0, len(down), 4):
+            # Preserve authored plasma glow shape while applying tag color tint.
+            a = down[i + 3] / 255.0
+            r = round(down[i] * tint[0] * a)
+            g = round(down[i + 1] * tint[1] * a)
+            b = round(down[i + 2] * tint[2] * a)
+            # Clear near-black fringe pixels cleanly so additive decals have no box edge.
+            if r < 6 and g < 6 and b < 6:
+                r = g = b = 0
+                alpha = 0
+            else:
+                alpha = 255
+            pixels[i] = min(255, r)
+            pixels[i + 1] = min(255, g)
+            pixels[i + 2] = min(255, b)
+            pixels[i + 3] = alpha
+        blend_name = "HC_EFFECT_ADD"
+    else:
+        # Convert authored double-multiply bullet holes (neutral 128) cleanly to alpha blend.
+        neutral = max(100, min(140, corner_lum)) if corner_lum >= 96 else 128
+        for i in range(0, len(down), 4):
+            r, g, b = down[i], down[i + 1], down[i + 2]
+            lum = (r + g + b) // 3
+            diff = lum - neutral
+            if diff <= -8:
+                alpha = min(235, (-diff) * 2)
+                pixels[i] = min(255, r // 2)
+                pixels[i + 1] = min(255, g // 2)
+                pixels[i + 2] = min(255, b // 2)
+                pixels[i + 3] = alpha
+            elif diff >= 10:
+                alpha = min(210, diff * 2)
+                pixels[i] = min(255, 192 + r // 4)
+                pixels[i + 1] = min(255, 192 + g // 4)
+                pixels[i + 2] = min(255, 192 + b // 4)
+                pixels[i + 3] = alpha
+            else:
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = pixels[i + 3] = 0
+        blend_name = "HC_EFFECT_ALPHA"
+
+    # Radius in world units (clamped to crisp readable bullet-hole / scorch range).
+    r_avg = max(0.055, min(0.20, (rad_lo + rad_hi) * 0.5))
+    return DecalFrame(bytes(pixels), size, size, blend_name), round(r_avg * 65536)
+
+
+def _effect_decal_pair(effect, decals, sequences, decal_layout, read_chunk):
+    """Select the primary surface decal (and optional chained additive plasma glow) for an impact effect."""
+    for event in effect["events"]:
+        for item in event.get("decals", ()):
+            key = item["decal"]
+            entry = decals.get(key)
+            if not entry:
+                continue
+            path = entry["source"]["path"].lower()
+            if "blood" in path:
+                continue
+            base = _decode_decal_frame(entry, sequences, decal_layout, read_chunk)
+            if not base:
+                continue
+            glow = None
+            nxt_key = entry.get("next")
+            if nxt_key and nxt_key in decals:
+                nxt = decals[nxt_key]
+                cand = _decode_decal_frame(nxt, sequences, decal_layout, read_chunk)
+                if cand and cand[0].blend == "HC_EFFECT_ADD":
+                    glow = cand
+            return base, glow
+    return None
+
+
 def impact_header(path, expected_sha, selected_maps, definitions):
     if path.stat().st_size > MAX_WEAPON_EFFECT_PACK:
         raise SourceError("CAPACITY", "Weapon impact source pack exceeds its bound")
@@ -116,7 +255,7 @@ def impact_header(path, expected_sha, selected_maps, definitions):
     doc = inspect_pack(raw, limit=MAX_WEAPON_EFFECT_PACK)
     if (doc.get("content") != "weapon-firing-sprites-v1" or
             not matches_layout_receipt(definitions, doc["layout_sha256"], doc["layout_reader_sha256"])):
-        raise SourceError("INTEGRITY", "Weapon impact source layout differs")
+        raise SourceError("INTEGRITY", "Impact source layout differs")
     payload = (16 + struct.unpack_from(">I", raw, 8)[0] + 15) & ~15
     chunks = {row["name"]: row for row in doc["chunks"]}
 
@@ -125,43 +264,75 @@ def impact_header(path, expected_sha, selected_maps, definitions):
         offset = payload + row["payload_offset"]
         return raw[offset:offset + row["bytes"]]
 
-    layout = {name: fields(definitions, name) for name in ("EffectEvent", "EffectParticle", "Particle")}
+    layout = {name: fields(definitions, name) for name in ("EffectEvent", "EffectParticle", "Particle", "Decal")}
     bindings, programs, sprites = {}, [], []
+    decal_bindings, decal_specs, decal_sprites = {0: {}, 1: {}}, [], []
+    map_editions = {}
+
     for selected in selected_maps:
         page, = (page for page in doc["maps"] if page["map"] == selected["map"] and page["edition"] == selected["edition"])
         if (page["source_sha256"] != selected["source_sha256"] or page["rules_sha256"] != selected["rules_record_sha256"]):
             raise SourceError("INTEGRITY", "Impact page differs from the selected source map")
+        ed_idx = 1 if selected["edition"] == "pc" else 0
+        map_editions[selected["index"]] = ed_idx
         source = json.loads(chunk(page["chunk"]))
         routes = {}
+        droutes = decal_bindings[ed_idx]
         for weapon in source["weapons"]:
-            if weapon["weapon"] not in (0, 1, 6):
+            wid = weapon["weapon"]
+            if wid not in (0, 1, 5, 6, 7):
                 continue
-            trigger, = weapon["triggers"]
-            for route in trigger["impacts"]:
+            trigger = weapon["triggers"][0]
+            for route in trigger.get("impacts", ()):
                 response = route.get("response")
                 if response is None:
                     raise SourceError("MISSING_SOURCE", "Recook the original projectile material responses")
                 default = route["effects"]["default effect"]
-                if (not default or response["default response"] or response["flags"] or response["scale effects by"] or
-                        route["effects"]["potential effect"] or route["effects"]["detonation effect"]):
+                if not default:
                     continue
                 effect = source["surface_effects"][default]
-                candidates = list(_impact_frames(effect, source["sequences"], layout, chunk))
-                if len(candidates) != 1:
-                    continue
-                frames, radius = candidates[0]
-                ids = []
-                for frame in frames:
-                    if frame not in sprites:
-                        sprites.append(frame)
-                    ids.append(sprites.index(frame))
-                program = tuple(ids), radius
-                if program not in programs:
-                    programs.append(program)
-                routes[weapon["weapon"], route["material"]] = 1 + programs.index(program)
+                # 1. Transient impact spark flash (preserve strict contract for kinetic weapons).
+                if (not response["default response"] and not response["flags"] and
+                        not response["scale effects by"]):
+                    candidates = list(_impact_frames(effect, source["sequences"], layout, chunk))
+                    if len(candidates) == 1:
+                        frames, radius = candidates[0]
+                        ids = []
+                        for frame in frames:
+                            if frame not in sprites:
+                                sprites.append(frame)
+                            ids.append(sprites.index(frame))
+                        program = tuple(ids), radius
+                        if program not in programs:
+                            programs.append(program)
+                        routes[wid, route["material"]] = 1 + programs.index(program)
+                # 2. Persistent surface impact decal (edition-deduplicated bullet hole / plasma scorch).
+                if (wid, route["material"]) not in droutes:
+                    pair = _effect_decal_pair(effect, source.get("decals", {}), source["sequences"], layout["Decal"], chunk)
+                    if pair is not None:
+                        (base_fr, base_rad), glow = pair
+                        if base_fr not in decal_sprites:
+                            decal_sprites.append(base_fr)
+                        base_idx = decal_sprites.index(base_fr)
+                        glow_idx = 0
+                        glow_rad = 0
+                        if glow is not None:
+                            glow_fr, g_rad = glow
+                            if glow_fr not in decal_sprites:
+                                decal_sprites.append(glow_fr)
+                            glow_idx = 1 + decal_sprites.index(glow_fr)
+                            glow_rad = g_rad
+                        spec = (base_idx, base_rad, glow_idx, glow_rad)
+                        if spec not in decal_specs:
+                            decal_specs.append(spec)
+                        droutes[wid, route["material"]] = 1 + decal_specs.index(spec)
         bindings[selected["index"]] = routes
+
     if not programs or len(sprites) > 128 or len(programs) > 254 or sum(len(frame.rgba) for frame in sprites) > 64 << 10:
         raise SourceError("CAPACITY", "Native impact flash inventory exceeds its bound")
+    if len(decal_sprites) > 64 or len(decal_specs) > 254 or sum(len(frame.rgba) for frame in decal_sprites) > 16 << 10:
+        raise SourceError("CAPACITY", "Native impact decal inventory exceeds its bound")
+
     lines = []
     for index, frame in enumerate(sprites):
         lines.append(f"static const uint8_t impact_pixels_{index}[] = {{")
@@ -181,6 +352,28 @@ def impact_header(path, expected_sha, selected_maps, definitions):
         lines.append(f"    [{index}] = {{")
         for weapon in sorted({key[0] for key in routes}):
             rows = ",".join(f"[{material}] = {program}" for (wid, material), program in sorted(routes.items()) if wid == weapon)
+            lines.append(f"        [{weapon}] = {{{rows}}},")
+        lines.append("    },")
+    lines += ["};"]
+
+    # Emit persistent bullet-hole & plasma-scorch decal tables.
+    for index, dframe in enumerate(decal_sprites):
+        lines.append(f"static const uint8_t decal_pixels_{index}[] = {{")
+        lines.extend("    " + ",".join(str(byte) for byte in dframe.rgba[i:i+32]) + "," for i in range(0, len(dframe.rgba), 32))
+        lines.append("};")
+    lines += ["static const HcEffectFrame decal_frames[] = {"]
+    for i, dframe in enumerate(decal_sprites):
+        lines.append(f"    {{decal_pixels_{i},sizeof(decal_pixels_{i}),{dframe.width},{dframe.height},{dframe.blend}}},")
+    lines += ["};", "static const ImpactDecalSpec decal_specs[] = {"]
+    for base_idx, base_rad, glow_idx, glow_rad in decal_specs:
+        lines.append(f"    {{{base_idx},{glow_idx},{base_rad},{glow_rad}}},")
+    lines += ["};", "static const uint8_t decal_map_edition[HC_MAPS] = {"]
+    lines.append("    " + ",".join(f"[{index}] = {ed}" for index, ed in sorted(map_editions.items())))
+    lines += ["};", "static const uint8_t decal_routes[2][HC_WEAPONS][HC_MATCH_MATERIAL_TYPES] = {"]
+    for ed_idx, routes in sorted(decal_bindings.items()):
+        lines.append(f"    [{ed_idx}] = {{")
+        for weapon in sorted({key[0] for key in routes}):
+            rows = ",".join(f"[{material}] = {spec_id}" for (wid, material), spec_id in sorted(routes.items()) if wid == weapon)
             lines.append(f"        [{weapon}] = {{{rows}}},")
         lines.append("    },")
     return ("\n".join(lines + ["};", ""])).encode("ascii")

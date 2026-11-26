@@ -21,6 +21,8 @@ WEAPON_NAMES = ("pistol", "assault rifle", "sniper rifle", "rocket launcher",
                 "plasma_cannon", "flamethrower")
 Q16 = 1 << 16
 NTSC_TICKS = 30
+WEAPON_BATTERY_FLAG = 1 << 11
+RETAIL_NEEDLER_SUPERCOMBINE_COUNT = 7
 XBE_SHA256 = "4094e994243ddeae3f1b478bde6a7ee81498218ccd7c9d7bc2327db547d95aae"
 GRAVITY_OFFSET = 0x1F53E8
 RESPAWN_OFFSET = 0xF6BEB
@@ -194,7 +196,11 @@ def _source_health(reader, definitions, biped):
 
 
 def _source_powerups(reader, retained):
-    paths = {"powerups\\over shield": "overshield", "powerups\\active camouflage": "active_camouflage"}
+    paths = {
+        "powerups\\over shield": "overshield",
+        "powerups\\active camouflage": "active_camouflage",
+        "powerups\\health pack": "health_pack",
+    }
     powerups = {}
     for tag in retained["tags"]:
         role = paths.get(tag["name"])
@@ -212,6 +218,81 @@ def _source_powerups(reader, retained):
             "powerup_time": _scalar(data, "powerup time"),
         }
     return powerups
+
+
+def _source_pickups(reader, definitions, sources, powerups, grenade_rules, weapon_datums):
+    weapon_by_datum = {
+        datum: (index, WEAPON_NAMES[index])
+        for index, datum in weapon_datums.items()
+        if datum
+    }
+    powerup_by_datum = {
+        row["source"]["datum"]: role
+        for role, row in powerups.items()
+    }
+    grenade_by_datum = {
+        row["equipment_datum"]: index
+        for index, row in enumerate(grenade_rules)
+    }
+    collection_layout = fields(definitions, "ItemCollection")
+    spawn_offset = collection_layout["default spawn time"][0]
+    collections = []
+    for tag in sorted((t for t in reader.tags if t.group_name == "itmc"), key=lambda t: t.datum):
+        default_spawn_time = struct.unpack("<h", reader.read(tag.address + spawn_offset, 2))[0]
+        count, pointer, stride, kind = _block(reader, definitions, tag.address, "ItemCollection", "permutations")
+        if count > 64:
+            raise SourceError("CAPACITY", "Item collection permutation count exceeds limits")
+        item_layout = fields(definitions, kind)
+        item_offset = item_layout["item"][0]
+        weight_offset = item_layout["weight"][0]
+        raw_items = reader.read(pointer, count * stride) if count else b""
+        permutations = []
+        for idx in range(count):
+            offset = idx * stride
+            item_datum = _dependency(reader, pointer + offset + item_offset)
+            weight = struct.unpack_from("<f", raw_items, offset + weight_offset)[0]
+            if not math.isfinite(weight) or weight < 0:
+                raise SourceError("INTEGRITY", "Item collection permutation has invalid weight")
+            ref = _source_ref(reader, item_datum)
+            if ref is None:
+                role = {"kind": "empty"}
+            elif ref["class"] == "weap" and item_datum in weapon_by_datum:
+                wid, wname = weapon_by_datum[item_datum]
+                role = {"kind": "weapon", "weapon": wid, "weapon_name": wname}
+            elif ref["class"] == "eqip" and item_datum in powerup_by_datum:
+                role = {"kind": "powerup", "role": powerup_by_datum[item_datum]}
+            elif ref["class"] == "eqip" and item_datum in grenade_by_datum:
+                role = {"kind": "grenade", "grenade": grenade_by_datum[item_datum]}
+            else:
+                role = {"kind": "other"}
+            permutations.append({"index": idx, "weight": weight, "item": ref, "role": role})
+        collections.append({
+            "datum": tag.datum,
+            "path": tag.name,
+            "default_spawn_time": default_spawn_time,
+            "permutations": permutations,
+        })
+    return collections
+
+
+def _effect_durations(reader, definitions, datum):
+    if datum == 0xFFFFFFFF:
+        return []
+    tag = reader.tag(datum)
+    if tag is None or tag.group_name != "effe":
+        raise SourceError("INTEGRITY", "Gameplay effect dependency is invalid")
+    count, pointer, stride, kind = _block(reader, definitions, tag.address, "Effect", "events")
+    if count > 64:
+        raise SourceError("CAPACITY", "Gameplay effect event count exceeds limits")
+    event_layout = fields(definitions, kind)
+    offset = event_layout["duration bounds"][0]
+    durations = []
+    for event in range(count):
+        low, high = struct.unpack("<2f", reader.read(pointer + event * stride + offset, 8))
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise SourceError("INTEGRITY", "Gameplay effect duration is not finite")
+        durations.append([low, high])
+    return durations
 
 
 def _effect_parts(reader, definitions, datum):
@@ -419,7 +500,9 @@ def _weapon_sources(reader, definitions, retained, ids):
     output = {}
     for index in ids:
         name = WEAPON_NAMES[index]
-        tag = by_name.get("weapons\\" + name + "\\" + name)
+        tag = by_name.get("weapons\\needler\\mp_needler") if name == "needler" else None
+        if tag is None:
+            tag = by_name.get("weapons\\" + name + "\\" + name)
         if tag is None:
             raise SourceError("MISSING_SOURCE", "Owned weapon tag is missing: " + name)
         data = tag["data"]
@@ -431,6 +514,9 @@ def _weapon_sources(reader, definitions, retained, ids):
             impact = tags.get(_datum(projectile["data"], "impact damage"))
             if impact is not None and impact["class"] != "jpt!":
                 raise SourceError("INTEGRITY", "Projectile damage tag is mistyped")
+            attached_damage = tags.get(_datum(projectile["data"], "attached detonation damage"))
+            if attached_damage is not None and attached_damage["class"] != "jpt!":
+                raise SourceError("INTEGRITY", "Projectile attached damage tag is mistyped")
             effects = []
             firing_visuals = []
             for effect in _block_rows(trigger, "firing effects"):
@@ -441,8 +527,28 @@ def _weapon_sources(reader, definitions, retained, ids):
             terminal_parts = _effect_parts(reader, definitions, _datum(projectile["data"], "effect"))
             terminal_damage = [{"part": part, "damage": tags[part["datum"]]}
                                for part in terminal_parts if part["class"] == "jpt!" and part["datum"] in tags]
+            super_parts = _effect_parts(reader, definitions, _datum(projectile["data"], "super detonation"))
+            super_detonation_damage = [{"part": part, "damage": tags[part["datum"]]}
+                                       for part in super_parts if part["class"] == "jpt!" and part["datum"] in tags]
+            burn_effect = None
+            if name == "flamethrower":
+                burn_datums = set()
+                for mr in _block_rows(projectile["data"], "projectile material response"):
+                    for role in ("default effect", "potential effect", "detonation effect"):
+                        eff_ref = _source_ref(reader, _datum(mr, role))
+                        if eff_ref and eff_ref["class"] == "effe" and eff_ref["path"] == "weapons\\flamethrower\\effects\\burning":
+                            burn_datums.add(eff_ref["datum"])
+                if len(burn_datums) == 1:
+                    eff_datum = next(iter(burn_datums))
+                    burn_effect = {
+                        "source": _source_ref(reader, eff_datum, "effe"),
+                        "durations": _effect_durations(reader, definitions, eff_datum),
+                    }
             triggers.append({"tag_fields": trigger, "projectile": projectile, "impact_damage": impact,
+                             "attached_damage": attached_damage,
                              "terminal_damage": terminal_damage,
+                             "super_detonation_damage": super_detonation_damage,
+                             "burn_effect": burn_effect,
                              "terminal_sounds": [part for part in terminal_parts if part["class"] == "snd!"],
                              "sounds": effects, "firing_visuals": firing_visuals,
                              "projectile_visuals": _projectile_visual(reader, definitions, projectile["data"])})
@@ -613,7 +719,24 @@ def _plasma_trigger(source, thermal, edition):
             "misfire_start": _round_fixed(start, 1 << 24), "misfire_chance": _round_fixed(chance, 1 << 24)}
 
 
-def _plasma_aim(source, biped, globals_data):
+def _damage_native(damage_data, health):
+    material = health["raw_body_material"]
+    base = _scalar(damage_data, "damage lower bound")
+    low, high = _numbers(damage_data, "damage upper bound", 2)
+    flesh = _scalar(damage_data, health["body_material"]) * material["body damage multiplier"]
+    shield = _scalar(damage_data, health["shield_material"]) * material["shield damage multiplier"]
+    if not (0 <= base <= high and 0 <= low <= high and 0 <= flesh <= 16 and 0 <= shield <= 16):
+        raise SourceError("INTEGRITY", "Original damage profile is outside validated bounds")
+    return {
+        "base": _round_fixed(base),
+        "minimum": _round_fixed(low),
+        "maximum": _round_fixed(high),
+        "flesh_modifier": _round_fixed(flesh),
+        "shield_modifier": _round_fixed(shield),
+    }
+
+
+def _weapon_aim(source, biped, globals_data, *, label="weapon"):
     weapon = source["tag"]["data"]
     autoaim = _scalar(weapon, "autoaim angle")
     magnetism = _scalar(weapon, "magnetism angle")
@@ -626,18 +749,201 @@ def _plasma_aim(source, biped, globals_data):
     if (not 0 < autoaim <= magnetism <= math.pi / 2 or not 0 <= deviation <= math.pi / 2 or
         not 0 < autoaim_range <= 4096 or not 0 < magnetism_range <= 4096 or
         not 0 <= width <= 1 or not 0 <= guidance <= 1 or _scalar(weapon, "zoom levels")):
-        raise SourceError("UNSUPPORTED_EDITION", "Unexpected plasma pistol aim profile")
+        raise SourceError("UNSUPPORTED_EDITION", f"Unexpected {label} aim profile")
     return {"autoaim_turn": _radians(autoaim), "magnetism_turn": _radians(magnetism),
             "deviation_turn": _radians(max(autoaim, deviation)),
             "autoaim_range": _round_fixed(autoaim_range), "magnetism_range": _round_fixed(magnetism_range),
             "target_width": _round_fixed(width), "player_guidance": _round_fixed(guidance)}
 
 
-def _weapon_native(source, health, physics):
+def _plasma_aim(source, biped, globals_data):
+    return _weapon_aim(source, biped, globals_data, label="plasma pistol")
+
+
+def _needler_rules(source, health, physics):
+    if physics.xbe_sha256 != XBE_SHA256:
+        raise SourceError("MISSING_SOURCE", "Needler supercombine requires verified retail physics")
+    if source["tag"]["name"] not in ("weapons\\needler\\needler", "weapons\\needler\\mp_needler") or len(source["triggers"]) != 1:
+        raise SourceError("MISSING_SOURCE", "Needler requires a single original trigger binding")
+    trigger_row = source["triggers"][0]
+    projectile = trigger_row["projectile"]["data"]
+    timer = _numbers(projectile, "timer", 2)
+    det_mode = _scalar(projectile, "detonation timer starts")
+    guidance = _scalar(projectile, "guided angular velocity")
+    attached = trigger_row.get("attached_damage")
+    super_entries = [
+        entry for entry in trigger_row.get("super_detonation_damage", ())
+        if _scalar(entry["damage"]["data"], "damage lower bound") > 0
+        or any(_numbers(entry["damage"]["data"], "damage upper bound", 2))
+    ]
+    if (timer[0] != timer[1] or not _duration(timer[0]) or det_mode != 2 or
+        not 0 < guidance < math.tau or attached is None or attached.get("class") != "jpt!" or
+        len(super_entries) != 1):
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected needler fuse, homing or supercombine profile")
+    part = super_entries[0]["part"]
+    blast_data = super_entries[0]["damage"]["data"]
+    inner, outer = _numbers(blast_data, "radius", 2)
+    acceleration = _values(blast_data, "damage instantaneous acceleration")[0]["value"]
+    if (part["event"] != 0 or tuple(part["delay"]) != (0.0, 0.0) or part["environment"] > 1 or
+        part["violence"] or not 0 <= inner < outer or len(acceleration) != 3 or any(acceleration[1:])):
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected needler supercombine blast profile")
+    attached_damage = _damage_native(attached["data"], health)
+    if not attached_damage["maximum"]:
+        raise SourceError("MISSING_SOURCE", "Needler attached detonation damage is zero")
+    return {
+        "fuse_ticks": _duration(timer[0]),
+        "supercombine_count": RETAIL_NEEDLER_SUPERCOMBINE_COUNT,
+        "guidance_turn": _radians(guidance / NTSC_TICKS),
+        "attached_damage": attached_damage,
+        "supercombine_blast": {
+            "damage": _damage_native(blast_data, health),
+            "inner": _round_fixed(inner),
+            "outer": _round_fixed(outer),
+            "core": _round_fixed(_scalar(blast_data, "damage aoe core radius")),
+            "impulse": _per_tick(acceleration[0] * health["acceleration_scale"]),
+        },
+    }
+
+
+def _plasma_stun_rules(source, movement):
+    if source["tag"]["name"] != "weapons\\plasma rifle\\plasma rifle" or len(source["triggers"]) != 1:
+        raise SourceError("MISSING_SOURCE", "Plasma rifle stun requires its single original trigger")
+    impact = source["triggers"][0]["impact_damage"]
+    if impact is None or impact.get("class") != "jpt!":
+        raise SourceError("MISSING_SOURCE", "Plasma rifle impact damage is missing")
+    damage = impact["data"]
+    stun = _scalar(damage, "damage stun")
+    max_stun = _scalar(damage, "damage maximum stun")
+    stun_time = _scalar(damage, "damage stun time")
+    turn_penalty = _scalar(movement, "stun turning penalty")
+    move_penalty = _scalar(movement, "stun movement penalty")
+    stun_ticks = _duration(stun_time) if stun_time >= 0 else 0
+    if (not 0 < stun <= max_stun <= 1.0 or not stun_ticks or
+        not 0 <= turn_penalty <= 1.0 or not 0 <= move_penalty <= 1.0):
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected plasma rifle stun profile")
+    return {
+        "stun_ticks": stun_ticks,
+        "turn_scale_q16": _round_fixed(1.0 - turn_penalty * max_stun),
+        "move_scale_q16": _round_fixed(1.0 - move_penalty * max_stun),
+    }
+
+
+def _flamethrower_burn_rules(source, health):
+    if source["tag"]["name"] != "weapons\\flamethrower\\flamethrower" or len(source["triggers"]) != 1:
+        raise SourceError("MISSING_SOURCE", "Flamethrower burn requires its single original trigger")
+    trigger_row = source["triggers"][0]
+    projectile = trigger_row["projectile"]["data"]
+    timer = _numbers(projectile, "timer", 2)
+    det_mode = _scalar(projectile, "detonation timer starts")
+    terminal = [
+        entry for entry in trigger_row["terminal_damage"]
+        if _scalar(entry["damage"]["data"], "damage lower bound") > 0
+        or any(_numbers(entry["damage"]["data"], "damage upper bound", 2))
+    ]
+    burn_effect = trigger_row.get("burn_effect")
+    durations = burn_effect.get("durations", ()) if isinstance(burn_effect, dict) else ()
+    if (not 0 < timer[0] <= timer[1] or det_mode != 0 or len(terminal) != 1 or not durations):
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected flamethrower burn lifetime or effect profile")
+    duration_ticks = _duration(timer[0])
+    tick_interval = _duration(durations[0][0])
+    blast_data = terminal[0]["damage"]["data"]
+    inner, outer = _numbers(blast_data, "radius", 2)
+    if (not duration_ticks or not tick_interval or not 0 <= inner <= outer or outer > 16.0 or
+        any(low <= 0 or high < low for low, high in durations)):
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected flamethrower burn interval or radius")
+    tick_damage = _damage_native(blast_data, health)
+    if not tick_damage["maximum"]:
+        raise SourceError("MISSING_SOURCE", "Flamethrower burn tick damage is zero")
+    return {
+        "duration_ticks": duration_ticks,
+        "tick_interval": tick_interval,
+        "tick_damage": tick_damage,
+        "radius": _round_fixed(outer),
+    }
+
+
+def _powerups_native(powerups, health):
+    for role in ("overshield", "active_camouflage", "health_pack"):
+        if role not in powerups:
+            raise SourceError("MISSING_SOURCE", "Missing original powerup equipment tag: " + role)
+    overshield = powerups["overshield"]
+    camo = powerups["active_camouflage"]
+    health_pack = powerups["health_pack"]
+    if (overshield["powerup_type"] != 2 or overshield["powerup_time"] <= 0 or
+        camo["powerup_type"] != 3 or camo["powerup_time"] <= 0 or
+        health_pack["powerup_type"] != 5):
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected powerup equipment type or duration")
+    raw_health = health["raw_health"]
+    overshield_ticks = _duration(overshield["powerup_time"])
+    camo_ticks = _duration(camo["powerup_time"])
+    if not overshield_ticks or not camo_ticks:
+        raise SourceError("UNSUPPORTED_EDITION", "Powerup duration resolved to zero ticks")
+    return {
+        "overshield_ticks": overshield_ticks,
+        "camo_ticks": camo_ticks,
+        "overshield_amount": _round_fixed(2 * raw_health["maximum shield vitality"]),
+        "health_pack_amount": _round_fixed(raw_health["maximum body vitality"]),
+        "health_datum": health_pack["source"]["datum"],
+        "overshield_datum": overshield["source"]["datum"],
+        "camo_datum": camo["source"]["datum"],
+    }
+
+
+def _weapon_zoom(weapon_data):
+    levels = _scalar(weapon_data, "zoom levels")
+    mag_low, mag_high = _numbers(weapon_data, "zoom magnification range", 2)
+    if not isinstance(levels, int) or not 0 <= levels <= 4:
+        raise SourceError("UNSUPPORTED_EDITION", "Weapon zoom level count is outside native range")
+    if levels:
+        if not 1.0 <= mag_low <= mag_high <= 255.0:
+            raise SourceError("UNSUPPORTED_EDITION", "Weapon zoom magnification bounds are invalid")
+        return {
+            "zoom_levels": levels,
+            "zoom_min_q8": round(Fraction(mag_low) * 256),
+            "zoom_max_q8": round(Fraction(mag_high) * 256),
+        }
+    return {"zoom_levels": 0, "zoom_min_q8": 0, "zoom_max_q8": 0}
+
+
+def _weapon_melee(source, health):
+    timing = {row["role"]: row for row in source["animation_timing"]}
+    melee_clip = timing.get("melee")
+    melee = source["melee"]
+    if melee is None or melee_clip is None:
+        return None
+    if melee["class"] != "jpt!" or melee_clip["key_frame"] >= melee_clip["frame_count"]:
+        raise SourceError("INTEGRITY", "Original first-person melee timing or damage is invalid")
+    melee_frames = melee_clip["frame_count"]
+    return {
+        "melee_ticks": melee_frames - (melee_frames >> 2),
+        "melee_key": melee_clip["key_frame"],
+        "melee_damage": _damage_native(melee["data"], health),
+    }
+
+
+def _weapon_native(source, health, physics, *, map_sha256=None, map_weapon_datum=None):
     issues = []
+    weapon_data = source["tag"]["data"]
+    weapon_name = source["tag"]["name"]
+    ammo_kind = 1 if (_scalar(weapon_data, "weapon flags") & WEAPON_BATTERY_FLAG) else 0
+    zoom = _weapon_zoom(weapon_data)
+    if map_weapon_datum is not None:
+        weapon_datum = map_weapon_datum
+    else:
+        weapon_datum = (
+            source["tag"]["datum"]
+            if map_sha256 is None or source.get("source_cache_sha256") == map_sha256
+            else 0
+        )
     trigger_rows = source["triggers"]
     if not trigger_rows:
         return {}, ["No primary trigger"]
+    plasma_pistol = weapon_name == "weapons\\plasma pistol\\plasma pistol"
+    if plasma_pistol:
+        melee = _weapon_melee(source, health)
+        if melee is None:
+            return {}, ["Plasma pistol melee source missing"]
+        return {"ammo_kind": ammo_kind, **zoom, **melee, "weapon_datum": weapon_datum}, []
     if len(trigger_rows) > 1:
         issues.append("Additional trigger and charge state")
     trigger = trigger_rows[0]["tag_fields"]
@@ -646,16 +952,20 @@ def _weapon_native(source, health, physics):
     terminal = [entry for entry in trigger_rows[0]["terminal_damage"]
                 if _scalar(entry["damage"]["data"], "damage lower bound") > 0 or
                 any(_numbers(entry["damage"]["data"], "damage upper bound", 2))]
-    rocket = source["tag"]["name"] == "weapons\\rocket launcher\\rocket launcher"
-    shotgun = source["tag"]["name"] == "weapons\\shotgun\\shotgun"
+    rocket = weapon_name == "weapons\\rocket launcher\\rocket launcher"
+    shotgun = weapon_name == "weapons\\shotgun\\shotgun"
+    needler = weapon_name in ("weapons\\needler\\needler", "weapons\\needler\\mp_needler")
+    plasma_rifle = weapon_name == "weapons\\plasma rifle\\plasma rifle"
+    fuel_rod = weapon_name == "weapons\\plasma_cannon\\plasma_cannon"
+    flamethrower = weapon_name == "weapons\\flamethrower\\flamethrower"
     blast = {}
-    if rocket:
-        if damage is not None or len(terminal) != 1:
-            issues.append("Rocket terminal damage source is ambiguous")
+    if rocket or fuel_rod:
+        if (rocket and damage is not None) or len(terminal) != 1:
+            issues.append("Explosive terminal damage source is ambiguous")
         else:
             part = terminal[0]["part"]
-            if part["event"] != 0 or part["delay"] != (0.0, 0.0) or part["environment"] > 1 or part["violence"]:
-                issues.append("Rocket terminal damage needs event scheduling")
+            if part["event"] != 0 or tuple(part["delay"]) != (0.0, 0.0) or part["environment"] > 1 or part["violence"]:
+                issues.append("Explosive terminal damage needs event scheduling")
             else:
                 damage = terminal[0]["damage"]
                 data = damage["data"]
@@ -666,73 +976,115 @@ def _weapon_native(source, health, physics):
                 acceleration = _values(data, "damage instantaneous acceleration")[0]["value"]
                 if (not 0 <= inner < outer or not 0 < final < initial or begin != 0 or end <= 0 or
                     _scalar(data, "flags") or len(acceleration) != 3 or any(acceleration[1:])):
-                    issues.append("Rocket terminal radius or air speed profile is unsupported")
+                    issues.append("Explosive terminal radius or air speed profile is unsupported")
                 else:
-                    blast = {"terminal_ready": 1, "terminal_speed": _round_fixed(final),
-                             "deceleration_q24": _round_fixed((initial * initial - final * final) / (2 * end), 1 << 24),
-                             "blast_inner": _round_fixed(inner), "blast_outer": _round_fixed(outer),
-                             "blast_core": _round_fixed(_scalar(data, "damage aoe core radius")),
-                             "blast_impulse": _per_tick(acceleration[0] * health["acceleration_scale"])}
-    magazine_index = _scalar(trigger, "magazine")
-    if not 0 <= magazine_index < len(source["magazines"]):
-        issues.append("Battery or missing magazine")
+                    blast = {
+                        "terminal_ready": int(rocket),
+                        "fuel_rod_ready": int(fuel_rod),
+                        "terminal_speed": _round_fixed(final),
+                        "deceleration_q24": _round_fixed(
+                            (Fraction(initial) ** 2 - Fraction(final) ** 2) / (2 * Fraction(end)), 1 << 24),
+                        "blast_inner": _round_fixed(inner), "blast_outer": _round_fixed(outer),
+                        "blast_core": _round_fixed(_scalar(data, "damage aoe core radius")),
+                        "blast_impulse": _per_tick(acceleration[0] * health["acceleration_scale"]),
+                    }
+    if ammo_kind == 1:
         magazine = None
     else:
-        magazine = source["magazines"][magazine_index]["tag_fields"]
-        if _scalar(magazine, "flags") != (2 if shotgun else 0):
-            issues.append("Special magazine semantics")
+        magazine_index = _scalar(trigger, "magazine")
+        if not 0 <= magazine_index < len(source["magazines"]):
+            issues.append("Battery or missing magazine")
+            magazine = None
+        else:
+            magazine = source["magazines"][magazine_index]["tag_fields"]
+            if _scalar(magazine, "flags") != (2 if shotgun else 0):
+                issues.append("Special magazine semantics")
     rates = _numbers(trigger, "maximum rate of fire", 2)
-    if rates[0] <= 0 or rates[0] != rates[1]:
+    ramping = needler or plasma_rifle
+    if rates[0] <= 0 or rates[1] < rates[0] or (not ramping and rates[0] != rates[1]):
         issues.append("Trigger rate ramp or charge")
     if _scalar(trigger, "charging time") != 0 or _scalar(trigger, "spew time") != 0:
         issues.append("Charge or spew state")
     if _scalar(trigger, "distribution function") != 0 or _scalar(trigger, "distribution angle") != 0:
         issues.append("Non-point projectile distribution")
     drag = {}
-    if shotgun:
+    max_range = _scalar(projectile, "maximum range")
+    effective_range = max_range
+    if shotgun or plasma_rifle:
         begin, end = _numbers(projectile, "air damage range", 2)
         initial = _scalar(projectile, "initial velocity")
         final = _scalar(projectile, "final velocity")
-        if (not 0 <= begin < end <= _scalar(projectile, "maximum range") or not 0 < final < initial or
+        if effective_range <= 0 and plasma_rifle:
+            effective_range = end
+        if (not 0 <= begin < end <= effective_range or not 0 < final < initial or
                 _scalar(projectile, "flags") or _scalar(projectile, "minimum velocity")):
-            issues.append("Shotgun pellet flight profile is unsupported")
+            issues.append("Projectile drag flight profile is unsupported")
         else:
             drag = {"terminal_speed": _round_fixed(final), "drag_start": _round_fixed(begin),
                     "deceleration_q24": _round_fixed(
-                        (Fraction(initial)**2 - Fraction(final)**2) / (2 * (Fraction(end) - Fraction(begin))), 1 << 24)}
+                        (Fraction(initial) ** 2 - Fraction(final) ** 2) / (2 * (Fraction(end) - Fraction(begin))), 1 << 24)}
+    elif fuel_rod:
+        begin, end = _numbers(projectile, "air damage range", 2)
+        if effective_range <= 0:
+            effective_range = end
+    elif flamethrower:
+        if _scalar(projectile, "initial velocity") <= 0 or _scalar(projectile, "final velocity") != 0.0:
+            issues.append("Flamethrower speed profile is unsupported")
     elif not blast and _scalar(projectile, "initial velocity") != _scalar(projectile, "final velocity"):
         issues.append("Projectile speed transition")
-    if _scalar(projectile, "guided angular velocity") != 0:
+    guidance = _scalar(projectile, "guided angular velocity")
+    if needler:
+        if not 0 < guidance < math.tau:
+            issues.append("Needler guidance rate is invalid")
+    elif guidance != 0:
         issues.append("Guided projectile")
-    if _numbers(projectile, "timer", 2) != [0.0, 0.0] or _scalar(projectile, "arming time") != 0:
+    timer = _numbers(projectile, "timer", 2)
+    det_mode = _scalar(projectile, "detonation timer starts")
+    projectile_lifetime_ticks = 0
+    if needler:
+        if timer[0] != timer[1] or not _duration(timer[0]) or det_mode != 2 or _scalar(projectile, "arming time") != 0:
+            issues.append("Needler fuse timer is invalid")
+        else:
+            attached = trigger_rows[0].get("attached_damage")
+            super_entries = [
+                entry for entry in trigger_rows[0].get("super_detonation_damage", ())
+                if _scalar(entry["damage"]["data"], "damage lower bound") > 0
+                or any(_numbers(entry["damage"]["data"], "damage upper bound", 2))
+            ]
+            if attached is None or attached.get("class") != "jpt!" or len(super_entries) != 1:
+                issues.append("Needler attached or supercombine damage missing")
+    elif flamethrower:
+        burn_effect = trigger_rows[0].get("burn_effect")
+        burn_durations = burn_effect.get("durations", ()) if isinstance(burn_effect, dict) else ()
+        if (not 0 < timer[0] <= timer[1] or det_mode != 0 or _scalar(projectile, "arming time") != 0 or
+            not _duration(timer[0]) or len(terminal) != 1 or not burn_durations or not _duration(burn_durations[0][0])):
+            issues.append("Flamethrower lifetime or burn source incomplete")
+        else:
+            projectile_lifetime_ticks = _duration(timer[0])
+    elif timer != [0.0, 0.0] or _scalar(projectile, "arming time") != 0:
         issues.append("Timed projectile")
-    if _scalar(projectile, "maximum range") <= 0:
+    if effective_range <= 0:
         issues.append("Non-positive hard projectile range")
     if damage is None:
         issues.append("No direct projectile damage")
     else:
         damage_data = damage["data"]
-        if (not blast and _numbers(damage_data, "radius", 2) != [0.0, 0.0]) or _scalar(damage_data, "damage side effect") != 0:
+        damage_rad = _numbers(damage_data, "radius", 2)
+        if (not blast and not flamethrower and damage_rad != [0.0, 0.0]) or _scalar(damage_data, "damage side effect") != 0:
             issues.append("Area damage or damage side effect")
+        if plasma_rifle and (_scalar(damage_data, "damage stun") <= 0 or _duration(_scalar(damage_data, "damage stun time")) <= 0):
+            issues.append("Plasma rifle stun source missing")
     # All original fields above remain in the cooked evidence even when the
     # native path cannot bind that weapon.
     if issues:
         return {}, issues
     flags = _scalar(trigger, "flags")
-    damage_range = _numbers(damage_data, "damage upper bound", 2)
-    minimum = _scalar(damage_data, "damage lower bound")
     spread = _numbers(trigger, "error angle", 2)
-    material = health["raw_body_material"]
     timing = {row["role"]: row for row in source["animation_timing"]}
     reload_clip = timing.get("reload_empty")
-    melee_clip = timing.get("melee")
-    melee = source["melee"]
-    if reload_clip is None or not reload_clip["frame_count"] or melee is None or melee_clip is None:
+    melee = _weapon_melee(source, health)
+    if melee is None or (ammo_kind == 0 and (reload_clip is None or not reload_clip["frame_count"])):
         return {}, ["First-person reload or melee source missing"]
-    if melee["class"] != "jpt!" or melee_clip["key_frame"] >= melee_clip["frame_count"]:
-        raise SourceError("INTEGRITY", "Original first-person melee timing or damage is invalid")
-    melee_frames = melee_clip["frame_count"]
-    melee_data = melee["data"]
     reload = {}
     if shotgun:
         phases = ("reload_enter", "reload_exit_empty", "reload_exit_full")
@@ -748,43 +1100,46 @@ def _weapon_native(source, health, physics):
     spacing = _scalar(trigger, "projectiles between contrails")
     rise = _scalar(trigger, "firing acceleration rate")
     fall = _scalar(trigger, "firing deceleration rate")
-    if trail and (not isinstance(spacing, int) or not 0 <= spacing <= 32767 or
-                  not 0 <= rise <= 1 or not 0 <= fall <= 1):
+    if (trail or rates[0] < rates[1]) and (not 0 <= rise <= 1 or not 0 <= fall <= 1):
+        raise SourceError("INTEGRITY", "Original fire rate ramp is invalid")
+    if trail and (not isinstance(spacing, int) or not 0 <= spacing <= 32767):
         raise SourceError("INTEGRITY", "Original tracer cadence is invalid")
+    damage_native = _damage_native(damage_data, health)
+    interval_min_q16 = _round_fixed(Fraction(NTSC_TICKS) / Fraction(rates[1]))
+    interval_max_q16 = _round_fixed(Fraction(NTSC_TICKS) / Fraction(rates[0]))
+    special_mode = bool(blast or needler or plasma_rifle or flamethrower)
     native = {
-        "magazine": _scalar(magazine, "rounds loaded maximum"),
-        "initial_ammo": _scalar(magazine, "rounds total initial"),
-        "reserve_maximum": _scalar(magazine, "rounds reserved maximum"),
+        "magazine": _scalar(magazine, "rounds loaded maximum") if magazine is not None else 0,
+        "initial_ammo": _scalar(magazine, "rounds total initial") if magazine is not None else 0,
+        "reserve_maximum": _scalar(magazine, "rounds reserved maximum") if magazine is not None else 0,
         "rounds_per_shot": _scalar(trigger, "rounds per shot"),
-        "rounds_reloaded": _scalar(magazine, "rounds reloaded"),
-        "reload_ticks": reload_clip["frame_count"],
-        "chamber_ticks": _duration(_scalar(magazine, "chamber time")),
+        "rounds_reloaded": _scalar(magazine, "rounds reloaded") if magazine is not None else 0,
+        "reload_ticks": reload_clip["frame_count"] if ammo_kind == 0 else 0,
+        "chamber_ticks": _duration(_scalar(magazine, "chamber time")) if magazine is not None else 0,
         "pellets": _scalar(trigger, "projectiles per shot"),
         "spread_min": _radians(spread[0]), "spread_max": _radians(spread[1]),
-        "interval_q16": _round_fixed(Fraction(NTSC_TICKS) / Fraction(rates[0])),
+        "interval_q16": interval_max_q16,
+        "interval_min_q16": interval_min_q16,
+        "interval_max_q16": interval_max_q16,
         "velocity": _round_fixed(_scalar(projectile, "initial velocity")),
-        "range": _round_fixed(_scalar(projectile, "maximum range")),
+        "range": _round_fixed(effective_range),
         "gravity": _round_fixed(_scalar(projectile, "air gravity scale") * physics.gravity),
         "radius": _round_fixed(_scalar(projectile, "collision radius")),
-        "damage_min": _round_fixed(damage_range[0]), "damage_max": _round_fixed(damage_range[1]),
-        "damage_base": _round_fixed(minimum),
-        "flesh_modifier": _round_fixed(_scalar(damage_data, health["body_material"]) *
-                                      material["body damage multiplier"]),
-        "shield_modifier": _round_fixed(_scalar(damage_data, health["shield_material"]) *
-                                       material["shield damage multiplier"]),
-        "direct_ready": int(not blast), "semi_automatic": int(bool(flags & 8)),
+        "damage_min": damage_native["minimum"], "damage_max": damage_native["maximum"],
+        "damage_base": damage_native["base"],
+        "flesh_modifier": damage_native["flesh_modifier"],
+        "shield_modifier": damage_native["shield_modifier"],
+        "direct_ready": int(not special_mode), "semi_automatic": int(bool(flags & 8)),
         "headshot": int(bool(_scalar(damage_data, "damage flags") & 2)),
-        "melee_ticks": melee_frames - (melee_frames >> 2),
-        "melee_key": melee_clip["key_frame"],
-        "melee_damage": {
-            "base": _round_fixed(_scalar(melee_data, "damage lower bound")),
-            "minimum": _round_fixed(_numbers(melee_data, "damage upper bound", 2)[0]),
-            "maximum": _round_fixed(_numbers(melee_data, "damage upper bound", 2)[1]),
-            "flesh_modifier": _round_fixed(_scalar(melee_data, health["body_material"]) *
-                                           material["body damage multiplier"]),
-            "shield_modifier": _round_fixed(_scalar(melee_data, health["shield_material"]) *
-                                            material["shield damage multiplier"]),
-        },
+        "ammo_kind": ammo_kind,
+        **zoom,
+        "projectile_lifetime_ticks": projectile_lifetime_ticks,
+        "burn_ready": int(flamethrower),
+        "needle_ready": int(needler),
+        "plasma_rifle_ready": int(plasma_rifle),
+        "fuel_rod_ready": int(fuel_rod),
+        "weapon_datum": weapon_datum,
+        **melee,
         **blast,
         **drag,
         **reload,
@@ -792,6 +1147,9 @@ def _weapon_native(source, health, physics):
     if trail:
         native.update(has_contrail=1, rounds_between_tracers=spacing,
                       fire_rate_rise_q24=_round_fixed(rise, 1 << 24),
+                      fire_rate_fall_q24=_round_fixed(fall, 1 << 24))
+    elif rates[0] < rates[1]:
+        native.update(fire_rate_rise_q24=_round_fixed(rise, 1 << 24),
                       fire_rate_fall_q24=_round_fixed(fall, 1 << 24))
     return native, []
 
@@ -968,17 +1326,29 @@ def cook_gameplay_rules(reader, definitions, *, physics, pc_weapon_sources=None,
         if pc_weapon_sources is None or set(pc_weapon_sources) != {8, 9}:
             raise SourceError("MISSING_SOURCE", "Native PC fuel rod and flamethrower sources are required")
         sources.update(pc_weapon_sources)
+    native_weap_datums = {tag.name: tag.datum for tag in reader.tags if tag.group_name == "weap"}
+    weapon_datums = {}
     weapon_values = []
     support = []
     thermal_values = []
     for i in range(len(WEAPON_NAMES)):
-        native, issues = _weapon_native(sources[i], health, physics)
+        if sources[i].get("source_cache_sha256") == reader.sha256:
+            datum = sources[i]["tag"]["datum"]
+        else:
+            datum = native_weap_datums.get("weapons\\" + WEAPON_NAMES[i] + "\\" + WEAPON_NAMES[i], 0)
+        weapon_datums[i] = datum
+        native, issues = _weapon_native(sources[i], health, physics, map_sha256=reader.sha256, map_weapon_datum=datum)
         thermal, trigger_thermal = _weapon_thermal(sources[i])
         weapon_values.append(native)
         thermal_values.append(thermal)
         support.append({"id": i, "source": sources[i], "trigger_thermal": trigger_thermal,
                         "missing_native_semantics": issues})
     plasma = WEAPON_NAMES.index("plasma pistol")
+    needler_idx = WEAPON_NAMES.index("needler")
+    plasma_rifle_idx = WEAPON_NAMES.index("plasma rifle")
+    flamethrower_idx = WEAPON_NAMES.index("flamethrower")
+    powerups_source = _source_powerups(reader, retained)
+    pickup_collections = _source_pickups(reader, definitions, sources, powerups_source, grenade_rules, weapon_datums)
     return {
         "schema": "saturn-gameplay-rules-v1", "map": source_map, "edition": edition,
         "source_sha256": reader.sha256, "original_engine_sha256": physics.xbe_sha256,
@@ -991,14 +1361,20 @@ def cook_gameplay_rules(reader, definitions, *, physics, pc_weapon_sources=None,
                     "weapon_thermal": thermal_values,
                     "plasma_bolts": _plasma_bolts(sources[plasma], health, physics),
                     "plasma_trigger": _plasma_trigger(sources[plasma], support[plasma]["trigger_thermal"], edition),
-                    "plasma_aim": _plasma_aim(sources[plasma], biped["data"], globals_tag["data"])},
+                    "plasma_aim": _plasma_aim(sources[plasma], biped["data"], globals_tag["data"]),
+                    "needler_aim": _weapon_aim(sources[needler_idx], biped["data"], globals_tag["data"], label="needler"),
+                    "needler": _needler_rules(sources[needler_idx], health, physics),
+                    "plasma_stun": _plasma_stun_rules(sources[plasma_rifle_idx], movement),
+                    "flamethrower_burn": _flamethrower_burn_rules(sources[flamethrower_idx], health),
+                    "powerups": _powerups_native(powerups_source, health)},
         "source": {"globals_datum": globals_tag["datum"], "biped_datum": biped_id,
                    "biped_presentation": {
                        "model": _source_ref(reader, _datum(biped["data"], "model")),
                        "animation_graph": _source_ref(reader, _datum(biped["data"], "animation graph")),
                    },
                    "grenade_visuals": grenade_visuals,
-                   "health": health, "powerups": _source_powerups(reader, retained),
+                   "health": health, "powerups": powerups_source,
+                   "pickup_collections": pickup_collections,
                    "movement": movement, "controls": controls,
                    "weapons": support, "grenades": grenades, "slayer_starting_grenade_flags": starting_flags,
                    "world_sounds": [{"role": "teleport", "slot": 0x1b, **teleport_sound}]},
@@ -1007,7 +1383,7 @@ def cook_gameplay_rules(reader, definitions, *, physics, pc_weapon_sources=None,
             "The observed Xbox physics gravity and 30 Hz compile cadence are selected for the Saturn port; native PC executable parity has not been measured.",
             "Stock respawn floor is bound to the original executable; suicide penalties and variant-specific respawn rules are open.",
             "Weapon rows with unresolved native mechanics are unavailable and remain present with their source dependencies.",
-            "Grenade pickups use authored sites. Throw physics, item settling, equipment, vehicles and source animation playback are separate runtime work.",
+            "Grenade, weapon and powerup pickups use authored sites. Item settling, additional vehicles and source animation playback are separate runtime work.",
         ],
     }
 
@@ -1033,6 +1409,16 @@ def render_gameplay_header(rows):
     definitions = []
     by_value = {}
     runtime_rows = []
+
+    def intern(c_type, prefix, value, array_suffix=""):
+        key = (c_type, array_suffix, value)
+        name = by_value.get(key)
+        if name is None:
+            name = f"{prefix}_{len(definitions)}"
+            by_value[key] = name
+            definitions.append(f"static const {c_type} {name}{array_suffix} = {value};\n")
+        return name
+
     for row in rows:
         runtime = dict(row["runtime"])
         physics = runtime.pop("grenade_physics", None)
@@ -1040,54 +1426,48 @@ def render_gameplay_header(rows):
         bolts = runtime.pop("plasma_bolts", None)
         plasma_trigger = runtime.pop("plasma_trigger", None)
         plasma_aim = runtime.pop("plasma_aim", None)
+        needler_aim = runtime.pop("needler_aim", None)
+        needler = runtime.pop("needler", None)
+        plasma_stun = runtime.pop("plasma_stun", None)
+        flamethrower_burn = runtime.pop("flamethrower_burn", None)
+        powerups = runtime.pop("powerups", None)
         encoded = c_value(runtime)
         if physics is not None:
-            value = c_value(physics)
-            name = by_value.get(value)
-            if name is None:
-                name = "hc_grenade_physics_" + str(len(definitions))
-                by_value[value] = name
-                definitions.append("static const HcGrenadePhysics " + name + " = " + value + ";\n")
+            name = intern("HcGrenadePhysics", "hc_grenade_physics", c_value(physics))
             encoded = encoded[:-1] + ", .grenade_physics = &" + name + "}"
         if thermal is not None:
             if len(thermal) != len(WEAPON_NAMES):
                 raise SourceError("INTEGRITY", "Incomplete thermal rules")
-            value = c_value(thermal)
-            name = by_value.get(value)
-            if name is None:
-                name = "hc_weapon_thermal_" + str(len(definitions))
-                by_value[value] = name
-                definitions.append("static const HcMatchWeaponThermal " + name +
-                                   "[HC_WEAPONS] = " + value + ";\n")
+            name = intern("HcMatchWeaponThermal", "hc_weapon_thermal", c_value(thermal), "[HC_WEAPONS]")
             encoded = encoded[:-1] + ", .weapon_thermal = " + name + "}"
         if bolts is not None:
             if len(bolts) != 3 or bolts[0] != {}:
                 raise SourceError("INTEGRITY", "Incomplete plasma projectile rules")
             value = ("{[HC_BOLT_PLASMA_TAP] = " + c_value(bolts[1]) +
                      ", [HC_BOLT_PLASMA_CHARGED] = " + c_value(bolts[2]) + "}")
-            name = by_value.get(value)
-            if name is None:
-                name = "hc_plasma_bolts_" + str(len(definitions))
-                by_value[value] = name
-                definitions.append("static const HcMatchBoltRules " + name +
-                                   "[HC_BOLT_COUNT] = " + value + ";\n")
+            name = intern("HcMatchBoltRules", "hc_plasma_bolts", value, "[HC_BOLT_COUNT]")
             encoded = encoded[:-1] + ", .plasma_bolts = " + name + "}"
         if plasma_trigger is not None:
-            value = c_value(plasma_trigger)
-            name = by_value.get(value)
-            if name is None:
-                name = "hc_plasma_trigger_" + str(len(definitions))
-                by_value[value] = name
-                definitions.append("static const HcMatchPlasmaTrigger " + name + " = " + value + ";\n")
+            name = intern("HcMatchPlasmaTrigger", "hc_plasma_trigger", c_value(plasma_trigger))
             encoded = encoded[:-1] + ", .plasma_trigger = &" + name + "}"
         if plasma_aim is not None:
-            value = c_value(plasma_aim)
-            name = by_value.get(value)
-            if name is None:
-                name = "hc_plasma_aim_" + str(len(definitions))
-                by_value[value] = name
-                definitions.append("static const HcMatchPlasmaAim " + name + " = " + value + ";\n")
+            name = intern("HcMatchPlasmaAim", "hc_plasma_aim", c_value(plasma_aim))
             encoded = encoded[:-1] + ", .plasma_aim = &" + name + "}"
+        if needler_aim is not None:
+            name = intern("HcMatchWeaponAim", "hc_needler_aim", c_value(needler_aim))
+            encoded = encoded[:-1] + ", .needler_aim = &" + name + "}"
+        if needler is not None:
+            name = intern("HcMatchNeedleRules", "hc_needler", c_value(needler))
+            encoded = encoded[:-1] + ", .needler = &" + name + "}"
+        if plasma_stun is not None:
+            name = intern("HcMatchStunRules", "hc_plasma_stun", c_value(plasma_stun))
+            encoded = encoded[:-1] + ", .plasma_stun = &" + name + "}"
+        if flamethrower_burn is not None:
+            name = intern("HcMatchBurnRules", "hc_flamethrower_burn", c_value(flamethrower_burn))
+            encoded = encoded[:-1] + ", .flamethrower_burn = &" + name + "}"
+        if powerups is not None:
+            name = intern("HcMatchPowerupRules", "hc_powerups", c_value(powerups))
+            encoded = encoded[:-1] + ", .powerups = &" + name + "}"
         runtime_rows.append("    " + encoded)
 
     return ("#ifndef HC_GENERATED_GAMEPLAY_H\n#define HC_GENERATED_GAMEPLAY_H\n"
@@ -1170,12 +1550,34 @@ def build_gameplay_bundle(*, catalogue, definitions, xbe_path, output, retained_
         rows.append({"map": name, "edition": edition, "runtime": row["runtime"]})
         filename = name + ".json"
         digest = write(staging / filename, encode(row))
-        artifacts.append({"map": name, "edition": edition, "file": filename, "sha256": digest,
-                          "source_sha256": reader.sha256,
-                          "direct_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
-                                             if weapon.get("direct_ready")],
-                          "terminal_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
-                                               if weapon.get("terminal_ready")]})
+        artifacts.append({
+            "map": name, "edition": edition, "file": filename, "sha256": digest,
+            "source_sha256": reader.sha256,
+            "direct_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
+                               if weapon.get("direct_ready")],
+            "terminal_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
+                                 if weapon.get("terminal_ready")],
+            "plasma_rifle_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
+                                     if weapon.get("plasma_rifle_ready")],
+            "needle_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
+                               if weapon.get("needle_ready")],
+            "fuel_rod_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
+                                 if weapon.get("fuel_rod_ready")],
+            "burn_weapons": [i for i, weapon in enumerate(row["runtime"]["weapons"])
+                             if weapon.get("burn_ready")],
+            "pickup_datums": {
+                "weapons": {WEAPON_NAMES[i]: weapon["weapon_datum"]
+                            for i, weapon in enumerate(row["runtime"]["weapons"])
+                            if weapon.get("weapon_datum")},
+                "powerups": {
+                    "health": row["runtime"]["powerups"]["health_datum"],
+                    "overshield": row["runtime"]["powerups"]["overshield_datum"],
+                    "camo": row["runtime"]["powerups"]["camo_datum"],
+                },
+                "grenades": [g["equipment_datum"] for g in row["runtime"]["grenades"]],
+                "collections": len(row["source"]["pickup_collections"]),
+            },
+        })
     header_name = "gameplay_rules.h"
     header_digest = write(staging / header_name, render_gameplay_header(rows))
     manifest = {"schema": "saturn-gameplay-bundle-v1", "maps": artifacts,

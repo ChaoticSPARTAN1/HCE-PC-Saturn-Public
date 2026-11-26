@@ -15,6 +15,8 @@ XBOX_ENVIRONMENT_PROGRAMS = {
     "base_fallback_binding": (0x674a2, 0x674b4),
     "base_fallback_resolver": (0x70360, 0x70423),
     "self_illumination_setup": (0x67d80, 0x67f3a),
+    "self_illumination_bsp_pass": (0x44740, 0x4479f),
+    "self_illumination_bsp_setup": (0x68660, 0x68755),
     "self_illumination_bsp_binding": (0x65ac0, 0x65b40),
     "self_illumination_lightmap_lookup": (0x440d3, 0x440e4),
     "self_illumination_texture_resource": (0x225c0, 0x2268a),

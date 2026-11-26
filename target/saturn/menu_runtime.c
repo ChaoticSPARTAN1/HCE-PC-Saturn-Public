@@ -1,4 +1,5 @@
 #include "menu_runtime.h"
+#include "disc_io.h"
 #include "hc/audio_pcm.h"
 #include "sound_layout.h"
 #include <string.h>
@@ -135,21 +136,18 @@ HcStatus hc_saturn_menu_assets_load(HcSaturnMenuAssets *out, void *buffer, size_
     if (!out || !buffer || ((uintptr_t)buffer & 31u) || capacity > HC_SATURN_MENU_MAX_ASSET_BYTES)
         return HC_INVALID_ARGUMENT;
 #ifdef JO_COMPILE_WITH_FS_SUPPORT
-    int file_id = __jo_fs_get_file_id("MENUDATA.BIN");
-    void *handle;
-    int bytes, read;
-    if (file_id < 0) return HC_MISSING_SOURCE;
-    handle = __jo_fs_open(file_id);
-    if (!handle) return HC_IO_ERROR;
-    bytes = __jo_fs_get_file_size(handle);
-    if (bytes <= 0 || (size_t)bytes > capacity) {
-        __jo_fs_close(handle);
+    HcSaturnDiscFile file = {0};
+    HcStatus status = hc_saturn_disc_open(&file, "MENUDATA.BIN");
+    if (status != HC_OK) return status;
+    if (file.bytes > capacity) {
+        hc_saturn_disc_close(&file);
         return HC_CAPACITY;
     }
-    read = __jo_fs_read_sectors(handle, __jo_fs_get_sector_count(handle), buffer, bytes);
-    __jo_fs_close(handle);
-    if (read != bytes) return HC_IO_ERROR;
-    return hc_saturn_menu_assets_open(out, buffer, (size_t)bytes);
+    HcBuffer storage = {buffer, capacity, 0};
+    status = hc_saturn_disc_read(&file, 0u, file.bytes, &storage);
+    hc_saturn_disc_close(&file);
+    if (status != HC_OK) return status;
+    return hc_saturn_menu_assets_open(out, buffer, storage.used);
 #else
     return HC_NOT_IMPLEMENTED;
 #endif
@@ -452,7 +450,7 @@ static const char *row_value(const HcMenuState *menu, unsigned row, char buffer[
         case 5: return p->decals < 3 ? distance[p->decals] : NULL;
         default: return NULL;
         }
-    case HC_SANDBOX: return on_off(o->radial_solo_diagnostic);
+    case HC_SANDBOX: return on_off(o->radial_weapon_cycle);
     default: return NULL;
     }
 }
@@ -502,20 +500,21 @@ static void draw_button_guide(const HcSaturnMenuAssets *assets, MenuSurface surf
     };
     unsigned preset = menu->profiles[menu->player].controls.preset;
     if (preset >= sizeof(axes) / sizeof(axes[0])) return;
-    centered(assets, surface, 27, preset_names[preset], gold);
-    centered(assets, surface, 44, axes[preset], white);
-    centered(assets, surface, 61, "R: FIRE    L: GRENADE    A: JUMP    C: MELEE", blue);
-    centered(assets, surface, 78, "START TAP: PAUSE", blue);
-    centered(assets, surface, 95, "START+A: RELOAD/USE    START+C: WEAPON", blue);
-    centered(assets, surface, 112, "START+X: GRENADE TYPE    START+Y: ZOOM", blue);
-    centered(assets, surface, 129, "START+Z: CROUCH", blue);
+    centered(assets, surface, 24, preset_names[preset], gold);
+    centered(assets, surface, 39, axes[preset], white);
+    centered(assets, surface, 54, "R: FIRE  L: GRENADE  A: JUMP  C: MELEE", blue);
+    centered(assets, surface, 69, "START TAP: PAUSE  HOLD START: ACTION WHEEL", gold);
+    centered(assets, surface, 84, "WHEEL: FLICK STICK/D-PAD OR TAP BUTTON", white);
+    centered(assets, surface, 99, "START+A: RELOAD/USE    START+C: WEAPON", blue);
+    centered(assets, surface, 114, "START+X: GRENADE TYPE    START+Y: ZOOM", blue);
+    centered(assets, surface, 129, "START+Z: CROUCH  START+B: LIGHT  START+L: SCORE", blue);
     if (preset == HC_PRESET_3D_PRECISION)
-        centered(assets, surface, 146, "Y/B/X/Z: ALTERNATE MOVE", blue);
+        centered(assets, surface, 144, "Y/B/X/Z: ALTERNATE MOVE", blue);
     if (preset != HC_PRESET_DIGITAL_CLASSIC) {
-        centered(assets, surface, 168, "3D PAD O MODE: ANALOG STICK", white);
-        centered(assets, surface, 185, "STANDARD PAD OR + MODE: DIGITAL CLASSIC", muted);
+        centered(assets, surface, 164, "3D PAD O MODE: ANALOG STICK", white);
+        centered(assets, surface, 179, "STANDARD PAD OR + MODE: DIGITAL CLASSIC", muted);
         if (!menu->profiles[menu->player].controls.calibrated)
-            centered(assets, surface, 202, "CALIBRATE PAD TO ADJUST STICK RESPONSE", white);
+            centered(assets, surface, 194, "CALIBRATE PAD TO ADJUST STICK RESPONSE", white);
     }
 }
 
@@ -749,6 +748,15 @@ static HcStatus draw_radial(const HcSaturnMenuAssets *assets, const HcSession *s
     return HC_OK;
 }
 
+static uint8_t menu_diag_stage, menu_diag_phase, menu_diag_subcode;
+
+void hc_saturn_menu_set_diag(uint8_t boot_stage, uint8_t frame_phase, uint8_t subcode);
+void hc_saturn_menu_set_diag(uint8_t boot_stage, uint8_t frame_phase, uint8_t subcode) {
+    menu_diag_stage = boot_stage;
+    menu_diag_phase = frame_phase;
+    menu_diag_subcode = subcode;
+}
+
 static HcStatus draw_session(const HcSaturnMenuAssets *assets, const HcSession *session,
                               const HcMatch *match, const HcSaturnTitleScene *scene,
                               unsigned frame, MenuSurface surface) {
@@ -759,8 +767,28 @@ static HcStatus draw_session(const HcSaturnMenuAssets *assets, const HcSession *
     switch (session->phase) {
     case HC_SESSION_MENU: case HC_SESSION_CONTROLS:
         status = draw_menu_frame(assets,&session->menu,scene,frame,surface);
-        if (status == HC_OK && session->backend_status != HC_OK && session->backend_status != HC_NOT_READY)
-            centered(assets,surface,207,hc_status_name(session->backend_status),gold);
+        if (status == HC_OK && session->backend_status != HC_OK && session->backend_status != HC_NOT_READY) {
+            const char *label = hc_status_name(session->backend_status);
+            char line[40];
+            if (menu_diag_stage || menu_diag_phase || menu_diag_subcode) {
+                static const char hex[] = "0123456789ABCDEF";
+                size_t len = strlen(label);
+                if (len > 24u) len = 24u;
+                memcpy(line, label, len);
+                line[len++] = ' '; line[len++] = 'S';
+                line[len++] = hex[(menu_diag_stage >> 4) & 15u];
+                line[len++] = hex[menu_diag_stage & 15u];
+                line[len++] = ' '; line[len++] = 'P';
+                line[len++] = hex[(menu_diag_phase >> 4) & 15u];
+                line[len++] = hex[menu_diag_phase & 15u];
+                line[len++] = ' '; line[len++] = 'X';
+                line[len++] = hex[(menu_diag_subcode >> 4) & 15u];
+                line[len++] = hex[menu_diag_subcode & 15u];
+                line[len] = '\0';
+                label = line;
+            }
+            centered(assets,surface,207,label,gold);
+        }
         return status;
     case HC_SESSION_LOADING:
         if (session->launch.options.map >= HC_MAPS) return HC_INTEGRITY;

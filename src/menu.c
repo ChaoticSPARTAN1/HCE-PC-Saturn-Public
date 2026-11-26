@@ -26,7 +26,22 @@ static const char *const vehicle_sets[]={"DEFAULT","NONE","WARTHOGS","GHOSTS","S
 static const uint16_t vehicle_respawn[]={0,30,60,90,120,180,300};
 static const char *const vehicle_respawn_labels[]={"NEVER","30 SECONDS","60 SECONDS",
     "90 SECONDS","2 MINUTES","3 MINUTES","5 MINUTES"};
+static const char *const game_variant_labels[HC_MENU_GAME_COUNT]={
+    "SLAYER","CTF","TEAM SLAYER","KOTH","ODDBALL"
+};
+static const char *const weapon_labels[HC_WEAPONS]={
+    "PISTOL","ASSAULT RIFLE","SNIPER RIFLE","ROCKET LAUNCHER","NEEDLER",
+    "PLASMA RIFLE","SHOTGUN","PLASMA PISTOL","FUEL ROD GUN","FLAMETHROWER"
+};
 enum { MENU_VEHICLE_LIMIT=32 };
+
+const char *hc_menu_game_label(HcMenuGameVariant variant) {
+    return (unsigned)variant<HC_MENU_GAME_COUNT?game_variant_labels[variant]:NULL;
+}
+const char *hc_menu_weapon_label(int8_t weapon) {
+    if(weapon==-1) return "NONE";
+    return (weapon>=0 && (unsigned)weapon<HC_WEAPONS)?weapon_labels[weapon]:NULL;
+}
 
 const char *hc_menu_vehicle_set_label(HcVehicleSet set) {
     return (unsigned)set<HC_VEHICLE_SET_COUNT?vehicle_sets[set]:NULL;
@@ -83,14 +98,14 @@ static HcStatus valid(const HcMenuState *s) {
        s->owner>=HC_HUMANS || s->player>=HC_HUMANS || (unsigned)s->pending>HC_MENU_CALIBRATE_PAD ||
        s->keyboard_key>=HC_MENU_KEYS || s->options.roster.kind!=HC_GAMEPLAY ||
        hc_roster_layout(s->options.roster,&layout)!=HC_OK || s->options.map>=HC_MAPS ||
-       (unsigned)s->options.mode>HC_GAME_CTF ||
+       (unsigned)s->options.mode>HC_GAME_CTF || s->game_variant>=HC_MENU_GAME_COUNT ||
        s->options.difficulty>=4 || (unsigned)s->options.gun1>=HC_WEAPONS ||
        s->options.gun2<-1 || s->options.gun2>=HC_WEAPONS || s->options.gun2==(int)s->options.gun1 ||
        s->options.time_limit_seconds!=600 ||
        !hc_menu_vehicle_respawn_label(s->options.respawn_seconds) || s->vehicle_side>1 ||
        s->options.vehicle_set[0]>=HC_VEHICLE_SET_COUNT || s->options.vehicle_set[1]>=HC_VEHICLE_SET_COUNT ||
        s->vehicle_policy.map!=s->options.map || s->vehicle_policy.qualified>1 || s->vehicle_policy.custom_qualified>1 ||
-       s->options.suicide>1 || s->options.ladders>1 || s->options.pistol_mode>1 || s->options.radial_solo_diagnostic>1 ||
+       s->options.suicide>1 || s->options.ladders>1 || s->options.pistol_mode>1 || s->options.radial_weapon_cycle>1 ||
        s->presentation.vehicle_detail>4 || s->presentation.reference_view_scale>2 ||
        s->presentation.surface_detail>1 || s->presentation.effects>2 || s->presentation.decals>2) return HC_INTEGRITY;
     const uint8_t *limits=s->options.mode==HC_GAME_CTF ? ctf_scores : scores;
@@ -303,6 +318,27 @@ HcStatus hc_menu_select_map(HcMenuState *s, uint8_t map) {
     return HC_OK;
 }
 
+static void apply_variant(HcMenuState *s, HcMenuGameVariant variant) {
+    s->game_variant = (uint8_t)variant;
+    s->options.mode = variant == HC_MENU_GAME_CTF ? HC_GAME_CTF : HC_GAME_SLAYER;
+    s->options.score_limit = variant == HC_MENU_GAME_CTF ? 3 :
+                             variant == HC_MENU_GAME_TEAM_SLAYER ? 25 : 15;
+}
+
+HcStatus hc_menu_select_variant(HcMenuState *s, HcMenuGameVariant variant) {
+    if (!s || (unsigned)variant >= HC_MENU_GAME_COUNT) return HC_INVALID_ARGUMENT;
+    HcStatus status = valid(s);
+    if (status != HC_OK) return status;
+    if (s->pending != HC_MENU_NO_REQUEST) return HC_NOT_READY;
+    if (s->game_variant == (uint8_t)variant &&
+        s->options.mode == (variant == HC_MENU_GAME_CTF ? HC_GAME_CTF : HC_GAME_SLAYER))
+        return HC_OK;
+    if (s->revision == UINT32_MAX) return HC_CAPACITY;
+    apply_variant(s, variant);
+    ++s->revision;
+    return HC_OK;
+}
+
 static void change_quick(HcMenuState *s,unsigned row,int delta) {
     unsigned i;
     int weapon;
@@ -310,10 +346,12 @@ static void change_quick(HcMenuState *s,unsigned row,int delta) {
     case 0:
         select_map(s,(uint8_t)cycle(s->options.map,delta,HC_MAPS));
         break;
-    case 1:
-        s->options.mode=s->options.mode==HC_GAME_SLAYER ? HC_GAME_CTF : HC_GAME_SLAYER;
-        s->options.score_limit=s->options.mode==HC_GAME_CTF ? 3 : 15;
+    case 1: {
+        unsigned current = (s->options.mode == HC_GAME_CTF && s->game_variant != HC_MENU_GAME_CTF) ?
+            HC_MENU_GAME_CTF : s->game_variant;
+        apply_variant(s, (HcMenuGameVariant)cycle(current, delta, HC_MENU_GAME_COUNT));
         break;
+    }
     case 2:
         if((delta<0 && s->options.roster.bots) || (delta>0 && s->options.roster.bots<HC_ACTORS-s->options.roster.humans)) {
             s->options.roster.bots=(uint8_t)(s->options.roster.bots+delta);
@@ -331,7 +369,6 @@ static void change_quick(HcMenuState *s,unsigned row,int delta) {
     case 8:s->options.suicide^=1;break;case 9:s->options.ladders^=1;break;case 10:s->options.pistol_mode^=1;break;
     case 12:s->options.roster.humans=s->options.roster.humans==1?2:1;
         if(s->options.roster.bots>HC_ACTORS-s->options.roster.humans) s->options.roster.bots=HC_ACTORS-s->options.roster.humans;
-        if(s->options.roster.humans!=1) s->options.radial_solo_diagnostic=0;
         break;
     default:break;
     }
@@ -439,10 +476,8 @@ HcStatus hc_menu_action(HcMenuState *state,uint8_t owner,HcMenuAction action,HcM
         }
     } else if(s.screen==HC_SANDBOX) {
         if(action==HC_MENU_START) s.screen=HC_SETTINGS;
-        if(action==HC_MENU_LEFT || action==HC_MENU_RIGHT || action==HC_MENU_CONFIRM) {
-            if(s.options.roster.humans==1) s.options.radial_solo_diagnostic^=1;
-            else s.note=HC_MENU_NOTE_SOLO_ONLY;
-        }
+        if(action==HC_MENU_LEFT || action==HC_MENU_RIGHT || action==HC_MENU_CONFIRM)
+            s.options.radial_weapon_cycle^=1;
     } else if(s.screen==HC_CREDITS && (action==HC_MENU_CONFIRM || action==HC_MENU_START)) {
         s.screen=s.credits_return;
     } else if((s.screen==HC_SYSTEM_LINK || s.screen==HC_BUTTON_GUIDE) &&
@@ -452,6 +487,7 @@ HcStatus hc_menu_action(HcMenuState *state,uint8_t owner,HcMenuAction action,HcM
     result.row_changed=!result.screen_changed && (s.row[s.screen]!=state->row[s.screen] ||
         (s.screen==HC_NAME_KEYBOARD && s.keyboard_key!=state->keyboard_key));
     result.options_changed=memcmp(&s.options,&state->options,sizeof(s.options))!=0 ||
+        s.game_variant!=state->game_variant ||
         memcmp(&s.presentation,&state->presentation,sizeof(s.presentation))!=0 ||
         memcmp(s.vehicle_custom,state->vehicle_custom,sizeof(s.vehicle_custom))!=0;
     *state=s;*out=result;return HC_OK;

@@ -36,7 +36,8 @@ static HcStatus open_bank(const uint8_t *data, size_t bytes, HcEdition edition, 
             if (!width || width > 32 || !height || height > 32 ||
                 at < payload || at > bytes || width*height*4u > bytes-at) return HC_INTEGRITY;
         }
-        if (p[0] == edition && p[1] == views-1)
+        if ((p[0] == edition || (edition == HC_XBOX && p[0] == HC_PC && p[2] >= HC_FUEL_ROD)) &&
+            p[1] == views-1)
             staged.weapons[p[2]][p[3]] = (HcSaturnAmmoCounter){data+table,x,y,step,p[4],p[5]};
     }
     *out = staged;

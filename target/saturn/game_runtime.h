@@ -29,10 +29,11 @@ typedef struct {
     HcTickClock clock;
     HcMatchPortalLanding portal_landings[HC_SATURN_PORTAL_LANDINGS];
     HcMatchGrenadeSite grenade_sites[HC_MATCH_GRENADE_SITES];
+    HcMatchWeaponSite weapon_sites[HC_MATCH_WEAPON_SITES];
     uint64_t input_tick;
     HcStatus fault;
     uint16_t test_weapon_mask;
-    uint8_t plasma_preview, scoreboard_mask;
+    uint8_t plasma_preview, scoreboard_mask, scoreboard_toggle_mask;
     /* Attach an initialized presentation timeline after loading a match. */
     HcGrenadeVfx *grenade_vfx;
 #ifdef HC_SATURN_WEAPON_VENT
@@ -65,8 +66,9 @@ HcStatus hc_saturn_game_load(HcSaturnGame *, const HcSaturnRuntimeMap *, const H
    Acknowledged failures return the supplied cause and preserve a paused match. */
 HcStatus hc_saturn_game_load_failed(HcSaturnGame *, uint32_t generation, HcStatus cause);
 /* Supply the monotonic time of each captured pair, including paused reports.
-   Game time advances before the newly captured input is applied. A capture
-   must arrive at least once per simulation tick. */
+   Newly captured input is latched before advancing play_tick() so actions take
+   effect on the current simulation tick. A capture must arrive at least once
+   per simulation tick. */
 HcStatus hc_saturn_game_observe(HcSaturnGame *, const HcCapturedPads *, uint64_t now_us,
                                 const HcUseIntent [HC_HUMANS], HcGameMenuBatch *, HcMatchEvents *);
 /* Invoke after presentation/audio fences and before releasing the map arena. */

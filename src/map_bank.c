@@ -290,14 +290,14 @@ HcStatus hc_map_geometry_open(const HcMapEntry *entry, const void *data, size_t 
     const uint8_t *p = data;
     HcMapGeometryPage view;
     HcStatus status;
-    uint32_t i, version;
+    uint32_t i, version, prev_delta = 0;
     unsigned axis;
     if (!entry || (entry->kind != HC_MAP_GEOMETRY && entry->kind != HC_MAP_PROJECTION) || !out)
         return HC_INVALID_ARGUMENT;
     status = hc_map_validate_section(entry, data, bytes);
     if (status != HC_OK) return status;
     if (bytes < HC_MAP_GEOMETRY_HEADER_BYTES || memcmp(p, "HCGP", 4) ||
-        u32(p + 8) != entry->bsp || u32(p + 12) != entry->first || u32(p + 16) != entry->count)
+        u32(p + 8) != entry->bsp || u32(p + 12) != entry->first)
         return HC_INTEGRITY;
     version = u32(p + 4);
     view.bsp = u32(p + 8);
@@ -306,14 +306,20 @@ HcStatus hc_map_geometry_open(const HcMapEntry *entry, const void *data, size_t 
     view.vertex_count = u32(p + 20);
     view.vertex_stride = u32(p + 24);
     view.triangle_stride = u32(p + 28);
-    if (!((version == 1 && view.triangle_stride == HC_MAP_TRIANGLE_BYTES) ||
-          ((version == 2 || version == 3) && view.triangle_stride == HC_MAP_TRIANGLE_COMPACT_BYTES)) ||
-        ((version == 3) != (entry->kind == HC_MAP_PROJECTION)) ||
-        (version == 3 ? view.vertex_stride != 12 : (view.vertex_stride != 40 && view.vertex_stride != 64)))
+    if (version == 4) {
+        if (entry->kind != HC_MAP_PROJECTION || !view.triangle_count || view.triangle_count > entry->count ||
+            view.vertex_stride != 12 || view.triangle_stride != HC_MAP_QUAD_COMPACT_BYTES)
+            return HC_INTEGRITY;
+    } else if (view.triangle_count != entry->count ||
+               !((version == 1 && view.triangle_stride == HC_MAP_TRIANGLE_BYTES) ||
+                 ((version == 2 || version == 3) && view.triangle_stride == HC_MAP_TRIANGLE_COMPACT_BYTES)) ||
+               ((version == 3) != (entry->kind == HC_MAP_PROJECTION)) ||
+               (version == 3 ? view.vertex_stride != 12 : (view.vertex_stride != 40 && view.vertex_stride != 64))) {
         return HC_INTEGRITY;
+    }
     if (!view.vertex_count || !view.triangle_count ||
         (version >= 2 && view.vertex_count > 65536u) ||
-        view.triangle_count > UINT32_MAX - view.first ||
+        entry->count > UINT32_MAX - view.first ||
         (uint64_t)HC_MAP_GEOMETRY_HEADER_BYTES + (uint64_t)view.vertex_count * view.vertex_stride +
         (uint64_t)view.triangle_count * view.triangle_stride != bytes) return HC_INTEGRITY;
     view.vertices = p + HC_MAP_GEOMETRY_HEADER_BYTES;
@@ -328,7 +334,14 @@ HcStatus hc_map_geometry_open(const HcMapEntry *entry, const void *data, size_t 
     }
     for (i = 0; i < view.triangle_count; ++i) {
         const uint8_t *triangle = view.triangles + (size_t)i * view.triangle_stride;
-        if (version >= 2) {
+        if (version == 4) {
+            uint32_t delta = u16(triangle + 10);
+            if (u16(triangle) >= view.vertex_count || u16(triangle + 2) >= view.vertex_count ||
+                u16(triangle + 4) >= view.vertex_count || u16(triangle + 6) >= view.vertex_count ||
+                delta >= entry->count || (i && delta <= prev_delta))
+                return HC_INTEGRITY;
+            prev_delta = delta;
+        } else if (version >= 2) {
             if (u16(triangle) >= view.vertex_count || u16(triangle+2) >= view.vertex_count ||
                 u16(triangle+4) >= view.vertex_count) return HC_INTEGRITY;
         } else if (u32(triangle) >= view.vertex_count || u32(triangle + 4) >= view.vertex_count ||
@@ -366,8 +379,40 @@ HcStatus hc_map_triangle_at(const HcMapGeometryPage *page, uint32_t index, uint3
         out[3] = page->bsp;
         out[4] = u16(p + 6);
         out[5] = page->first + index;
+    } else if (page->triangle_stride == HC_MAP_QUAD_COMPACT_BYTES) {
+        for (i = 0; i < 3; ++i) out[i] = u16(p + i * 2);
+        out[3] = page->bsp;
+        out[4] = u16(p + 8);
+        out[5] = page->first + u16(p + 10);
     } else {
         for (i = 0; i < 6; ++i) out[i] = u32(p + i * 4);
+    }
+    return HC_OK;
+}
+
+HcStatus hc_map_quad_at(const HcMapGeometryPage *page, uint32_t index, uint32_t out[6]) {
+    const uint8_t *p;
+    unsigned i;
+    if (!page || !page->triangles || !out || index >= page->triangle_count) return HC_INVALID_ARGUMENT;
+    p = page->triangles + (size_t)index * page->triangle_stride;
+    if (page->triangle_stride == HC_MAP_QUAD_COMPACT_BYTES) {
+        for (i = 0; i < 6; ++i) out[i] = u16(p + i * 2);
+    } else if (page->triangle_stride == HC_MAP_TRIANGLE_COMPACT_BYTES) {
+        out[0] = u16(p);
+        out[1] = u16(p + 2);
+        out[2] = u16(p + 4);
+        out[3] = out[2];
+        out[4] = u16(p + 6);
+        out[5] = index;
+    } else if (page->triangle_stride == HC_MAP_TRIANGLE_BYTES) {
+        out[0] = u32(p);
+        out[1] = u32(p + 4);
+        out[2] = u32(p + 8);
+        out[3] = out[2];
+        out[4] = u32(p + 16);
+        out[5] = index;
+    } else {
+        return HC_INTEGRITY;
     }
     return HC_OK;
 }

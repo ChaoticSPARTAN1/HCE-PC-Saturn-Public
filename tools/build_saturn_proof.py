@@ -18,6 +18,8 @@ def main():
     modes.add_argument("--vdp1-diagnostic", action="store_true")
     modes.add_argument("--geometry-benchmark", action="store_true")
     modes.add_argument("--clip-diagnostic", action="store_true")
+    modes.add_argument("--mesh-diagnostic", action="store_true")
+    modes.add_argument("--vehicle-lod-probe", type=Path)
     args = parser.parse_args()
     dep = args.dependency.resolve()
     revision = subprocess.check_output(["git", "-C", str(dep), "rev-parse", "HEAD"], text=True).strip()
@@ -31,6 +33,16 @@ def main():
     elif args.clip_diagnostic:
         fixture, source = "clip-diagnostic", "clip_diagnostic.c"
         product, title, volume_id, regions = "CLIPDIAG", "SATURN TEXTURE CLIP DIAGNOSTIC", "CLIPDIAG", "JU"
+    elif args.mesh_diagnostic:
+        fixture, source = "mesh-diagnostic", "mesh_diagnostic.c"
+        product, title, volume_id, regions = "MESHDIAG", "SATURN LOW POLY TEST", "MESHDIAG", "JU"
+    elif args.vehicle_lod_probe:
+        fixture, source = "vehicle-lod-probe", "vehicle_lod_probe.c"
+        product, title, volume_id, regions = "LODPROBE", "SATURN VEHICLE RENDER TEST", "LODPROBE", "JU"
+        asset = args.vehicle_lod_probe.resolve(strict=True)
+        if (not asset.is_relative_to(ROOT / ".private") or asset.name != "vehicle_probe_source.h"
+                or asset.stat().st_size > 2 << 20):
+            parser.error("Select the generated vehicle probe header from the private workspace")
     elif args.geometry_benchmark:
         fixture, source = "geometry-benchmark", "geometry_benchmark.c"
         product, title, volume_id, regions = "SH2GEOBM", "SATURN SH2 GEOMETRY BENCHMARK", "SH2GEOBM", "JU"
@@ -61,14 +73,16 @@ def main():
              "-Werror=incompatible-pointer-types", "-DJO_NTSC_VERSION", "-DJO_FRAMERATE=1",
              "-DJO_COMPILE_WITH_3D_SUPPORT", "-DJO_COMPILE_WITH_PRINTF_SUPPORT", "-DJO_DEBUG",
              "-DJO_GLOBAL_MEMORY_SIZE_FOR_MALLOC=32768", "-DJO_VDP1_MAX_COMMANDS=64",
-             "-DJO_MAX_SPRITE=8", "-DJO_MAX_FILE_IN_IMAGE_PACK=1", "-DJO_MAP_MAX_LAYER=1",
+             "-DJO_MAX_SPRITE=" + ("512" if args.vehicle_lod_probe else "8"), "-DJO_MAX_FILE_IN_IMAGE_PACK=1", "-DJO_MAP_MAX_LAYER=1",
              "-DJO_MAX_SPRITE_ANIM=1", "-DJO_MAX_FS_BACKGROUND_JOBS=1", "-I" + str(engine),
              "-Iinclude", "-ffile-prefix-map=" + str(ROOT) + "=."]
     names = "font input physics core math malloc tools palette sprites map list sprite_animator image vdp2 time vdp1_command_pipeline vdp2_malloc smpc dsp 3d model light glow".split()
     sources = [ROOT / "target/saturn" / source] + [engine / (name + ".c") for name in names]
-    scene = diagnostic or args.clip_diagnostic
+    scene = diagnostic or args.clip_diagnostic or args.mesh_diagnostic or args.vehicle_lod_probe
     if scene:
         sources += [ROOT / ("target/saturn/" + name + ".c") for name in ("scene_transaction", "scene_order")]
+    if args.vehicle_lod_probe:
+        flags.append("-I" + str(asset.parent))
     if diagnostic:
         flags.append("-DHC_SCENE_DIAGNOSTIC_END_TEST")
     if args.clip_diagnostic:
@@ -83,6 +97,10 @@ def main():
         if scene and source == engine / "core.c":
             redirects = ["-D__jo_vdp1_end_frame=hc_saturn_scene_core_end",
                          "-D__jo_vdp1_vblank=hc_saturn_scene_core_vblank"]
+        if (args.mesh_diagnostic or args.vehicle_lod_probe) and source == engine / "3d.c":
+            redirects = ["-D__jo_vdp1_reserve_commands=hc_saturn_scene_reserve",
+                         "-D__jo_vdp1_commit_commands=hc_saturn_scene_commit",
+                         "-D__jo_vdp1_add_command=hc_saturn_scene_add"]
         run([cc, *flags, *redirects, "-c", source, "-o", obj])
         objects.append(obj)
     start = out / "start.o"
@@ -149,6 +167,8 @@ def main():
               "elf_header": run([dep / "Compiler/WINDOWS/sh-elf/bin/readelf.exe", "-h", elf]), "hashes": {}}
     for path in [cc, dep / "Compiler/COMMON/IP.BIN", ROOT / "target/saturn/THIRD-PARTY-NOTICES.txt", *sources, elf, raw, out / "proof.bin", out / "proof.cue"]:
         result["hashes"][str(path.relative_to(ROOT))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if args.vehicle_lod_probe:
+        result["hashes"]["vehicle_probe_source.h"] = hashlib.sha256(asset.read_bytes()).hexdigest()
     (out / "build-receipt.json").write_text(json.dumps(result, indent=2) + "\n")
     print(result["size"].strip())
     print("Display fixture built; execution has not been validated.")

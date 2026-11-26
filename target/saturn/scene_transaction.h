@@ -22,6 +22,7 @@ typedef HcStatus (*HcSaturnScenePaint)(void *, const jo_vdp1_window *);
 size_t hc_saturn_scene_workspace(uint32_t command_capacity);
 HcStatus hc_saturn_scene_enable(void *arena, size_t bytes, uint32_t command_capacity);
 HcStatus hc_saturn_scene_set_batch_resolver(HcSaturnBatchResolve resolve, void *context);
+HcStatus hc_saturn_scene_set_batch_limit(uint32_t max_draws);
 HcStatus hc_saturn_scene_begin(void);
 /* Begin a frame with an exact number of sequential, nonoverlapping windows.
    Submit checks that all declared windows were flushed. */

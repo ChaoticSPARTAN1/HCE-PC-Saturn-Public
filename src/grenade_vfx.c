@@ -64,9 +64,17 @@ HcStatus hc_grenade_vfx_commit(HcGrenadeVfx *state, uint32_t tick, const HcMatch
     }
     for (size_t i = 0; i < events->count; ++i) {
         const HcMatchEvent *event = &events->items[i];
-        if (event->kind != HC_MATCH_GRENADE_DETONATED) continue;
+        uint8_t flash_kind;
+        if (event->kind == HC_MATCH_GRENADE_DETONATED) {
+            flash_kind = event->grenade;
+        } else if (event->kind == HC_MATCH_DETONATED) {
+            flash_kind = (event->weapon == HC_FUEL_ROD || event->weapon == HC_NEEDLER)
+                         ? HC_PLASMA_GRENADE : HC_FRAG;
+        } else {
+            continue;
+        }
         if (count < HC_MATCH_GRENADE_PROJECTILES)
-            state->flashes[count++] = (HcGrenadeFlash){event->position,tick,event->grenade};
+            state->flashes[count++] = (HcGrenadeFlash){event->position,tick,flash_kind};
         else if (state->dropped < UINT32_MAX) ++state->dropped;
     }
     state->count = count;
@@ -81,7 +89,7 @@ static int64_t floor_fixed(int64_t n) {
 HcStatus hc_grenade_billboard(const int32_t matrix[12], int32_t focal, int32_t near_z,
                               int16_t center_x, int16_t center_y, HcCollisionPoint position,
                               HcBillboardExtent extent, HcEffectRect *rect, uint16_t *depth) {
-    if (!matrix || !rect || !depth || focal <= 0 || focal > 1024 * 65536 || near_z < 0 ||
+    if (!matrix || !rect || !depth || focal <= 0 || focal > 4096 * 65536 || near_z < 0 ||
         extent.width <= 0 || extent.height <= 0 || extent.width > INT32_MAX / 16 ||
         extent.height > INT32_MAX / 16 || extent.anchor_x < 0 || extent.anchor_x > extent.width ||
         extent.anchor_y < 0 || extent.anchor_y > extent.height) return HC_INVALID_ARGUMENT;

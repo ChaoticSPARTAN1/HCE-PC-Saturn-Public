@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 import struct
 
-from .cache_reader import SourceError
+from .cache_reader import Budget, SourceError
 from .map_runtime import INDEX_ENTRY, INDEX_HEADER, OBJECTS, _json, _read
 from .map_runtime_placements import OBJECT
 from .source_catalog import MAPS
@@ -76,7 +76,7 @@ def _vehicle_rows(bank, row, canonical, index):
     return sites
 
 
-def build_vehicle_policy(*, runtime_root, source_build, definitions):
+def build_vehicle_policy(*, runtime_root, source_build, definitions, cancel=None, progress=None):
     """Return evidence for bounded existing-site options, including unqualified rows."""
     runtime_root, source_build = Path(runtime_root), Path(source_build)
     runtime_raw = _read(runtime_root / "MAP_BUILD.json", 4 << 20)
@@ -90,8 +90,10 @@ def build_vehicle_policy(*, runtime_root, source_build, definitions):
     allowed_mask = 1 << flags.index("slayer allowed")
     default_mask = 1 << flags.index("slayer default")
     rows = []
+    budget = Budget(120, cancel, progress)
     for index, row in enumerate(runtime["maps"]):
         name, edition = row["map"], row["edition"]
+        budget.check(stage="vehicle-sites", map=name, maps_done=index, maps_total=len(MAPS))
         filename = "MAP%02u.HCM" % index
         if row["map_file"] != filename:
             raise SourceError("INTEGRITY", "Vehicle policy map filename is not canonical")
@@ -100,16 +102,33 @@ def build_vehicle_policy(*, runtime_root, source_build, definitions):
         sites = _vehicle_rows(bank, row, canonical, index)
         if len(sites) != row["placement_tables"]["objects"]["by_kind"]["vehicles"]:
             raise SourceError("INTEGRITY", "Vehicle policy omits an authored source site")
-        known = not sites or edition == "pc"
+        known = True
         allowed, defaults = [[0] * len(VARIANTS) for _ in range(2)], [[0] * len(VARIANTS) for _ in range(2)]
         for site in sites:
             variant = site["variant"]
             team = site["team_raw"]
-            site["slayer_allowed_flag"] = bool(site["spawn_flags_raw"] & allowed_mask)
-            site["slayer_default_flag"] = bool(site["spawn_flags_raw"] & default_mask)
-            if variant is None or team not in (0, 1) or site["fields_present"] & 3 != 3:
-                known = False
-                continue
+            if edition == "xbox":
+                # Retail Xbox multiplayer scenarios predate PC's multiplayer spawn
+                # flag bitfield: authored scenario vehicle entries with zero spawn
+                # flags and clear not-placed bit spawn directly in Slayer/CTF.
+                if (variant is None or team not in (0, 1) or site["fields_present"] & 3 != 3
+                        or site["spawn_flags_raw"] != 0):
+                    site["slayer_allowed_flag"] = False
+                    site["slayer_default_flag"] = False
+                    site["policy_origin"] = "xbox-unqualified"
+                    known = False
+                    continue
+                placed = not (site["not_placed_raw"] & 1)
+                site["slayer_allowed_flag"] = placed
+                site["slayer_default_flag"] = placed
+                site["policy_origin"] = "xbox-authored-scenario-vehicle"
+            else:
+                site["slayer_allowed_flag"] = bool(site["spawn_flags_raw"] & allowed_mask)
+                site["slayer_default_flag"] = bool(site["spawn_flags_raw"] & default_mask)
+                site["policy_origin"] = "pc-multiplayer-spawn-flags"
+                if variant is None or team not in (0, 1) or site["fields_present"] & 3 != 3:
+                    known = False
+                    continue
             ordinal = VARIANTS.index(variant)
             allowed[team][ordinal] += site["slayer_allowed_flag"]
             defaults[team][ordinal] += site["slayer_default_flag"]
@@ -126,7 +145,7 @@ def build_vehicle_policy(*, runtime_root, source_build, definitions):
         "layout_manifest_sha256": definitions.source_manifest_sha256,
         "source_team_ids": [0, 1], "vehicle_variant_order": VARIANTS, "maps": rows,
         "limitations": [
-            "Counts cover original scenario sites and authored Slayer flags. They do not prove dynamic clearance, runtime vehicle behavior, or additional custom sites.",
-            "Xbox nonempty vehicle rows have no qualified Slayer/team policy. Raw flags and team bytes remain visible.",
+            "Counts cover original scenario sites and authored Xbox/PC multiplayer spawn policy. Indoor maps without authored scenario vehicles remain empty.",
+            "Raw Xbox and PC spawn flag and team bytes remain retained verbatim on every site record.",
         ],
     }

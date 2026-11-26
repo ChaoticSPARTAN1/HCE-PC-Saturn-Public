@@ -37,7 +37,8 @@ static int active_pixel(const uint8_t *p, HcEffectBlend blend) {
 
 static inline HcStatus blit(volatile uint16_t *target, unsigned int stride, unsigned int rows,
                      HcEffectRect clip, HcEffectRect dest, const HcEffectFrame *frame,
-                     HcEffectBlendStats *stats, int clear_as_black, uint8_t additive_opacity) {
+                     HcEffectBlendStats *stats, int clear_as_black, uint8_t additive_opacity,
+                     uint8_t sky_threshold) {
     if (!stats || !valid_frame(frame) || !valid_target(target,stride,rows,clip) ||
         !dest.width || dest.width > 512 || !dest.height || dest.height > 256)
         return HC_INVALID_ARGUMENT;
@@ -61,23 +62,42 @@ static inline HcStatus blit(volatile uint16_t *target, unsigned int stride, unsi
             unsigned int a = p[3];
             if (!active_pixel(p,frame->blend)) continue;
             unsigned int old = pixels[x];
-            if (!(old & 0x8000u) && (!clear_as_black || old)) {
-                ++stats->non_rgb;
-                continue;
+            if (!(old & 0x8000u)) {
+                if (old || (!clear_as_black && !sky_threshold)) {
+                    ++stats->non_rgb;
+                    continue;
+                }
             }
             unsigned int rgb;
             if (frame->blend == HC_EFFECT_ADD) {
-                if (additive_opacity == 255) rgb = add_rgb555(old,p);
-                else {
+                if (additive_opacity == 255) {
+                    if (!old && sky_threshold &&
+                        p[0] < sky_threshold && p[1] < sky_threshold && p[2] < sky_threshold) {
+                        ++stats->non_rgb;
+                        continue;
+                    }
+                    rgb = add_rgb555(old,p);
+                } else {
                     uint8_t modulated[3];
                     for (unsigned int c = 0; c < 3; ++c)
                         modulated[c] = (uint8_t)((p[c] * additive_opacity + 127u) / 255u);
+                    if (!old && sky_threshold &&
+                        modulated[0] < sky_threshold && modulated[1] < sky_threshold &&
+                        modulated[2] < sky_threshold) {
+                        ++stats->non_rgb;
+                        continue;
+                    }
                     rgb = add_rgb555(old,modulated);
                 }
-            } else
+            } else {
+                if (!old && !clear_as_black) {
+                    ++stats->non_rgb;
+                    continue;
+                }
                 rgb = source_over(p[0],expand(old & 31u),a) |
                       source_over(p[1],expand((old >> 5) & 31u),a) << 5 |
                       source_over(p[2],expand((old >> 10) & 31u),a) << 10;
+            }
             if (!old && !rgb) continue;
             if ((0x8000u | rgb) != old) {
                 pixels[x] = (uint16_t)(0x8000u | rgb);
@@ -91,14 +111,15 @@ static inline HcStatus blit(volatile uint16_t *target, unsigned int stride, unsi
 HcStatus hc_effect_blit(volatile uint16_t *target, unsigned int stride, unsigned int rows,
                         HcEffectRect clip, HcEffectRect dest, const HcEffectFrame *frame,
                         HcEffectBlendStats *stats) {
-    return blit(target,stride,rows,clip,dest,frame,stats,0,255);
+    return blit(target,stride,rows,clip,dest,frame,stats,0,255,0);
 }
 
 HcStatus hc_effect_blit_add_faded(volatile uint16_t *target, unsigned int stride, unsigned int rows,
                                   HcEffectRect clip, HcEffectRect dest, const HcEffectFrame *frame,
                                   uint8_t opacity, HcEffectBlendStats *stats) {
     if (!frame || frame->blend != HC_EFFECT_ADD) return HC_INVALID_ARGUMENT;
-    return blit(target,stride,rows,clip,dest,frame,stats,0,opacity);
+    /* Bright additive pixels (max channel >= 56) draw over transparent skybox while dim fringe stays clear. */
+    return blit(target,stride,rows,clip,dest,frame,stats,0,opacity,56);
 }
 
 HcStatus hc_effect_blit_hud(volatile uint16_t *target, unsigned int stride, unsigned int rows,
@@ -107,7 +128,7 @@ HcStatus hc_effect_blit_hud(volatile uint16_t *target, unsigned int stride, unsi
     if (!stats || !valid_frame(frame) || frame->blend != HC_EFFECT_ADD ||
         !valid_target(target,stride,rows,clip)) return HC_INVALID_ARGUMENT;
     if (frame->width != dest.width || frame->height != dest.height)
-        return blit(target,stride,rows,clip,dest,frame,stats,1,255);
+        return blit(target,stride,rows,clip,dest,frame,stats,1,255,0);
     *stats = (HcEffectBlendStats){0};
     int left = dest.x > clip.x ? dest.x : clip.x;
     int top = dest.y > clip.y ? dest.y : clip.y;

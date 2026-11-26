@@ -14,10 +14,15 @@ typedef struct {
     int8_t entry_normal_sign;
 } HcSweepInterval;
 
+typedef struct { uint32_t plane, ceiling; } HcSweepPlaneLength;
+
 typedef struct {
     HcSweepInterval *intervals;
     size_t interval_capacity;
     uint32_t visit_limit;
+    HcSweepPlaneLength *plane_lengths;
+    size_t plane_length_count;
+    const uint8_t *plane_length_source;
 } HcSweepScratch;
 
 typedef struct {
@@ -28,6 +33,12 @@ typedef struct {
     int32_t normal[3];
     uint8_t hit, normal_valid;
 } HcSweepHit;
+
+/* Optional caller-owned memoization. Storage is disjoint from the immutable
+   view and all other scratch. Count is a power of two. Rebind whenever the
+   collision view is reopened, even if the backing address is reused. */
+HcStatus hc_collision_sweep_cache_lengths(HcSweepScratch *, const HcCollisionWireView *,
+    HcSweepPlaneLength *, size_t count);
 
 /* Wire view must be opened by hc_collision_wire_open and remain immutable.
    Scratch and output are disjoint. Scratch may change on error. The output is

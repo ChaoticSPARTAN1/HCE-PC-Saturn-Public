@@ -96,11 +96,14 @@ HcStatus hc_saturn_frontend_open(HcSaturnFrontend *out, void *arena, size_t aren
     if (status == HC_OK) status = hc_saturn_menu_audio_init(&next.audio, &next.assets, 0, 2);
     if (status != HC_OK) return status;
 
-    next.card.map = HC_MAPS;
+    next.card = (HcSaturnMenuCard){NULL, HC_MAPS};
     next.drawn_revision = UINT32_MAX;
     next.drawn_scene_frame = UINT32_MAX;
-    /* BGON cannot disable the sprite layer. A higher NBG1 priority covers
+    /* Restore clean NBG1 bitmap state (no match HUD translucency or scroll).
+       BGON cannot disable the sprite layer; a higher NBG1 priority covers
        both VDP1 framebuffers while preserving their gameplay priorities. */
+    jo_disable_all_screens_transparency();
+    jo_vdp2_move_nbg1(0, 0);
     __jo_vdp2_set_priority(JO_NBG1_SCREEN, 7);
     /* The back color needs no BGON flag. Bit 5 selects RBG1. */
     __jo_vdp2_set_priority(JO_NBG0_SCREEN, 0);
@@ -124,14 +127,19 @@ HcStatus hc_saturn_frontend_draw(HcSaturnFrontend *front, const HcSession *sessi
     const uint32_t frame = title ? (field / front->scene.fields_per_frame) % front->scene.frames : UINT32_MAX;
     if (front->drawn_phase == session->phase && front->drawn_revision == menu->revision &&
         front->drawn_calibration == cal_phase && front->drawn_scene_frame == frame) return HC_OK;
+    const bool quick = !calibration && session->phase == HC_SESSION_MENU && menu->screen == HC_QUICK_BATTLE;
+    const bool show_card = quick || (!calibration && session->phase == HC_SESSION_LOADING);
+    /* Title ring decoding spills into front->scratch, which also backs front->card.pixels.
+       Invalidate the cached card whenever drawing the title or leaving Quick Battle/Loading. */
+    if (title || !show_card)
+        front->card = (HcSaturnMenuCard){NULL, HC_MAPS};
     HcStatus status = calibration ? hc_saturn_menu_draw_calibration(&front->assets, calibration,
                                                                     front->pixels, HC_SATURN_MENU_PIXELS) :
         hc_saturn_menu_draw_session_frame(&front->assets, session, NULL, title ? &front->scene : NULL,
                                           frame, front->pixels, HC_SATURN_MENU_PIXELS);
-    const bool quick = session->phase == HC_SESSION_MENU && menu->screen == HC_QUICK_BATTLE;
-    if (status == HC_OK && (quick || session->phase == HC_SESSION_LOADING)) {
+    if (status == HC_OK && show_card) {
         const unsigned map = quick ? menu->options.map : session->launch.options.map;
-        if (front->card.map != map)
+        if (front->card.map != map || !front->card.pixels)
             status = hc_saturn_menu_card_load(&front->card_index, map, read_card, (void *)front->cards,
                                               front->scratch, &front->card);
         if (status == HC_OK)

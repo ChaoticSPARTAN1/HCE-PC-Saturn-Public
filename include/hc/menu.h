@@ -7,6 +7,14 @@ typedef enum { HC_MENU_NO_REQUEST, HC_MENU_START_MATCH, HC_MENU_SAVE_PROFILE,
     HC_MENU_CALIBRATE_PAD } HcMenuRequestKind;
 typedef enum { HC_MENU_NOTE_NONE, HC_MENU_NOTE_UNAVAILABLE, HC_MENU_NOTE_SOURCE_PENDING,
     HC_MENU_NOTE_SOLO_ONLY, HC_MENU_NOTE_SAVE_PENDING, HC_MENU_NOTE_VEHICLE_CAPACITY } HcMenuNote;
+typedef enum {
+    HC_MENU_GAME_SLAYER = 0,
+    HC_MENU_GAME_CTF = 1,
+    HC_MENU_GAME_TEAM_SLAYER = 2,
+    HC_MENU_GAME_KOTH = 3,
+    HC_MENU_GAME_ODDBALL = 4,
+    HC_MENU_GAME_COUNT = 5
+} HcMenuGameVariant;
 typedef struct {
     uint8_t map, qualified, custom_qualified;
     uint8_t allowed[2][HC_VEHICLE_COUNT], defaults[2][HC_VEHICLE_COUNT];
@@ -29,6 +37,7 @@ typedef struct HcMenuState {
     HcMenuPresentation presentation;
     HcMenuRequestKind pending;
     HcMenuNote note;
+    uint8_t game_variant;
 } HcMenuState;
 
 /* Logical menu operations only: no source UI art, disk writes or game launch.
@@ -37,6 +46,9 @@ typedef struct HcMenuState {
 HcStatus hc_menu_defaults(HcMenuState *,const HcProfile [HC_HUMANS],uint8_t owner);
 HcStatus hc_menu_open(HcMenuState *,HcScreen);
 HcStatus hc_menu_select_map(HcMenuState *, uint8_t map);
+HcStatus hc_menu_select_variant(HcMenuState *, HcMenuGameVariant variant);
+const char *hc_menu_game_label(HcMenuGameVariant variant);
+const char *hc_menu_weapon_label(int8_t weapon);
 /* Explicit title-screen ownership claim; profiles/options remain intact. */
 HcStatus hc_menu_set_owner(HcMenuState *,uint8_t owner);
 HcStatus hc_menu_action(HcMenuState *,uint8_t owner,HcMenuAction,HcMenuResult *);

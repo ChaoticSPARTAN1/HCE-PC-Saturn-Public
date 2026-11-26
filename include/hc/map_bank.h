@@ -6,7 +6,8 @@
 enum {
     HC_MAP_SECTOR_BYTES = 2048, HC_MAP_INDEX_HEADER_BYTES = 96,
     HC_MAP_INDEX_ENTRY_BYTES = 64, HC_MAP_GEOMETRY_HEADER_BYTES = 32,
-    HC_MAP_TRIANGLE_BYTES = 24, HC_MAP_TRIANGLE_COMPACT_BYTES = 8, HC_MAP_SPAWN_BYTES = 32,
+    HC_MAP_TRIANGLE_BYTES = 24, HC_MAP_TRIANGLE_COMPACT_BYTES = 8,
+    HC_MAP_QUAD_COMPACT_BYTES = 12, HC_MAP_SPAWN_BYTES = 32,
     HC_MAP_TEXTURE_HEADER_BYTES = 64, HC_MAP_TEXTURE_ENTRY_BYTES = 40,
     HC_MAP_SPAWN_SLAYER = 1, HC_MAP_MATERIAL_LIGHTMAP_UV = 1,
     HC_MAP_MATERIAL_SIDEDNESS_PRESENT = 2, HC_MAP_MATERIAL_TWO_SIDED = 4,
@@ -149,6 +150,7 @@ HcStatus hc_map_geometry_open(const HcMapEntry *, const void *, size_t, HcMapGeo
 HcStatus hc_map_vertex_at(const HcMapGeometryPage *, uint32_t, int32_t[7]);
 HcStatus hc_map_position_at(const HcMapGeometryPage *, uint32_t, int32_t[3]);
 HcStatus hc_map_triangle_at(const HcMapGeometryPage *, uint32_t, uint32_t[6]);
+HcStatus hc_map_quad_at(const HcMapGeometryPage *, uint32_t, uint32_t[6]);
 HcStatus hc_map_spawns_open(const HcMapEntry *, const void *, size_t, HcMapTable *);
 HcStatus hc_map_spawn_at(const HcMapTable *, uint32_t, HcMapSpawn *);
 HcStatus hc_map_materials_open(const HcMapEntry *, const void *, size_t, HcMapTable *);

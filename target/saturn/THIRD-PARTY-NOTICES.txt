@@ -1,16 +1,26 @@
-Third-party notices for Saturn diagnostics
+Third-party notices for HCE+PC-Saturn Homebrew Prototype
 
-Halo: Combat Evolved (c) Microsoft Corporation. This is an independent,
-unofficial homebrew project, unaffiliated with and not endorsed by Microsoft.
-Xbox and Halo names identify the original game and source platform.
+Independent non-profit homebrew prototype. Community contributions welcome.
+
+Halo: Combat Evolved (c) Microsoft Corporation. Originally developed by Bungie
+(Xbox) and ported to PC by Gearbox Software; managed by 343 Industries / Halo
+Studios. This is an independent, non-commercial, unofficial homebrew project,
+unaffiliated with and not endorsed, sponsored, or supported by Microsoft
+Corporation, 343 Industries / Halo Studios, Bungie, or Gearbox Software.
+Xbox and Halo names identify the original game and source platforms only.
 
 SEGA and the SEGA logo are registered trademarks of SEGA CORPORATION.
 Saturn and NiGHTS names identify intended hardware and controller compatibility.
-This project is unaffiliated with SEGA and has no SEGA endorsement or support.
+This project is unaffiliated with SEGA CORPORATION and has no SEGA endorsement,
+sponsorship, or support.
+
+No retail game assets, BIOS files, or proprietary Sega SDK/firmware binaries are
+distributed with the source repository; users convert their own legally obtained
+backups locally.
 
 Publisher policy links and scope are recorded in the project NOTICES.md.
 https://www.xbox.com/en-US/developers/rules
-https://support.sega.com/hc/en-us/articles/44194402112529-STREAMING-GUIDELINES
+https://support.sega.com/hc-en-gb/articles/44194402112529-STREAMING-GUIDELINES
 
 Jo Engine revision 0da145db6181111cd4aa7ac033ff5c9d1b26b3de
 Root license follows; individual source notices remain applicable.

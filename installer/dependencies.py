@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import stat
 import subprocess
 from uuid import uuid4
@@ -14,6 +16,55 @@ from tools.build_saturn_proof import PIN
 
 WORLD_PATHS = ("definitions_root", "layout_manifest", "palette")
 SETUP_PATHS = (*WORLD_PATHS, "decoder_receipt", "saturn_toolchain")
+
+
+def _blender_version(path):
+    return tuple(int(part) for part in re.findall(r"\d+", path.parent.name))
+
+
+def _verify_blender(path):
+    try:
+        checked = checked_path(path)
+    except SourceError as error:
+        if error.code == "MISSING_SOURCE":
+            raise SourceError("MISSING_DEPENDENCY", "The selected Blender executable is missing. Open Build setup.") from error
+        raise
+    if (os.name == "nt" and checked.suffix.lower() != ".exe") or not os.access(checked, os.X_OK):
+        raise SourceError("MISSING_DEPENDENCY", "The selected Blender path is not a valid executable. Open Build setup.")
+    return checked
+
+
+def find_blender():
+    """Return a verified local Blender executable from PATH or standard install folders."""
+    candidates = []
+    from_path = shutil.which("blender")
+    if from_path:
+        candidates.append(Path(from_path))
+    roots = []
+    for env_key in ("ProgramFiles", "ProgramW6432"):
+        value = os.environ.get(env_key)
+        if value:
+            root = Path(value) / "Blender Foundation"
+            if root not in roots:
+                roots.append(root)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            matches = sorted(
+                root.glob("Blender */blender.exe"),
+                key=lambda item: (_blender_version(item), item.parent.name),
+                reverse=True,
+            )
+        except OSError:
+            continue
+        candidates.extend(matches)
+    for candidate in candidates:
+        try:
+            return str(_verify_blender(candidate))
+        except SourceError:
+            continue
+    return None
 
 
 def _configuration(path, description):
@@ -42,7 +93,22 @@ def world_dependencies(project):
     reader = result.setdefault("layout_reader", None)
     if reader is not None and not isinstance(reader, str):
         raise SourceError("INTEGRITY", "The layout reader selection could not be read.")
+    blender = result.setdefault("blender", None)
+    if blender is not None and not isinstance(blender, str):
+        raise SourceError("INTEGRITY", "The Blender executable selection could not be read.")
     return result
+
+
+def blender_executable(project, config=None):
+    """Return the verified optional Blender executable path, or None if not available."""
+    if config is None:
+        config_path = project / ".private/installer/dependencies.json"
+        config = world_dependencies(project) if config_path.is_file() else {}
+    configured = config.get("blender")
+    if configured:
+        return _verify_blender(configured)
+    detected = find_blender()
+    return Path(detected) if detected else None
 
 
 def decoder_tools(project, config):
@@ -129,6 +195,12 @@ def save_dependencies(project, selection):
     config = {"schema": 1, **{key: str(Path(selection[key]).absolute()) for key in SETUP_PATHS}}
     reader = selection.get("layout_reader")
     config["layout_reader"] = str(Path(reader).absolute()) if reader else None
+    blender = selection.get("blender")
+    if isinstance(blender, str):
+        blender = blender.strip()
+    elif blender is not None:
+        raise SourceError("INTEGRITY", "The Blender executable selection could not be read.")
+    config["blender"] = str(_verify_blender(blender)) if blender else None
     load_layouts(reader_path=config["layout_reader"], definition_root=config["definitions_root"],
                  manifest_path=config["layout_manifest"])
     load_palette(config["palette"])

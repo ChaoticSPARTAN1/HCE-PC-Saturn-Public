@@ -11,11 +11,15 @@ import sys
 from .build_sources import _catalogue
 from .cache_reader import Budget, CacheReader, ReadLimits, SourceError
 from .gameplay_reticles import _Hud
-from .gameplay_runtime_sprites import HEIGHTS, SOURCES, WIDTH, _Raster, _Texture, _sha, _source_pose, _source_rows
+from .gameplay_runtime_sprites import (
+    HEIGHTS, SOURCES, WIDTH, _Raster, _Texture, _find_fire_clip, _select_fire_frame,
+    _sha, _source_pose, _source_rows,
+)
 from .pc_cache_reader import PcCacheReader
 from .source_bitmaps import PixelLimits, bitmap_records, decode_image, load_palette
 from .source_catalog import MAPS
 from .source_pc_bitmaps import PcBitmapResources, decode_pc_image, pc_bitmap_records
+from .source_pose import frame_transforms
 from .xiso import _private_output
 
 HEADER = struct.Struct(">4sHHI")
@@ -112,12 +116,17 @@ def _bake(hud, name, resources):
             loaded[name] = _textures(hud,name,count)
     evidence = [{"shader":tag.name,"bitmap":bitmap.name,"frames":[texture.evidence["rgba_sha256"] for texture in textures]}
                 for tag,bitmap,textures in loaded.values()]
-    for pose in (0,7,8):
-        clip = slots[pose]["values"]["animation"]
+    idle_clip = slots[0]["values"]["animation"]
+    idle_transforms = frame_transforms(graph["data"], binding, models, idle_clip, 0)
+    for pose in (0, 2):
+        clip = _find_fire_clip(values, slots) if pose == 2 else slots[pose]["values"]["animation"]
+        if clip == 65535 or not 0 <= clip < len(values["animations"]):
+            raise SourceError("MISSING_SOURCE", f"Original rifle display clip missing for pose {pose}")
         source = values["animations"][clip]["values"]
         if source["type"] != 0:
             raise SourceError("UNSUPPORTED_FORMAT","Original rifle display requires an absolute pose")
-        frame = 0 if pose == 0 else source["key frame index"]
+        frame = 0 if pose == 0 else _select_fire_frame(
+            graph, binding, models, clip, source["frame count"], idle_transforms)
         base,_ = _source_pose(graph,binding,models,materials,clip,frame,check)
         depth = []
         for height in HEIGHTS:

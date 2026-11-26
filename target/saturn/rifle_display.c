@@ -1,9 +1,10 @@
 #include "rifle_display.h"
 #include "disc_io.h"
 #include "scene_transaction.h"
+#include "viewmodel_layer.h"
 #include <string.h>
 
-enum { HEADER = 12, NORTH = HC_MAPS*2+2, ROW = 20, COMPASS = 2 };
+enum { HEADER = 12, NORTH = HC_MAPS*2+2, ROW = 20, COMPASS = 2, MAX_ROWS = 480 };
 static const uint8_t frames[HC_RIFLE_DISPLAY_PARTS] = {10,10,8,1,1};
 
 static uint16_t u16(const uint8_t *p) { return (uint16_t)(p[0]<<8 | p[1]); }
@@ -27,7 +28,7 @@ static HcStatus open_bank(const uint8_t *data, size_t bytes, HcEdition edition,
     unsigned count = u16(data+6), last = 0;
     const uint8_t *rows = data+HEADER+NORTH;
     size_t payload = HEADER+NORTH+count*ROW;
-    if (!count || count > 360 || payload > bytes) return HC_INTEGRITY;
+    if (!count || count > MAX_ROWS || payload > bytes) return HC_INTEGRITY;
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t *p = rows+i*ROW;
         unsigned x = u16(p+6), y = u16(p+8), w = u16(p+10), h = u16(p+12);
@@ -35,7 +36,8 @@ static HcStatus open_bank(const uint8_t *data, size_t bytes, HcEdition edition,
         uint32_t at = u32(p+14);
         unsigned k = row_key(p);
         if (p[0] > HC_PC || p[1] > 1 ||
-            (p[2] != HC_FP_IDLE && p[2] != HC_FP_RELOAD_EMPTY && p[2] != HC_FP_RELOAD_FULL) ||
+            (p[2] != HC_FP_IDLE && p[2] != HC_FP_FIRE &&
+             p[2] != HC_FP_RELOAD_EMPTY && p[2] != HC_FP_RELOAD_FULL) ||
             p[3] >= HC_RIFLE_DISPLAY_PARTS || p[4] >= frames[p[3]] || p[5] || u16(p+18) ||
             (i && k <= last) || !w || !h || x+w > 320 || y+h > height ||
             at < payload || at > bytes || w*h*4u > bytes-at) return HC_INTEGRITY;
@@ -132,7 +134,8 @@ static HcStatus paint_display(void *context, const jo_vdp1_window *window)
     const HcSaturnRifleEye *eye = context;
     const HcEffectRect clip = {window->left,window->top,window->right-window->left+1,
                                 window->bottom-window->top+1};
-    const int x = window->left-(320-clip.width)/2, y = window->bottom+1-eye->viewport_height;
+    const int x = window->left-(320-clip.width)/2 + (int)eye->dx;
+    const int y = window->bottom+1-eye->viewport_height + (int)eye->dy;
     for (unsigned i = 0; i < HC_RIFLE_DISPLAY_PARTS; ++i) {
         const uint8_t *p = eye->patch[i];
         if (!p) continue;
@@ -158,13 +161,21 @@ HcStatus hc_saturn_rifle_display_stage(HcSaturnRifleDisplay *display,unsigned vi
         eye->compass = (uint8_t)(((phase+4096u)>>13)&7u);
         eye->initialized = 1;
     }
+    /* Hide the display when meleeing or during reload mid-frames where the rifle rotates away. */
+    if (pose == HC_FP_MELEE) return HC_OK;
+    const bool is_reload = (pose == HC_FP_RELOAD_EMPTY || pose == HC_FP_RELOAD_FULL);
+    if (is_reload && hc_saturn_viewmodels_get_subframe(view) > 0u) return HC_OK;
+    hc_saturn_viewmodels_get_offset(view, &eye->dx, &eye->dy);
     const unsigned index[HC_RIFLE_DISPLAY_PARTS] = {loaded%10u,loaded/10u,eye->compass,0,0};
     eye->data = display->data;
     eye->viewport_height = display->layout ? 112 : 224;
     unsigned visible = 0;
     for (unsigned i = 0; i < HC_RIFLE_DISPLAY_PARTS; ++i) {
-        eye->patch[i] = find_patch(display,(unsigned)pose,i,index[i]);
-        visible += eye->patch[i] != NULL;
+        const uint8_t *patch = find_patch(display,(unsigned)pose,i,index[i]);
+        if (!patch && !is_reload && pose != HC_FP_IDLE)
+            patch = find_patch(display,(unsigned)HC_FP_IDLE,i,index[i]);
+        eye->patch[i] = patch;
+        visible += patch != NULL;
     }
     return visible ? hc_saturn_scene_paint(paint_display,eye,0) : HC_OK;
 }

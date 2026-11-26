@@ -2,7 +2,13 @@
 #include <string.h>
 
 #define FACE_SHOULDERS (HC_BUTTON_A|HC_BUTTON_B|HC_BUTTON_C|HC_BUTTON_X|HC_BUTTON_Y|HC_BUTTON_Z|HC_BUTTON_L|HC_BUTTON_R)
+#define DPAD_KEYS (HC_BUTTON_UP|HC_BUTTON_DOWN|HC_BUTTON_LEFT|HC_BUTTON_RIGHT)
 #define BIT(a) HC_ACTION_BIT(a)
+#define UNCALIBRATED_TRIGGER_ON  44u
+#define UNCALIBRATED_TRIGGER_OFF 28u
+#define WHEEL_GRACE_SAMPLES      6u
+#define WHEEL_DIAG_DEBOUNCE      3u
+#define WHEEL_STICK_R2_MIN       UINT32_C(471969)
 
 static int preset_valid(HcPreset p) {
     return p==HC_PRESET_3D_MOVE || p==HC_PRESET_3D_PRECISION || p==HC_PRESET_DIGITAL_CLASSIC;
@@ -113,6 +119,14 @@ static int state_valid(const HcInputState *s) {
         context_valid(s->context) && s->transition_head<HC_INPUT_QUEUE &&
         s->menu_head<HC_INPUT_QUEUE && s->transition_count<=HC_INPUT_QUEUE && s->menu_count<=HC_INPUT_QUEUE;
 }
+static void wheel_clear(HcInputState *s) {
+    s->start_hold_samples = 0;
+    s->wheel_open = 0;
+    s->wheel_slot = HC_WHEEL_NONE;
+    s->wheel_grace = 0;
+    s->wheel_diag_hold = 0;
+    s->wheel_chord_flash = 0;
+}
 static void boundary(HcInputState *s) {
     HcActions neutral;
     memset(&neutral,0,sizeof(neutral)); neutral.sample_sequence=s->last_sequence;
@@ -124,6 +138,7 @@ static void boundary(HcInputState *s) {
     }
     s->pending=neutral; s->previous_buttons=s->blocked_buttons=s->chord_buttons=s->previous_mapped=0;
     s->start_active=s->start_used=s->crouched=s->trigger_l=s->trigger_r=0;
+    wheel_clear(s);
     s->awaiting_neutral=1;
 }
 static int sample_valid(const HcPadSample *p,uint8_t port) {
@@ -151,8 +166,8 @@ static uint32_t length_ceil(int32_t x,int32_t y) {
 static int32_t normalize_axis(uint16_t raw,uint16_t min,int16_t center,uint16_t max) {
     if(raw<=min) return -HC_AXIS_ONE;
     if(raw>=max) return HC_AXIS_ONE;
-    return raw<center ? (int32_t)(((int64_t)raw-center)*HC_AXIS_ONE/(center-min)) :
-        (int32_t)(((int64_t)raw-center)*HC_AXIS_ONE/(max-center));
+    return raw<center ? ((int32_t)raw-center)*HC_AXIS_ONE/(center-min) :
+        ((int32_t)raw-center)*HC_AXIS_ONE/(max-center);
 }
 static void stick(const HcInputProfile *p,const HcPadSample *raw,int16_t *out_x,int16_t *out_y) {
     int32_t x=normalize_axis(raw->stick_x,p->min_x,p->center_x,p->max_x);
@@ -161,9 +176,9 @@ static void stick(const HcInputProfile *p,const HcPadSample *raw,int16_t *out_x,
     *out_x=*out_y=0;
     if(length<=p->deadzone) return;
     magnitude=length>=p->saturation ? HC_AXIS_ONE :
-        (uint32_t)((uint64_t)(length-p->deadzone)*HC_AXIS_ONE/(p->saturation-p->deadzone));
-    *out_x=(int16_t)((int64_t)x*magnitude/length);
-    *out_y=(int16_t)((int64_t)y*magnitude/length);
+        ((length-p->deadzone)*HC_AXIS_ONE/(p->saturation-p->deadzone));
+    *out_x=(int16_t)(x*(int32_t)magnitude/(int32_t)length);
+    *out_y=(int16_t)(y*(int32_t)magnitude/(int32_t)length);
 }
 static int analog(const HcInputState *s) {
     return s->family==HC_PAD_NIGHTS && s->mode==HC_PAD_ANALOG &&
@@ -184,9 +199,12 @@ static int neutral(const HcInputState *s,const HcPadSample *p,int require_stick)
             stick(stick_profile(s),p,&x,&y);
             if(x || y) return 0;
         }
-        if(s->profile.calibrated &&
-            (p->trigger_l>trigger_threshold(&s->profile,1,0) ||
-             p->trigger_r>trigger_threshold(&s->profile,0,0))) return 0;
+        if(s->profile.calibrated) {
+            if(p->trigger_l>trigger_threshold(&s->profile,1,0) ||
+                p->trigger_r>trigger_threshold(&s->profile,0,0)) return 0;
+        } else if(p->trigger_l>UNCALIBRATED_TRIGGER_OFF || p->trigger_r>UNCALIBRATED_TRIGGER_OFF) {
+            return 0;
+        }
     }
     return 1;
 }
@@ -208,7 +226,7 @@ static void digital_axes(uint32_t held,HcAction left,HcAction right,HcAction up,
     int32_t dx=((held & BIT(right)) ? HC_AXIS_ONE : 0)-((held & BIT(left)) ? HC_AXIS_ONE : 0);
     int32_t dy=((held & BIT(up)) ? HC_AXIS_ONE : 0)-((held & BIT(down)) ? HC_AXIS_ONE : 0);
     uint32_t len=length_ceil(dx,dy);
-    if(len>HC_AXIS_ONE) { dx=(int32_t)((int64_t)dx*HC_AXIS_ONE/len); dy=(int32_t)((int64_t)dy*HC_AXIS_ONE/len); }
+    if(len>HC_AXIS_ONE) { dx=dx*HC_AXIS_ONE/(int32_t)len; dy=dy*HC_AXIS_ONE/(int32_t)len; }
     *x=(int16_t)dx; *y=(int16_t)dy;
 }
 static void axis_bits(HcActions *a,int move,int16_t x,int16_t y) {
@@ -216,6 +234,80 @@ static void axis_bits(HcActions *a,int move,int16_t x,int16_t y) {
     if(x>0) a->held |= BIT(move?HC_STRAFE_RIGHT:HC_LOOK_RIGHT);
     if(y>0) a->held |= BIT(move?HC_MOVE_FORWARD:HC_LOOK_UP);
     if(y<0) a->held |= BIT(move?HC_MOVE_BACK:HC_LOOK_DOWN);
+}
+static int wheel_is_diagonal(uint8_t slot) {
+    return slot>=HC_WHEEL_CROUCH && slot<=HC_WHEEL_PAUSE;
+}
+static int wheel_diag_adjacent(uint8_t diag,uint8_t card) {
+    switch(diag) {
+    case HC_WHEEL_CROUCH:     return card==HC_WHEEL_RELOAD_USE || card==HC_WHEEL_SWITCH_GRENADE;
+    case HC_WHEEL_FLASHLIGHT: return card==HC_WHEEL_RELOAD_USE || card==HC_WHEEL_ZOOM;
+    case HC_WHEEL_SCOREBOARD: return card==HC_WHEEL_SWITCH_WEAPON || card==HC_WHEEL_SWITCH_GRENADE;
+    case HC_WHEEL_PAUSE:      return card==HC_WHEEL_SWITCH_WEAPON || card==HC_WHEEL_ZOOM;
+    default:                  return 0;
+    }
+}
+static HcWheelSlot wheel_slot_for_action(HcAction action) {
+    switch(action) {
+    case HC_RELOAD: case HC_USE: return HC_WHEEL_RELOAD_USE;
+    case HC_SWITCH_WEAPON:       return HC_WHEEL_SWITCH_WEAPON;
+    case HC_SWITCH_GRENADE:      return HC_WHEEL_SWITCH_GRENADE;
+    case HC_ZOOM:                return HC_WHEEL_ZOOM;
+    case HC_CROUCH:              return HC_WHEEL_CROUCH;
+    case HC_FLASHLIGHT:          return HC_WHEEL_FLASHLIGHT;
+    case HC_SCOREBOARD:          return HC_WHEEL_SCOREBOARD;
+    case HC_PAUSE:               return HC_WHEEL_PAUSE;
+    default:                     return HC_WHEEL_NONE;
+    }
+}
+static HcWheelSlot wheel_stick_slot(const HcInputState *s,const HcPadSample *raw) {
+    const HcInputProfile *p=stick_profile(s);
+    const int32_t nx=normalize_axis(raw->stick_x,p->min_x,p->center_x,p->max_x);
+    const int32_t ny=-normalize_axis(raw->stick_y,p->min_y,p->center_y,p->max_y);
+    const uint32_t ax=(uint32_t)(nx<0 ? -nx : nx)>>4;
+    const uint32_t ay=(uint32_t)(ny<0 ? -ny : ny)>>4;
+    if(ax*ax + ay*ay < WHEEL_STICK_R2_MIN) return HC_WHEEL_NONE;
+    if(ay >= (ax<<1)) return ny>0 ? HC_WHEEL_RELOAD_USE : HC_WHEEL_SWITCH_WEAPON;
+    if(ax >= (ay<<1)) return nx<0 ? HC_WHEEL_SWITCH_GRENADE : HC_WHEEL_ZOOM;
+    if(ny > 0) return nx<0 ? HC_WHEEL_CROUCH : HC_WHEEL_FLASHLIGHT;
+    return nx<0 ? HC_WHEEL_SCOREBOARD : HC_WHEEL_PAUSE;
+}
+static HcWheelSlot wheel_dpad_slot(uint32_t buttons) {
+    const int dx=((buttons & HC_BUTTON_RIGHT) ? 1 : 0) - ((buttons & HC_BUTTON_LEFT) ? 1 : 0);
+    const int dy=((buttons & HC_BUTTON_UP) ? 1 : 0) - ((buttons & HC_BUTTON_DOWN) ? 1 : 0);
+    if(!dx && !dy) return HC_WHEEL_NONE;
+    if(!dx) return dy>0 ? HC_WHEEL_RELOAD_USE : HC_WHEEL_SWITCH_WEAPON;
+    if(!dy) return dx<0 ? HC_WHEEL_SWITCH_GRENADE : HC_WHEEL_ZOOM;
+    if(dy>0) return dx<0 ? HC_WHEEL_CROUCH : HC_WHEEL_FLASHLIGHT;
+    return dx<0 ? HC_WHEEL_SCOREBOARD : HC_WHEEL_PAUSE;
+}
+static void wheel_update(HcInputState *s,const HcPadSample *raw,uint32_t buttons) {
+    const HcWheelSlot stick_dir=analog(s) ? wheel_stick_slot(s,raw) : HC_WHEEL_NONE;
+    if(stick_dir!=HC_WHEEL_NONE) {
+        s->wheel_slot=(uint8_t)stick_dir;
+        s->wheel_grace=WHEEL_GRACE_SAMPLES;
+        s->wheel_diag_hold=0;
+        return;
+    }
+    const HcWheelSlot dpad_dir=wheel_dpad_slot(buttons);
+    if(dpad_dir!=HC_WHEEL_NONE) {
+        if(wheel_is_diagonal(s->wheel_slot) && !wheel_is_diagonal((uint8_t)dpad_dir) &&
+            wheel_diag_adjacent(s->wheel_slot,(uint8_t)dpad_dir) && s->wheel_diag_hold>0u) {
+            --s->wheel_diag_hold;
+            s->wheel_grace=WHEEL_GRACE_SAMPLES;
+            return;
+        }
+        s->wheel_slot=(uint8_t)dpad_dir;
+        s->wheel_grace=WHEEL_GRACE_SAMPLES;
+        s->wheel_diag_hold=wheel_is_diagonal((uint8_t)dpad_dir) ? WHEEL_DIAG_DEBOUNCE : 0u;
+        return;
+    }
+    if(s->wheel_grace>0u) {
+        --s->wheel_grace;
+    } else {
+        s->wheel_slot=HC_WHEEL_NONE;
+        s->wheel_diag_hold=0;
+    }
 }
 static HcStatus gameplay(HcInputState *s,const HcPadSample *raw,HcUseIntent intent) {
     const HcBindingMap *map=analog(s)?&s->profile.primary:&s->profile.digital_fallback;
@@ -231,17 +323,68 @@ static HcStatus gameplay(HcInputState *s,const HcPadSample *raw,HcUseIntent inte
         buttons &= ~(HC_BUTTON_L|HC_BUTTON_R);
         if(s->trigger_l) buttons |= HC_BUTTON_L;
         if(s->trigger_r) buttons |= HC_BUTTON_R;
+    } else if(analog(s)) {
+        if(raw->trigger_l>=UNCALIBRATED_TRIGGER_ON) s->trigger_l=1;
+        else if(raw->trigger_l<=UNCALIBRATED_TRIGGER_OFF) s->trigger_l=0;
+        if(raw->trigger_r>=UNCALIBRATED_TRIGGER_ON) s->trigger_r=1;
+        else if(raw->trigger_r<=UNCALIBRATED_TRIGGER_OFF) s->trigger_r=0;
+        if(s->trigger_l) buttons |= HC_BUTTON_L;
+        if(s->trigger_r) buttons |= HC_BUTTON_R;
     }
     new_buttons=buttons & ~s->previous_buttons;
     s->blocked_buttons &= buttons;
     for(i=0;i<map->count;++i) if(map->bindings[i].modifier) modifier_keys |= map->bindings[i].buttons;
     if(buttons & HC_BUTTON_START) {
-        if(!s->start_active) { s->start_active=1; s->start_used=0; s->chord_buttons=0; }
+        if(!s->start_active) {
+            s->start_active=1; s->start_used=0; s->chord_buttons=0;
+            wheel_clear(s);
+        }
         s->chord_buttons=(s->chord_buttons|new_buttons)&buttons;
+        if(s->start_hold_samples<UINT8_MAX) ++s->start_hold_samples;
+        if(!s->wheel_open && !s->start_used && !(s->chord_buttons & modifier_keys) &&
+            s->start_hold_samples>=HC_WHEEL_OPEN_SAMPLES) {
+            s->wheel_open=1; s->start_used=1;
+        }
     } else if(s->start_active) {
-        if(!s->start_used) pulse=BIT(HC_PAUSE);
-        s->blocked_buttons |= buttons & (FACE_SHOULDERS|modifier_keys);
+        if(s->wheel_open) {
+            if(!s->wheel_chord_flash) {
+                switch((HcWheelSlot)s->wheel_slot) {
+                case HC_WHEEL_RELOAD_USE:
+                    pulse |= BIT(intent==HC_INTENT_USE ? HC_USE : HC_RELOAD);
+                    break;
+                case HC_WHEEL_SWITCH_WEAPON:
+                    pulse |= BIT(HC_SWITCH_WEAPON);
+                    break;
+                case HC_WHEEL_SWITCH_GRENADE:
+                    pulse |= BIT(HC_SWITCH_GRENADE);
+                    break;
+                case HC_WHEEL_ZOOM:
+                    pulse |= BIT(HC_ZOOM);
+                    break;
+                case HC_WHEEL_CROUCH:
+                    s->crouched ^= 1;
+                    break;
+                case HC_WHEEL_FLASHLIGHT:
+                    pulse |= BIT(HC_FLASHLIGHT);
+                    break;
+                case HC_WHEEL_SCOREBOARD:
+                    pulse |= BIT(HC_SCOREBOARD);
+                    break;
+                case HC_WHEEL_PAUSE:
+                    pulse |= BIT(HC_PAUSE);
+                    break;
+                case HC_WHEEL_NONE:
+                default:
+                    break;
+                }
+            }
+            s->blocked_buttons |= buttons & (FACE_SHOULDERS|DPAD_KEYS|modifier_keys);
+        } else {
+            if(!s->start_used) pulse=BIT(HC_PAUSE);
+            s->blocked_buttons |= buttons & (FACE_SHOULDERS|modifier_keys);
+        }
         s->start_active=s->start_used=0; s->chord_buttons=0;
+        wheel_clear(s);
     }
     for(i=0;i<map->count;++i) {
         const HcBinding *b=&map->bindings[i];
@@ -250,23 +393,38 @@ static HcStatus gameplay(HcInputState *s,const HcPadSample *raw,HcUseIntent inte
             if(!s->start_active || !(s->chord_buttons & b->buttons)) continue;
             s->start_used=1;
         } else {
+            if(s->wheel_open) continue;
             if(!(buttons & b->buttons) || (s->blocked_buttons & b->buttons) ||
                 (s->start_active && (b->buttons & (FACE_SHOULDERS|modifier_keys)))) continue;
         }
         if((b->action==HC_RELOAD && intent!=HC_INTENT_RELOAD) ||
             (b->action==HC_USE && intent!=HC_INTENT_USE)) continue;
+        if(b->modifier && s->wheel_open && (new_buttons & b->buttons)) {
+            const HcWheelSlot flash=wheel_slot_for_action(b->action);
+            if(flash!=HC_WHEEL_NONE) {
+                s->wheel_chord_flash=(uint8_t)flash;
+                s->wheel_slot=HC_WHEEL_NONE;
+                s->wheel_grace=0;
+                s->wheel_diag_hold=0;
+            }
+        }
         held |= BIT(b->action);
     }
+    if(s->wheel_open && !s->wheel_chord_flash) wheel_update(s,raw,buttons);
     if(s->profile.crouch_toggle) {
         if((held & BIT(HC_CROUCH)) && !(s->previous_mapped & BIT(HC_CROUCH))) s->crouched ^= 1;
         s->previous_mapped=held;
         held &= ~BIT(HC_CROUCH);
         if(s->crouched) held |= BIT(HC_CROUCH);
-    } else s->previous_mapped=held;
+    } else {
+        if((held & BIT(HC_CROUCH)) || (s->previous_mapped & BIT(HC_CROUCH))) s->crouched = 0;
+        s->previous_mapped=held;
+        if(s->crouched) held |= BIT(HC_CROUCH);
+    }
     a.held=held;
     digital_axes(held,HC_STRAFE_LEFT,HC_STRAFE_RIGHT,HC_MOVE_FORWARD,HC_MOVE_BACK,&a.move_x,&a.move_y);
     digital_axes(held,HC_LOOK_LEFT,HC_LOOK_RIGHT,HC_LOOK_UP,HC_LOOK_DOWN,&a.look_x,&a.look_y);
-    if(analog(s) && s->profile.preset!=HC_PRESET_DIGITAL_CLASSIC) {
+    if(!s->wheel_open && analog(s) && s->profile.preset!=HC_PRESET_DIGITAL_CLASSIC) {
         int16_t x,y;
         stick(stick_profile(s),raw,&x,&y); y=(int16_t)-y;
         if(s->profile.preset==HC_PRESET_3D_MOVE) { a.move_x=x; a.move_y=y; axis_bits(&a,1,x,y); }

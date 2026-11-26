@@ -12,7 +12,7 @@ typedef struct {
     uint8_t *sector, *needed;
     uint16_t *patch_slot, *slot_patch;
     uint32_t slots, cursor, sector_offset, vram_offset;
-    uint32_t uploads, sector_reads, evictions;
+    uint32_t uploads, sector_reads, evictions, validated_ram_bytes;
 #ifdef HC_RENDER_WORLD_CLIP
     uint32_t clip_vram_offset;
 #endif
@@ -35,13 +35,23 @@ HcStatus hc_saturn_patch_cache_close(HcSaturnPatchCache *);
    renderer must be quiescent. Successful fill releases the read source and
    batch binding uses only resident patches. */
 HcStatus hc_saturn_patch_cache_prefill(HcSaturnPatchCache *);
+/* Mark the verified RAM-backed payload prefix (bytes from bank->index_bytes) so
+   reloads from immutable validated RAM skip redundant per-load CRC-32 checks. */
+void hc_saturn_patch_cache_set_validated_bytes(HcSaturnPatchCache *, uint32_t verified_bytes);
+/* Query active patch cache slot budget, residency flag, and eviction counter. */
+uint32_t hc_saturn_patch_cache_active_budget(uint8_t *resident_out, uint32_t *evictions_out);
 HcStatus hc_saturn_patch_style(void *, const HcMapMaterial *, uint32_t, jo_3d_polygon_attribute *);
 HcStatus hc_saturn_patch_bind_batch(void *, jo_vdp1_command *, size_t);
 
 #ifdef HC_RENDER_WORLD_CLIP
+#include "world_clip.h"
 enum { HC_SATURN_PATCHES_PER_CLIP_BATCH = 64 };
 void hc_saturn_patch_clip_reset(void);
+bool hc_saturn_patch_clip_has_slot(void);
+bool hc_saturn_patch_clip_has_slots(unsigned need);
 bool hc_saturn_patch_clip_mark(jo_vdp1_command *, const int32_t coordinates[4][2]);
+bool hc_saturn_patch_clip_mark_bc(jo_vdp1_command *, const HcSaturnPatchCoordinate corners[4]);
+bool hc_saturn_patch_clip_mark_quad(jo_vdp1_command *, const HcSaturnPatchCoordinate corners[4]);
 #endif
 
 #endif

@@ -1,0 +1,46 @@
+# HCE+PC-Saturn Homebrew
+
+> **Independent Non-Profit Homebrew Prototype — Community Contributions Welcome.**
+>
+> This is an independent, non-commercial, non-profit Sega Saturn homebrew prototype. Community contributions—including bug reports, real-hardware test results, optimizations, and pull requests—are welcome.
+>
+> **Disclaimer:** This project is **not affiliated with, endorsed by, sponsored by, or supported by** SEGA Corporation, Microsoft Corporation, 343 Industries / Halo Studios, Bungie, or Gearbox Software. **Zero retail game IP, maps, textures, audio, BIOS files, or proprietary Sega SDK/firmware binaries are shipped in this repository.** Users must supply their own legally obtained backups to generate playable files locally. See [NOTICES.md](NOTICES.md).
+
+## Overview
+
+HCE+PC-Saturn is a clean-room Sega Saturn runtime and local asset-conversion installer that compiles a unified 19-map multiplayer playtest disc (`scene.cue`, `scene.bin`, `title.bin`) directly from a user's own legally obtained Xbox NTSC-U backup image and PC retail `maps/` folder:
+
+- **All 19 Xbox + PC CE multiplayer maps** in one unified Saturn disc image (supports both stock 2 MB Saturn and 4 MB expansion RAM / SAROO).
+- **1P solo & 2P split-screen multiplayer** with up to 4 actor slots (human/bot rosters), Slayer, Team Slayer, and CTF modes.
+- **Full weapon, grenade, melee & vehicle sandbox:** all 10 weapons (including PC Fuel Rod Gun and Flamethrower), frag & plasma grenades, melee, sniper/pistol/rocket zoom scopes, 8-wedge radial quick-select action wheel, and 6 articulated 3D vehicles (Warthog, Rocket Warthog, Ghost, Scorpion, Banshee, Shade Turret) with open-seat occupants.
+- **Dual Saturn controller support:** NiGHTS 3D Control Pad (analog + digital) and standard 6-button Saturn pads in either port and any pairing.
+
+## Quick Start (Build Your Own Local Disc)
+
+1. Follow the Windows x64 dependency setup in **[INSTALLER-SETUP.md](INSTALLER-SETUP.md)**.
+2. Run **`INSTALLER.cmd`**, open **Build setup** -> **Verify and save**.
+3. Select your own legally obtained Xbox NTSC-U backup `.iso` and PC retail `maps/` folder.
+4. Click **Check game files** -> **Prepare game assets** -> **Build playtest**.
+5. Keep the generated `scene.cue`, `scene.bin`, and `title.bin` together for local emulator or SAROO testing.
+
+## Developer Build & Tests
+
+- **Host C contract suites (`CMakeLists.txt`):**
+  ```powershell
+  cmake -S . -B build/contracts
+  cmake --build build/contracts
+  ctest --test-dir build/contracts --output-on-failure
+  ```
+- **Python unit & cooker tests:**
+  ```powershell
+  .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
+  ```
+
+## Documentation & Notices
+
+- [Windows Installer Setup](INSTALLER-SETUP.md)
+- [Legal Notices & Third-Party Licenses](NOTICES.md)
+- [Saturn Third-Party Notices](target/saturn/THIRD-PARTY-NOTICES.txt)
+- [Implementation Status](IMPLEMENTATION-STATUS.md)
+- [Windows Testing Guide](WINDOWS-TESTING.md)
+- [Stub Coverage](STUB-COVERAGE.md)

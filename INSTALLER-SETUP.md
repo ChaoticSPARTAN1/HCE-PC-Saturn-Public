@@ -1,6 +1,7 @@
 # Build a local Saturn disc
 
-**Proof-of-concept build.** Community contributions are welcome.
+> **Independent Non-Profit Homebrew Prototype — Community Contributions Welcome.**
+> Unaffiliated with and not endorsed by SEGA Corporation, Microsoft Corporation, 343 Industries / Halo Studios, Bungie, or Gearbox Software. Zero retail game assets, BIOS files, or firmware are distributed with this project; users supply their own legally obtained backups for local conversion. See [NOTICES.md](NOTICES.md).
 
 Run these steps from the checkout on Windows x64. The installer uses Python with Tk, Git, two Python packages, and locally verified build tools. [Publisher and third-party notices](NOTICES.md)
 
@@ -34,6 +35,13 @@ Run these steps from the checkout on Windows x64. The installer uses Python with
    New-Item -ItemType Directory -Force .private/toolchain | Out-Null
    $receipt | ConvertTo-Json | Set-Content -Encoding utf8 .private/toolchain/audio-decoder-tools.json
    ```
+
+4. *(Optional, recommended)* Install [Blender](https://www.blender.org/download/) for Windows to cook 3D hybrid close-up vehicle hulls (`VEHHYBR.HCB`). **Build setup** auto-detects Blender from `PATH` or `Program Files\Blender Foundation`; if left blank, the installer still builds the complete 19-map disc using 2D directional vehicle sprites (`VEHICLES.HCS`).
+
+## Required backup inputs
+
+- **Xbox backup image (`.iso`):** Original Xbox NTSC-U retail backup image (build `01.10.12.2276`). The full playable build requires the `.iso` image so the installer can extract and verify `default.xbe`, `ui.map`, and all 13 Xbox multiplayer maps. Selecting a loose Xbox maps folder only enables map-bank preparation (`Prepare Saturn maps`).
+- **PC maps folder:** Original PC retail `maps/` folder (build `01.00.00.0564`) containing the 6 PC multiplayer maps (`dangercanyon`, `icefields`, `timberland`, `gephyrophobia`, `deathisland`, `infinity`) plus `ui.map`, `a50.map`, `bitmaps.map`, and `sounds.map`.
 
 ## Run the installer
 

@@ -25,9 +25,20 @@ typedef struct {
 unsigned hc_saturn_clip_triangle(const HcSaturnClipPoint triangle[3], int32_t near_z,
     HcSaturnClipVertex output[4]);
 
+/* Clip a camera-space quad (TL, TR, BR, BL) against positive near_z.
+   Assigns bilinear UV corners (0,0), (UNIT,0), (UNIT,UNIT), (0,UNIT)
+   and returns zero or three to five corners in the original winding order. */
+unsigned hc_saturn_clip_quad(const HcSaturnClipPoint quad[4], int32_t near_z,
+    HcSaturnClipVertex output[8]);
+
 /* A clipped VDP1 primitive uses the same 4-bit palette as its source patch.
    Reproject its texel centers into the source triangle before sampling. */
 void hc_saturn_world_clip_patch(const uint8_t *original,
+    const HcSaturnPatchCoordinate corners[4], uint8_t *pixels);
+
+/* Resample a 4-bit source quad patch across bilinear (u, v) corners stored
+   in corners[i].b (u) and corners[i].c (v) in [0..HC_SATURN_PATCH_COORDINATE_ONE]. */
+void hc_saturn_world_clip_quad_patch(const uint8_t *original,
     const HcSaturnPatchCoordinate corners[4], uint8_t *pixels);
 
 #endif

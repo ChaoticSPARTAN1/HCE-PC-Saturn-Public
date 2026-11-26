@@ -57,6 +57,7 @@ static HcStatus menu_action(HcSession *session, uint8_t port, HcMenuAction actio
     if (result->menu.request == HC_MENU_START_MATCH) {
         if (session->launch.generation == UINT32_MAX || next.revision == UINT32_MAX) return HC_CAPACITY;
         session->launch.options = next.options;
+        session->launch.game_variant = next.game_variant;
         session->launch.human_port[0] = next.options.roster.humans == 1 ? port : 0;
         session->launch.human_port[1] = next.options.roster.humans == 2 ? 1 : UINT8_MAX;
         ++session->launch.generation;
@@ -203,8 +204,8 @@ HcStatus hc_session_pause(HcSession *session, uint8_t port) {
 
 HcStatus hc_session_radial(HcSession *session, uint8_t port) {
     if (!valid(session) || port >= HC_HUMANS) return HC_INVALID_ARGUMENT;
-    if (session->phase != HC_SESSION_PLAYING || session->launch.options.roster.humans != 1 ||
-        !session->launch.options.radial_solo_diagnostic || port != session->launch.human_port[0])
+    if (session->phase != HC_SESSION_PLAYING || !session->launch.options.radial_weapon_cycle ||
+        (port != session->launch.human_port[0] && port != session->launch.human_port[1]))
         return HC_NOT_READY;
     session->pause_port = port;
     session->radial_choice = HC_RADIAL_CYCLE;

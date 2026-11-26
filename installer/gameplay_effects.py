@@ -160,6 +160,17 @@ class _Effects:
         return [self._value(at, child, "k", "<f")
                 for at, child in self._rows(address, kind, "physics constants")]
 
+    def _point_physics(self, address, kind):
+        at = address + fields(self.definitions, kind)["physics"][0]
+        ref = _source_ref(self.reader, _dependency(self.reader, at), "pphy")
+        if ref is None:
+            return None
+        tag = self._tag(ref, "pphy")
+        return {"source": ref, **{name: self._value(tag.address, "PointPhysics", name, fmt)
+                for name, fmt in (("flags", "<I"), ("mass scale", "<f"), ("air gravity scale", "<f"),
+                                  ("water gravity scale", "<f"), ("air friction", "<f"), ("water friction", "<f"),
+                                  ("surface friction", "<f"), ("elasticity", "<f"), ("density", "<f"))}}
+
     def _bitmap_state(self, address, kind, bitmap_field, sequences):
         bitmap = self._bitmap(address, kind, bitmap_field)
         secondary = self._bitmap(address, kind, "secondary bitmap")
@@ -272,7 +283,9 @@ class _Effects:
                    "transition": self._value(at, state, "transition duration", "<2f"),
                    "width": self._value(at, state, "width", "<f"),
                    "color_lower": self._value(at, state, "color lower bound", "<4f"),
-                   "color_upper": self._value(at, state, "color upper bound", "<4f")}
+                   "color_upper": self._value(at, state, "color upper bound", "<4f"),
+                   "scale_flags": self._value(at, state, "scale flags", "<I"),
+                   "point_physics": self._point_physics(at, state)}
                   for at, state in self._rows(address, kind, "point states", limit=16)]
         # Equal sequence-selection bounds select the first authored sequence.
         return {"source": ref, "states": states,
@@ -281,6 +294,15 @@ class _Effects:
                 "render_type": self._value(address, kind, "render type", "<H"),
                 "texture_repeats": [self._value(address, kind, "texture repeats " + axis, "<f")
                                     for axis in ("u", "v")],
+                "texture_animation": [self._value(address, kind, "texture animation " + axis, "<f")
+                                      for axis in ("u", "v")],
+                "point_velocity": self._value(address, kind, "point velocity", "<2f"),
+                "point_velocity_cone_angle": self._value(address, kind, "point velocity cone angle", "<f"),
+                "inherited_velocity": self._value(address, kind, "inherited velocity fraction", "<f"),
+                "scale_flags": self._value(address, kind, "scale flags", "<H"),
+                "shader_flags": self._value(address, kind, "shader flags", "<H"),
+                "fade_mode": self._value(address, kind, "framebuffer fade mode", "<H"),
+                "bitmap_flags": self._value(address, kind, "bitmap flags", "<H"),
                 "animation_rate": self._value(address, kind, "animation rate", "<f"),
                 **self._bitmap_state(address, kind, "bitmap", range(first, first + max(1, count)))}
 
@@ -373,16 +395,8 @@ class _Effects:
                 if key not in particles:
                     tag = self._tag(reference, "part")
                     raw = self.reader.read(tag.address, self.definitions.size(particle_kind))
-                    physics_datum = _dependency(self.reader, tag.address + fields(self.definitions, particle_kind)["physics"][0])
-                    physics = _source_ref(self.reader, physics_datum, "pphy")
-                    if physics is not None:
-                        physics_tag = self._tag(physics, "pphy")
-                        physics = {"source": physics, **{
-                            name: self._value(physics_tag.address, "PointPhysics", name, fmt)
-                            for name, fmt in (("flags", "<I"), ("mass scale", "<f"), ("air gravity scale", "<f"),
-                                              ("water gravity scale", "<f"), ("air friction", "<f"), ("water friction", "<f"),
-                                              ("surface friction", "<f"), ("elasticity", "<f"), ("density", "<f"))}}
-                    particles[key] = {"source": reference, "physics": physics, **read(raw, particle_kind, particle_specs)}
+                    particles[key] = {"source": reference, "physics": self._point_physics(tag.address, particle_kind),
+                                      **read(raw, particle_kind, particle_specs)}
                 emitters.append({"particle": key, "marker": effect["locations"][location], **emitter})
             events.append({**read(bytes.fromhex(event["raw"]), event_kind, event_specs), "emitters": emitters})
         return {"loop_start": loop_start, "loop_stop": loop_stop, "events": events, "particles": particles}
@@ -560,7 +574,11 @@ def _build_effects(*, catalogue, definitions, gameplay_root, output, palette, fi
                          "sequences": cook.sequences})
     sprite_count = len(chunks)
     clock = None
+    impact_materials = False
     if filename == WEAPON_PACK:
+        impact_materials = all("impacts" in trigger and all("response" in route for route in trigger["impacts"])
+            for page in maps for weapon in page["weapons"] if weapon["weapon"] in (0,1,6)
+            for trigger in weapon["triggers"])
         _verify_weapon_imports(maps)
         clock = _overheat_clock_header(maps)
         pages = []
@@ -579,6 +597,7 @@ def _build_effects(*, catalogue, definitions, gameplay_root, output, palette, fi
                 "bytes": len(data), "map_count": len(maps), "unique_sprite_payloads": sprite_count}
     files = [(filename, data)]
     if clock is not None:
+        manifest["impact_materials"] = impact_materials
         manifest["overheat_clock_sha256"] = _sha(clock)
         files.append(("overheat_clock.h", clock))
     files.append(("MANIFEST.json", (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()))

@@ -78,6 +78,7 @@ def tracer_fixture(pack, expected, destination, selected_maps=None):
 
     selections = None if selected_maps is None else {(m["map"], m["edition"]): m for m in selected_maps}
     textures, shared = {}, None
+    sniper_textures, sniper_states, sniper_missing = {}, None, set()
     for page in metadata["maps"]:
         key = page["map"], page["edition"]
         if selections is not None:
@@ -94,8 +95,21 @@ def tracer_fixture(pack, expected, destination, selected_maps=None):
             raise SourceError("UNSUPPORTED_FORMAT", "Rifle trail texture differs within a selected edition")
         shared = values
         textures[page["edition"]] = pixels
+        sniper = sniper_trail_frame(page, chunk)
+        if sniper is None:
+            sniper_missing.add(page["edition"])
+        else:
+            states, repeats, sniper_pixels = sniper
+            if sniper_states is not None and sniper_states != (states, repeats):
+                raise SourceError("UNSUPPORTED_FORMAT", "Sniper trail timing differs between selected maps")
+            if page["edition"] in sniper_textures and sniper_textures[page["edition"]] != sniper_pixels:
+                raise SourceError("UNSUPPORTED_FORMAT", "Sniper trail texture differs within a selected edition")
+            sniper_states = (states, repeats)
+            sniper_textures[page["edition"]] = sniper_pixels
         if selections is not None:
             del selections[key]
+    if sniper_missing.intersection(sniper_textures):
+        raise SourceError("MISSING_SOURCE", "A selected edition has incomplete original sniper trails")
     if not textures or selections:
         raise SourceError("MISSING_SOURCE", "A selected map has no verified rifle trail")
     lines = [f"#define TRACER_{key} {value}" for key, value in shared.items()]
@@ -104,7 +118,29 @@ def tracer_fixture(pack, expected, destination, selected_maps=None):
         lines += ["    " + ",".join(str(v) for v in pixels[i:i+32]) + "," for i in range(0,len(pixels),32)]
         lines += ["};"]
     sources = [f"tracer_{edition}" if edition in textures else "NULL" for edition in ("xbox", "pc")]
-    lines += ["static const uint8_t *const tracer_textures[] = {" + ",".join(sources) + "};", ""]
+    lines += ["static const uint8_t *const tracer_textures[] = {" + ",".join(sources) + "};"]
+    states, repeats = sniper_states if sniper_states is not None else ((), 1)
+    lines += [f"#define SNIPER_TRAIL_REPEATS {repeats}", "static const SniperState sniper_states[] = {"]
+    for hold, transition, width, color in states:
+        lines.append(f"    {{{hold},{transition},{width},{{{','.join(map(str,color))}}}}},")
+    if not states:
+        lines.append("    {0},")
+    lines += ["};"]
+    for edition, pixels in sorted(sniper_textures.items()):
+        texels = [pixels[i:i+4] for i in range(0,len(pixels),4)]
+        palette = tuple(sorted(set(texels)))
+        if len(palette) > 16:
+            raise SourceError("UNSUPPORTED_FORMAT", "Sniper trail texture exceeds its lossless palette")
+        indices = [palette.index(p) for p in texels]
+        packed = bytes(indices[i] << 4 | indices[i+1] for i in range(0,len(indices),2))
+        lines.append(f"static const uint8_t sniper_indices_{edition}[] = {{")
+        lines += ["    " + ",".join(map(str,packed[i:i+32])) + "," for i in range(0,len(packed),32)]
+        lines.append("};")
+        lines.append(f"static const uint8_t sniper_palette_{edition}[64] = {{" + ",".join(map(str,b"".join(palette))) + "};")
+    lines.append("static const IndexedTrail sniper_textures[] = {")
+    for edition in ("xbox", "pc"):
+        lines.append(f"    {{sniper_indices_{edition},sniper_palette_{edition}}}," if edition in sniper_textures else "    {0},")
+    lines += ["};", ""]
     destination.write_text("\n".join(lines), encoding="ascii")
 
 
@@ -138,6 +174,38 @@ def tracer_frame(page, chunk):
     return values, bytes(pixels)
 
 
+def sniper_trail_frame(page, chunk):
+    data = json.loads(chunk(page["chunk"]))
+    weapon, = (row for row in data["weapons"] if row["weapon"] == 2)
+    trigger, = weapon["triggers"]
+    trail, = (row["contrail"] for row in trigger["attachments"] if "contrail" in row)
+    if not trail["sequences"]:
+        # Older cooks retained the reference before decoding zero-count source selections.
+        return None
+    sequence, = trail["sequences"]
+    frame, = data["sequences"][sequence]["frames"]
+    states = trail["states"]
+    if (trail["render_type"] != 4 or trail["blend"] != 0 or trail["flags"] or
+        trail["texture_repeats"] != [8,1] or trail["animation_rate"] != 0 or
+        trail["point_generation_rate"] != 250 or trail["secondary_bitmap"] is not None or
+        len(states) != 3 or states[-1]["color_lower"][0] != 0 or frame["uv"] is not None or
+        frame["rect"] != [0,0,32,32]):
+        raise SourceError("UNSUPPORTED_FORMAT", "Sniper trail needs another native material path")
+    pixels = chunk(frame["chunk"])
+    if len(pixels) != 4096:
+        raise SourceError("INTEGRITY", "Invalid sniper trail texture size")
+    out = []
+    for state in states:
+        if (state["color_lower"] != state["color_upper"] or
+                not all(0 <= c <= 1 for c in state["color_lower"]) or not 0 < state["width"] <= 1 or
+                not all(0 <= a <= b <= 2 for a,b in (state["duration"],state["transition"]))):
+            raise SourceError("UNSUPPORTED_FORMAT", "Sniper trail point state differs")
+        alpha,*rgb = state["color_lower"]
+        out.append((round(sum(state["duration"])*500000),round(sum(state["transition"])*500000),
+                    round(state["width"]*16*65536),tuple(round(c*255) for c in (*rgb,alpha))))
+    return tuple(out), int(trail["texture_repeats"][0]), pixels
+
+
 def muzzle_fixture(path, expected, destination, folder, *, solo_height=96):
     if path.stat().st_size > 2 << 20 or sha(path) != expected:
         raise SourceError("INTEGRITY", "Muzzle bank differs from the verified cook")
@@ -150,46 +218,71 @@ def muzzle_fixture(path, expected, destination, folder, *, solo_height=96):
     rows = doc["rows"]
     if not rows or any(r["edition"] not in (0, 1) or r["layout"] not in (0, 1) for r in rows):
         raise SourceError("MISSING_SOURCE", "Muzzle bank lacks Xbox and PC viewport spans")
+    weapons = {r["weapon"] for r in rows}
+    if weapons not in ({0, 1}, {0, 1, 6}):
+        raise SourceError("INTEGRITY", "Muzzle bank contains unsupported weapon groups")
     variants = 1 + max(r["variant"] for r in rows)
     ages = 1 + max(r["age"] for r in rows)
     if variants > 4 or ages > 12:
         raise SourceError("CAPACITY", "Muzzle bank exceeds native playback bounds")
-    tables, sizes, checksums = [], [], []
+    tables, sizes = [], []
     for layout, (height, visible) in enumerate(((224, solo_height), (112, 80))):
         edition_rows = [[{key: value for key, value in row.items() if key != "edition"} for row in rows
                          if row["edition"] == edition and row["layout"] == layout] for edition in (0, 1)]
-        if not edition_rows[0] or edition_rows[0] != edition_rows[1]:
+        ballistic = [[row for row in edition if row["weapon"] < 2] for edition in edition_rows]
+        if not ballistic[0] or ballistic[0] != ballistic[1]:
             raise SourceError("UNSUPPORTED_FORMAT", "Muzzle spans differ between editions for this viewport")
-        payload, poses, patches = muzzle_layout(raw, start, chunks, edition_rows[0], height, visible)
+        profiles = [((0, 1), ballistic[0])]
+        if 6 in weapons:
+            profiles.extend(((6,), [r for r in edition if r["weapon"] == 6]) for edition in edition_rows)
+        payload = bytearray()
+        banks, existing = [], {}
+        for ids, profile in profiles:
+            data, poses, patches = muzzle_layout(raw, start, chunks, profile, height, visible, set(ids))
+            if data not in existing:
+                padding = (-len(payload)) % 2048
+                payload.extend(bytes(padding))
+                existing[data] = len(payload)
+                payload.extend(data)
+            banks.append((existing[data], len(data), zlib.crc32(data), ids, poses, patches))
         (folder / f"MUZZLE{layout}.BIN").write_bytes(payload)
         sizes.append(len(payload))
-        checksums.append(zlib.crc32(payload))
-        tables.append((poses, patches))
+        tables.append(banks)
     lines = ["#define MUZZLE_WEAPONS 2", f"#define MUZZLE_VARIANTS {variants}", f"#define MUZZLE_AGES {ages}",
+             f"#define MUZZLE_BANKS {len(tables[0])}",
              "static const unsigned muzzle_heights[] = {224,112};",
-             "static const unsigned muzzle_payload_bytes[] = {" + ",".join(map(str, sizes)) + "};",
-             "static const uint32_t muzzle_payload_crcs[] = {" + ",".join(f"UINT32_C(0x{crc:08x})" for crc in checksums) + "};",
-             "static const uint8_t muzzle_poses[2][MUZZLE_WEAPONS] = {" +
-             ",".join("{" + ",".join(str(poses[i]) for i in range(2)) + "}" for poses, _ in tables) + "};",
-             "static const MuzzlePatch muzzle_patches[2][MUZZLE_WEAPONS][MUZZLE_VARIANTS][MUZZLE_AGES] = {"]
-    for _, patches in tables:
+             "static const unsigned muzzle_file_bytes[] = {" + ",".join(map(str, sizes)) + "};",
+             "typedef struct {",
+             "    uint32_t offset, bytes, crc;",
+             "    uint16_t weapons;",
+             "    uint8_t poses[MUZZLE_WEAPONS];",
+             "    MuzzlePatch patches[MUZZLE_WEAPONS][MUZZLE_VARIANTS][MUZZLE_AGES];",
+             "} MuzzleBank;",
+             "static const MuzzleBank muzzle_banks[2][MUZZLE_BANKS] = {"]
+    for banks in tables:
         lines.append("    {")
-        for weapon in range(2):
-            lines.append("        {")
-            for variant in range(variants):
-                row = [patches.get((weapon, variant, age), (0, 0)) for age in range(ages)]
-                lines.append("            {" + ",".join(f"{{{off},{words}}}" for off, words in row) + "},")
-            lines.append("        },")
+        for offset, size, crc, ids, poses, patches in banks:
+            mask = sum(1 << weapon for weapon in ids)
+            pose_values = ",".join(str(poses[weapon]) for weapon in ids)
+            lines.append(f"        {{{offset},{size},UINT32_C(0x{crc:08x}),{mask},{{{pose_values}}},{{")
+            for weapon in ids:
+                lines.append("            {")
+                for variant in range(variants):
+                    row = [patches.get((weapon, variant, age), (0, 0)) for age in range(ages)]
+                    entries = ",".join(f"{{{off},{words}}}" for off, words in row)
+                    lines.append(f"                {{{entries}}},")
+                lines.append("            },")
+            lines.append("        }},")
         lines.append("    },")
     destination.write_text("\n".join(lines + ["};", ""]), encoding="ascii")
 
 
-def muzzle_layout(raw, start, chunks, rows, height, visible_height):
+def muzzle_layout(raw, start, chunks, rows, height, visible_height, weapons):
     payload, poses, patches, lookup = [], {}, {}, {}
     for row in rows:
         weapon, variant, age, pose = (row[key] for key in ("weapon", "variant", "age", "pose"))
         key = weapon, variant, age
-        if (weapon not in (0, 1) or pose not in (0, 2) or variant < 0 or age < 0 or
+        if (weapon not in weapons or pose not in (0, 2) or variant < 0 or age < 0 or
                 key in patches or poses.get(weapon, pose) != pose):
             raise SourceError("INTEGRITY", "Invalid muzzle bank state")
         poses[weapon] = pose
@@ -215,7 +308,7 @@ def muzzle_layout(raw, start, chunks, rows, height, visible_height):
             lookup[name] = len(payload), len(selected)
             payload.extend(selected)
         patches[key] = lookup[name]
-    if set(poses) != {0, 1} or not payload or len(payload) > 160000:
+    if set(poses) != weapons or not payload or len(payload) > 160000:
         raise SourceError("CAPACITY", "Muzzle spans exceed native image budget")
     return struct.pack(f">{len(payload)}H", *payload), poses, patches
 
@@ -499,7 +592,8 @@ def effect_fixture(pack, expected, world=False, timed=False, selected=None):
 def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=False,
           test_list_limit=None, fail_second=False, effect_pack=None, effect_sha=None, effect_control=False,
           effect_prepared=False, effect_live=False, effect_timed=False, interactive=False,
-          actor_pack=None, actor_sha=None, actor_framing=False, span_cull=False,
+          actor_pack=None, actor_sha=None, actor_death_pack=None, actor_death_sha=None,
+          actor_framing=False, span_cull=False,
           viewmodel_pack=None, viewmodel_sha=None, sound_pack=None, sound_sha=None,
           reticle_pack=None, reticle_sha=None, ammo_pack=None, ammo_sha=None,
           rifle_pack=None, rifle_sha=None, rifle_control=False, player_hud_pack=None, player_hud_sha=None,
@@ -507,11 +601,22 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
           muzzle_pack=None, muzzle_sha=None, muzzle_control=False, plasma_pack=None, plasma_sha=None,
           charge_audio=False, vent_clock=None, vent_clock_sha=None,
           vent_pack=None, vent_pack_sha=None, profile=False, voice_pack=None, voice_sha=None, pvs_cache=False, selected=None, sandbox_cycle=False,
-          combined_menu=None, shotgun_fixture=False, combined_shotgun=False, output_dir=None, cancel=None,
+          combined_menu=None, shotgun_fixture=False, combined_shotgun=False, combined_sniper=False,
+          output_dir=None, cancel=None,
           announcer_pack=None, announcer_sha=None, ctf_flags_pack=None, ctf_flags_sha=None,
           sequential_views=False, static_view_cache=False, impact_pack=None, impact_sha=None,
-          meter_pack=None, meter_sha=None, meter_control=False, compact_rifle_display=False):
-    if (bool(meter_pack) != bool(meter_sha) or (meter_pack and not plasma_pack) or
+          meter_pack=None, meter_sha=None, meter_control=False, compact_rifle_display=False, vehicle_assets=None,
+          vehicle_drive_report=None, teleporter_pack=None, teleporter_sha=None,
+          proj_fx_pack=None, proj_fx_sha=None, shield_fx_pack=None, shield_fx_sha=None,
+          fp_arm_mask_pack=None, fp_arm_mask_sha=None,
+          feedback_audio_pack=None, feedback_audio_sha=None,
+          powerup_audio_pack=None, powerup_audio_sha=None,
+          vehicle_hybrid_disc=None, vehicle_hybrid_sha=None, skybox_pack=None, skybox_sha=None,
+          all_weapons=False):
+    has_plasma = bool(plasma_pack or (viewmodel_pack and viewmodel_pack.name == "MATCHFP.HCB"))
+    if vehicle_assets and not (combined_menu and interactive and actor_pack and viewmodel_pack and map_geometry):
+        raise SourceError("INVALID_ARGUMENT", "Placed vehicles require the combined match renderer")
+    if (bool(meter_pack) != bool(meter_sha) or (meter_pack and not has_plasma) or
             (meter_control and not meter_pack)):
         raise SourceError("INVALID_ARGUMENT", "Weapon meter playback requires its verified plasma pose and source banks")
     if bool(impact_pack) != bool(impact_sha) or (impact_pack and not (selected and interactive and effect_live)):
@@ -522,6 +627,10 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         raise SourceError("INVALID_ARGUMENT", "Static view cache requires a streamed installed split-screen map")
     if compact_rifle_display and not (stream and selected and map_geometry and rifle_pack):
         raise SourceError("INVALID_ARGUMENT", "Compact rifle display requires a streamed map and verified rifle bank")
+    if bool(actor_death_pack) != bool(actor_death_sha) or (actor_death_pack and not actor_pack):
+        raise SourceError("INVALID_ARGUMENT", "Settled death poses require the verified actor banks")
+    if combined_sniper and not combined_shotgun:
+        raise SourceError("INVALID_ARGUMENT", "The combined sniper loadout requires the expanded weapon banks")
     if combined_shotgun and (not combined_menu or not viewmodel_pack or not sound_pack):
         raise SourceError("INVALID_ARGUMENT", "Combined shotgun requires a source-built menu and weapon banks")
     if bool(player_hud_pack) != bool(player_hud_sha) or (player_hud_pack and not (interactive and map_geometry)):
@@ -533,7 +642,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         raise SourceError("INVALID_ARGUMENT", "The solo sandbox probe requires rifle and pistol presentation")
     if pvs_cache and not map_geometry:
         raise SourceError("INVALID_ARGUMENT", "PVS caching requires prepared map geometry")
-    if (vent_clock is None) != (vent_clock_sha is None) or (vent_clock and not plasma_pack):
+    if (vent_clock is None) != (vent_clock_sha is None) or (vent_clock and not has_plasma):
         raise SourceError("INVALID_ARGUMENT", "Vent timing requires the verified clock and plasma preview")
     if (vent_pack is None) != (vent_pack_sha is None) or (vent_pack and not vent_clock):
         raise SourceError("INVALID_ARGUMENT", "Vent presentation requires the verified clock and spans")
@@ -544,7 +653,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
     if bool(ctf_flags_pack) != bool(ctf_flags_sha) or (ctf_flags_pack and not (
             combined_menu and not resident and interactive and announcer_pack and actor_pack and viewmodel_pack and player_hud_pack)):
         raise SourceError("INVALID_ARGUMENT", "CTF development requires a streamed menu build and verified flag, voice, actor, weapon and HUD banks")
-    if charge_audio and not (plasma_pack and sound_pack):
+    if charge_audio and not (has_plasma and sound_pack):
         raise SourceError("INVALID_ARGUMENT", "Charge audio requires the plasma preview and sound bank")
     if (tracer_rules is None) != (tracer_rules_sha is None) or (tracer_rules and not (interactive and effect_live)):
         raise SourceError("INVALID_ARGUMENT", "Tracer rules require a verified interactive match")
@@ -586,6 +695,8 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         suffix += "-shotgun"
     if combined_shotgun:
         suffix += "-combined-shotgun"
+    if combined_sniper:
+        suffix += "-combined-sniper"
     if viewmodel_pack:
         suffix += "-viewmodels"
     if plasma_pack:
@@ -660,10 +771,18 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         allowed.update(("MENUDATA.BIN", "MENUCARD.BIN", "MENURING.BIN"))
     if actor_pack:
         allowed.add("ACTORCOL.HCC")
+    if actor_death_pack:
+        allowed.add("ACTORDED.HCC")
+    if vehicle_assets:
+        allowed.add("VEHICLES.HCS")
+    is_banded_vm = bool(viewmodel_pack and viewmodel_pack.name == "MATCHFP.HCB")
+    is_weapfx_muzzle = bool(muzzle_pack and muzzle_pack.name == "WEAPFX.HCS")
     if viewmodel_pack:
-        allowed.add("MATCHFP.HCF")
+        allowed.add("MATCHFP.HCB" if is_banded_vm else "MATCHFP.HCF")
     if plasma_pack:
         allowed.add("PLASMAFP.HCB")
+    if meter_pack and combined_menu:
+        allowed.update(f"METER{i}.BIN" for i in range(4))
     if sound_pack:
         allowed.add("MATCHSFX.HCA")
     if voice_pack:
@@ -681,9 +800,28 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
     if player_hud_pack:
         allowed.add("PLAYER.HUD")
     if muzzle_pack:
-        allowed.update(("MUZZLE0.BIN", "MUZZLE1.BIN"))
+        if is_weapfx_muzzle:
+            allowed.add("WEAPFX.HCS")
+        else:
+            allowed.update(("MUZZLE0.BIN", "MUZZLE1.BIN"))
     if vent_pack:
         allowed.add("PLASVENT.BIN")
+    if teleporter_pack:
+        allowed.add("TELEPORT.HCT")
+    if skybox_pack:
+        allowed.add("SKYBOX.HCB")
+    if proj_fx_pack:
+        allowed.add("PROJFX.HCP")
+    if shield_fx_pack:
+        allowed.add("SHIELDFX.HCS")
+    if fp_arm_mask_pack:
+        allowed.add("FPARMS.HCM")
+    if feedback_audio_pack:
+        allowed.add("SHIELD.HCA")
+    if powerup_audio_pack:
+        allowed.add("POWERUP.HCA")
+    if vehicle_hybrid_disc:
+        allowed.add("VEHHYBR.HCB")
     if any(p.name not in allowed or not p.is_file() or p.is_symlink() for p in cd.iterdir()):
         raise SourceError("UNSAFE_PATH", "Unexpected probe disc input")
     fixture_inputs = {} if combined_menu else INPUTS
@@ -721,24 +859,26 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         target / "render_scene_probe.c", target / "scene_transaction.c", target / "scene_order.c", target / "source_camera_guard.c",
         target / "map_render.c", src / "map_bank.c", src / "visibility.c",
         src / "collision_loader.c", src / "collision.c",
-        target / "render_patch_cache.c", src / "render_patch_bank.c",
+        target / "render_patch_cache.c", target / "world_clip.c", src / "render_patch_bank.c",
         target / "input_action_bridge.c", target / "pad_capture.c", src / "input.c",
         src / "input_capture.c", src / "input_calibration.c",
     ]
     sources.extend(engine / (name + ".c") for name in (
         "font", "input", "physics", "core", "math", "malloc", "tools", "palette", "sprites", "map", "list",
         "sprite_animator", "image", "vdp2", "time", "vdp1_command_pipeline", "vdp2_malloc",
-        "smpc", "dsp", "3d", "model", "light", "glow",
+        "smpc", "dsp", "3d", "model", "light", "glow", "slave",
     ))
     flags = [
         "-m2", "-mb", "-O2", "-flto", "-std=gnu99", "-fms-extensions", "-fno-common", "-ffast-math",
         "-fno-ident", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
         "-fno-isolate-erroneous-paths-dereference", "-fno-builtin", "-Wall", "-Wextra",
         "-Werror=incompatible-pointer-types", "-DJO_NTSC_VERSION", "-DJO_FRAMERATE=1",
-        "-DJO_COMPILE_WITH_3D_SUPPORT", "-DJO_COMPILE_WITH_PRINTF_SUPPORT", "-DJO_VDP1_MAX_COMMANDS=1000",
-        "-DJO_GLOBAL_MEMORY_SIZE_FOR_MALLOC=32768", "-DJO_MAX_SPRITE=3204", "-DJO_MAX_FILE_IN_IMAGE_PACK=1",
+        "-DJO_COMPILE_WITH_3D_SUPPORT", "-DJO_COMPILE_WITH_DUAL_CPU_SUPPORT",
+        "-DJO_COMPILE_WITH_PRINTF_SUPPORT", "-DHC_RENDER_WORLD_CLIP",
+        f"-DJO_VDP1_MAX_COMMANDS={96 if combined_menu else 1000}",
+        "-DJO_GLOBAL_MEMORY_SIZE_FOR_MALLOC=32768", f"-DJO_MAX_SPRITE={(960 if (plasma_pack or is_banded_vm) else 2400) if combined_menu and (muzzle_pack or tracer_pack or plasma_pack or is_banded_vm) else 3204}", "-DJO_MAX_FILE_IN_IMAGE_PACK=1",
         "-DJO_MAP_MAX_LAYER=1", "-DJO_MAX_SPRITE_ANIM=1",
-        "-DJO_MAX_FS_BACKGROUND_JOBS=" + ("3" if selective_map else "1"),
+        "-DJO_MAX_FS_BACKGROUND_JOBS=" + ("5" if selective_map else "1"),
         "-DHC_RENDER_PROBE_VIEWS=" + str(views), "-I" + str(engine), "-I" + str(out), "-Iinclude",
         "-ffile-prefix-map=" + str(ROOT) + "=.",
     ]
@@ -809,6 +949,8 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         flags.append("-DHC_RENDER_PROBE_SHOTGUN")
     if combined_shotgun:
         flags.append("-DHC_RENDER_PROBE_COMBINED_SHOTGUN")
+    if combined_sniper:
+        flags.append("-DHC_RENDER_PROBE_COMBINED_SNIPER")
     if dual_turn:
         flags.append("-DHC_RENDER_PROBE_DUAL_TURN")
     if fail_second:
@@ -862,25 +1004,57 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         data = actor_pack.read_bytes()
         if hashlib.sha256(data).hexdigest() != actor_sha:
             raise SourceError("INTEGRITY", "Actor sprite bank differs from the cook")
-        if ctf_flags_pack and data[:8] != struct.pack(">4sHH",b"HCCS",2,18):
+        if ctf_flags_pack and data[:8] not in (struct.pack(">4sHH",b"HCCS",2,18), struct.pack(">4sHH",b"HCCS",3,18), struct.pack(">4sHH",b"HCCS",4,18)):
             raise SourceError("MISSING_SOURCE", "The CTF development build requires original team-color sprite frames")
         stage_disc_file("ACTORCOL.HCC", data)
         flags.append("-DHC_RENDER_PROBE_ACTORS")
         sources.extend((target / "actor_layer.c", src / "actor_color_sprite.c"))
+    if actor_death_pack:
+        if actor_death_pack.stat().st_size > 448 << 10:
+            raise SourceError("INTEGRITY", "Death-pose bank exceeds the match proof limit")
+        data = actor_death_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != actor_death_sha:
+            raise SourceError("INTEGRITY", "Death-pose bank differs from the cook")
+        stage_disc_file("ACTORDED.HCC", data)
+        flags.append("-DHC_SATURN_ACTOR_DEATH_POSE")
+    if vehicle_assets:
+        from installer.vehicle_runtime import vehicle_source_header
+        path, expected, policy = vehicle_assets
+        if path.stat().st_size > 256 << 10:
+            raise SourceError("CAPACITY", "Vehicle atlas exceeds the native disc budget")
+        data = path.read_bytes()
+        header = vehicle_source_header(data, expected, policy, combined_menu["maps"])
+        (out / "vehicle_source.h").write_bytes(header)
+        stage_disc_file("VEHICLES.HCS", data)
+        flags.append("-DHC_RENDER_PROBE_VEHICLES")
+        sources.append(target / "vehicle_layer.c")
+        if vehicle_drive_report:
+            from installer.vehicle_runtime import warthog_drive_header
+            (out / "vehicle_drive_source.h").write_bytes(warthog_drive_header(vehicle_drive_report[0],combined_menu["maps"]))
+            flags.append("-DHC_MATCH_WARTHOGS")
+            sources.extend(src / (name + ".c") for name in ("match_warthog", "vehicle_motion"))
+    elif vehicle_drive_report:
+        raise SourceError("INVALID_ARGUMENT", "Warthog driving requires original vehicle presentation")
     if actor_framing:
         flags.append("-DHC_RENDER_PROBE_ACTOR_FRAMING")
     viewmodel_bytes = None
     plasma_bytes = None
     if viewmodel_pack:
-        if viewmodel_pack.stat().st_size > 8 << 20:
+        vm_limit = (12 << 20) if is_banded_vm else (8 << 20)
+        if viewmodel_pack.stat().st_size > vm_limit:
             raise SourceError("INTEGRITY", "Viewmodel bank exceeds the match proof limit")
         viewmodel_bytes = viewmodel_pack.read_bytes()
         if hashlib.sha256(viewmodel_bytes).hexdigest() != viewmodel_sha:
             raise SourceError("INTEGRITY", "Viewmodel bank differs from the cook")
-        stage_disc_file("MATCHFP.HCF", viewmodel_bytes)
-        flags.extend(("-DHC_RENDER_PROBE_VIEWMODELS", "-DHC_RENDER_VIEWMODEL_RESERVE"))
+        if is_banded_vm:
+            stage_disc_file("MATCHFP.HCB", viewmodel_bytes)
+            flags.extend(("-DHC_RENDER_PROBE_VIEWMODELS", "-DHC_RENDER_PROBE_VIEWMODEL_BANDED",
+                          "-DHC_RENDER_PROBE_PLASMA"))
+        else:
+            stage_disc_file("MATCHFP.HCF", viewmodel_bytes)
+            flags.extend(("-DHC_RENDER_PROBE_VIEWMODELS", "-DHC_RENDER_VIEWMODEL_RESERVE"))
         sources.extend((target / "viewmodel_layer.c", src / "fp_sprite.c"))
-    if plasma_pack:
+    if plasma_pack and not is_banded_vm:
         if plasma_pack.stat().st_size > 2 << 20:
             raise SourceError("CAPACITY", "Packed plasma poses exceed the match proof limit")
         plasma_bytes = plasma_pack.read_bytes()
@@ -888,13 +1062,20 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
             raise SourceError("INTEGRITY", "Packed plasma poses differ from the cook")
         stage_disc_file("PLASMAFP.HCB", plasma_bytes)
         flags.append("-DHC_RENDER_PROBE_PLASMA")
-    if viewmodel_bytes is not None:
-        (out / "viewmodel_reserve.h").write_bytes(reservation_header(viewmodel_bytes, plasma_bytes))
+    if viewmodel_bytes is not None and not is_banded_vm:
+        (out / "viewmodel_reserve.h").write_bytes(
+            reservation_header(viewmodel_bytes, plasma_bytes, resident_plasma=bool(combined_menu)))
     if meter_pack:
-        deps = json.loads((ROOT / ".private/installer/dependencies.json").read_bytes())
+        deps = world_dependencies(ROOT)
         definitions = load_layouts(reader_path=deps["layout_reader"], definition_root=deps["definitions_root"],
                                    manifest_path=deps["layout_manifest"])
-        (out / "plasma_meter_source.h").write_bytes(meter_header(meter_pack, meter_sha, definitions, viewmodel_bytes))
+        meter_members = {} if combined_menu else None
+        (out / "plasma_meter_source.h").write_bytes(
+            meter_header(meter_pack, meter_sha, definitions, viewmodel_bytes, disc_members=meter_members))
+        if meter_members is not None:
+            flags.append("-DHC_SATURN_PLASMA_METER_DISC")
+            for name, data in meter_members.items():
+                stage_disc_file(name, data)
         flags.append("-DHC_RENDER_PROBE_PLASMA_METER")
         if meter_control:
             flags.append("-DHC_RENDER_PROBE_PLASMA_METER_CONTROL")
@@ -918,16 +1099,26 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         flags.append("-DHC_SATURN_CHARGE_AUDIO")
         sources.append(target / "charge_audio.c")
     if muzzle_pack:
-        muzzle_fixture(muzzle_pack,muzzle_sha,out / "muzzle_source.h",cd,
-                       solo_height=184 if combined_menu else 96 if rifle_pack else 80)
-        for layout in range(2):
-            record_generated_member(f"MUZZLE{layout}.BIN")
+        if is_weapfx_muzzle:
+            from installer.gameplay_muzzle import validate_weap_fx_bank
+            if muzzle_pack.stat().st_size > 64 << 10:
+                raise SourceError("CAPACITY", "Unified WEAPFX.HCS exceeds its disc limit")
+            weapfx_data = muzzle_pack.read_bytes()
+            if hashlib.sha256(weapfx_data).hexdigest() != muzzle_sha:
+                raise SourceError("INTEGRITY", "Unified WEAPFX.HCS differs from the cook")
+            validate_weap_fx_bank(weapfx_data)
+            stage_disc_file("WEAPFX.HCS", weapfx_data)
+        else:
+            muzzle_fixture(muzzle_pack,muzzle_sha,out / "muzzle_source.h",cd,
+                           solo_height=184 if combined_menu else 96 if rifle_pack else 80)
+            for layout in range(2):
+                record_generated_member(f"MUZZLE{layout}.BIN")
         flags.append("-DHC_RENDER_PROBE_MUZZLE")
         if muzzle_control:
             flags.append("-DHC_RENDER_PROBE_MUZZLE_CONTROL")
         sources.append(target / "muzzle_layer.c")
     if impact_pack:
-        deps = json.loads((ROOT / ".private/installer/dependencies.json").read_bytes())
+        deps = world_dependencies(ROOT)
         definitions = load_layouts(reader_path=deps["layout_reader"], definition_root=deps["definitions_root"],
                                    manifest_path=deps["layout_manifest"])
         maps = combined_menu["maps"] if combined_menu else (selected,)
@@ -953,7 +1144,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         flags.append("-DHC_SATURN_MATCH_VOICE")
         sources.extend((target / "match_voice_audio.c",src / "match_voice.c"))
     if announcer_pack:
-        if announcer_pack.stat().st_size > 8 << 20:
+        if announcer_pack.stat().st_size > 16 << 20:
             raise SourceError("CAPACITY", "Announcer bank exceeds the build limit")
         data = announcer_pack.read_bytes()
         if hashlib.sha256(data).hexdigest() != announcer_sha:
@@ -1009,6 +1200,76 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         stage_disc_file("PLAYER.HUD", data)
         flags.append("-DHC_RENDER_PROBE_PLAYER_HUD")
         sources.append(target / "player_hud.c")
+    if all_weapons:
+        flags.append("-DHC_RENDER_PROBE_ALL_WEAPONS")
+    if teleporter_pack:
+        if bool(teleporter_pack) != bool(teleporter_sha) or teleporter_pack.stat().st_size > 512 << 10:
+            raise SourceError("INTEGRITY", "Teleporter shader pack is invalid")
+        data = teleporter_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != teleporter_sha:
+            raise SourceError("INTEGRITY", "Teleporter shader pack differs from the verified cook")
+        stage_disc_file("TELEPORT.HCT", data)
+        flags.append("-DHC_RENDER_PROBE_TELEPORTERS")
+        sources.append(target / "teleporter_layer.c")
+    if skybox_pack:
+        if bool(skybox_pack) != bool(skybox_sha) or skybox_pack.stat().st_size > 4 << 20:
+            raise SourceError("INTEGRITY", "Skybox panorama pack is invalid")
+        data = skybox_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != skybox_sha:
+            raise SourceError("INTEGRITY", "Skybox panorama pack differs from the verified cook")
+        stage_disc_file("SKYBOX.HCB", data)
+        flags.append("-DHC_RENDER_PROBE_SKYBOX")
+        sources.append(target / "skybox_layer.c")
+    if proj_fx_pack:
+        if bool(proj_fx_pack) != bool(proj_fx_sha) or proj_fx_pack.stat().st_size > 2 << 20:
+            raise SourceError("INTEGRITY", "Projectile FX pack is invalid")
+        data = proj_fx_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != proj_fx_sha:
+            raise SourceError("INTEGRITY", "Projectile FX pack differs from the verified cook")
+        stage_disc_file("PROJFX.HCP", data)
+        flags.append("-DHC_RENDER_PROBE_PROJ_FX")
+        if target / "tracer_layer.c" not in sources:
+            sources.append(target / "tracer_layer.c")
+    if shield_fx_pack:
+        if bool(shield_fx_pack) != bool(shield_fx_sha) or shield_fx_pack.stat().st_size > 1 << 20:
+            raise SourceError("INTEGRITY", "Shield FX pack is invalid")
+        data = shield_fx_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != shield_fx_sha:
+            raise SourceError("INTEGRITY", "Shield FX pack differs from the verified cook")
+        stage_disc_file("SHIELDFX.HCS", data)
+        flags.append("-DHC_RENDER_PROBE_SHIELD_FX")
+        sources.append(target / "shield_fx_layer.c")
+    if fp_arm_mask_pack:
+        if bool(fp_arm_mask_pack) != bool(fp_arm_mask_sha) or fp_arm_mask_pack.stat().st_size > 32 << 10:
+            raise SourceError("INTEGRITY", "First-person arm mask bank is invalid")
+        data = fp_arm_mask_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != fp_arm_mask_sha:
+            raise SourceError("INTEGRITY", "First-person arm mask bank differs from the verified cook")
+        stage_disc_file("FPARMS.HCM", data)
+        flags.append("-DHC_RENDER_PROBE_FP_ARM_MASK")
+    if feedback_audio_pack:
+        if bool(feedback_audio_pack) != bool(feedback_audio_sha) or feedback_audio_pack.stat().st_size > 512 << 10:
+            raise SourceError("INTEGRITY", "Shield feedback audio bank is invalid")
+        data = feedback_audio_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != feedback_audio_sha:
+            raise SourceError("INTEGRITY", "Shield feedback audio bank differs from the verified cook")
+        stage_disc_file("SHIELD.HCA", data)
+        flags.append("-DHC_SATURN_FEEDBACK_AUDIO")
+    if powerup_audio_pack:
+        if bool(powerup_audio_pack) != bool(powerup_audio_sha) or powerup_audio_pack.stat().st_size > 512 << 10:
+            raise SourceError("INTEGRITY", "Powerup audio bank is invalid")
+        data = powerup_audio_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != powerup_audio_sha:
+            raise SourceError("INTEGRITY", "Powerup audio bank differs from the verified cook")
+        stage_disc_file("POWERUP.HCA", data)
+    if vehicle_hybrid_disc:
+        if not vehicle_assets or bool(vehicle_hybrid_disc) != bool(vehicle_hybrid_sha) or vehicle_hybrid_disc.stat().st_size > 2 << 20:
+            raise SourceError("INTEGRITY", "Hybrid vehicle disc bank is invalid")
+        data = vehicle_hybrid_disc.read_bytes()
+        if hashlib.sha256(data).hexdigest() != vehicle_hybrid_sha:
+            raise SourceError("INTEGRITY", "Hybrid vehicle disc bank differs from the verified cook")
+        stage_disc_file("VEHHYBR.HCB", data)
+        flags.append("-DHC_RENDER_PROBE_VEHICLE_HYBRID_DISC")
     objects = []
     build_inputs = tuple(sources) + tuple(
         path for directory in (ROOT / "include/hc", src, target) for path in sorted(directory.glob("*.h")))
@@ -1018,16 +1279,20 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
     except ValueError as error:
         raise SourceError("INTEGRITY", str(error)) from error
     renderer_hash = sha(renderer)
+    hot_sources = {"scene_order.c", "collision_sweep.c",
+                   "portal_visibility.c", "math.c", "slave.c"}
     for index, source in enumerate(sources):
         obj = out / ("%u.o" % index)
         fixture_flags = ["-Wno-unused-variable", "-Wno-unused-const-variable"] if map_geometry and source.name == "render_scene_probe.c" else []
+        opt_flags = ["-Os", "-fno-inline-small-functions", "-fno-ipa-cp-clone"] if combined_menu and source.name not in hot_sources else []
         compile_source = renderer if source == engine / "3d.c" else source
-        run(cc, *flags, *(REDIRECTS.get(source.name, ()) if source.parent == engine else ()),
+        run(cc, *flags, *opt_flags, *(REDIRECTS.get(source.name, ()) if source.parent == engine else ()),
             *fixture_flags, "-c", compile_source, "-o", obj)
         objects.append(obj)
     run(cc, "-m2", "-mb", "-c", engine / "start.S", "-o", out / "start.o")
     elf = out / "scene.elf"
-    run(cc, "-m2", "-mb", "-flto", "-nostartfiles", "-Wl,-T," + str(dep / "Compiler/COMMON/jo.linker"),
+    run(cc, "-m2", "-mb", "-flto", "-nostartfiles",
+        "-Wl,-T," + str(dep / "Compiler/COMMON/jo.linker"),
         "-Wl,-Map," + str(out / "scene.map"), "-Wl,-e,___Start", out / "start.o", *objects, "-o", elf)
     if sha(renderer) != renderer_hash or any(sha(path) != expected for path, expected in source_hashes.items()):
         raise SourceError("INPUT_CHANGED", "Runtime source changed during compilation. Build again from a stable source tree.")
@@ -1080,13 +1345,15 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         "effect_prepared": effect_prepared,
         "effect_live": effect_live, "effect_timed": effect_timed, "live_rules_sha256": rules_sha if effect_live else None,
         "interactive_match": interactive, "tracer_source_sha256": tracer_sha, "tracer_control": tracer_control,
+        "vehicle_atlas_sha256": vehicle_assets[1] if vehicle_assets else None,
+        "vehicle_drive_source_sha256": vehicle_drive_report[1] if vehicle_drive_report else None,
         "muzzle_sha256": muzzle_sha, "muzzle_control": muzzle_control, "impact_source_sha256": impact_sha,
         "actor_color_sha256": actor_sha,
         "actor_framing_replay": actor_framing,
         "span_culling": span_cull, "pvs_cache": pvs_cache, "sandbox_cycle": sandbox_cycle,
-        "shotgun_fixture": shotgun_fixture, "combined_shotgun": combined_shotgun,
+        "shotgun_fixture": shotgun_fixture, "combined_shotgun": combined_shotgun, "combined_sniper": combined_sniper,
         "viewmodel_sha256": viewmodel_sha, "plasma_sha256": plasma_sha,
-        "viewmodel_reservation_sha256": sha(out / "viewmodel_reserve.h") if viewmodel_pack else None,
+        "viewmodel_reservation_sha256": sha(out / "viewmodel_reserve.h") if (viewmodel_pack and not is_banded_vm) else None,
         "plasma_meter_sha256": meter_sha, "plasma_meter_control": meter_control,
         "sound_sha256": sound_sha, "voice_sha256": voice_sha, "charge_audio": charge_audio, "vent_clock_sha256": vent_clock_sha, "vent_pack_sha256": vent_pack_sha, "phase_profile": profile,
         "reticle_sha256": reticle_sha,

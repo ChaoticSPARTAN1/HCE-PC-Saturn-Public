@@ -16,6 +16,7 @@ typedef struct {
     HcMatchOptions options;
     uint8_t human_port[HC_HUMANS];
     uint32_t generation;
+    uint8_t game_variant;
 } HcSessionLaunch;
 
 typedef struct {

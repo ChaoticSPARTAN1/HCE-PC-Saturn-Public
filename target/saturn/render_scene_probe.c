@@ -28,11 +28,35 @@ enum { WORLD_FOV_DEGREES = 70 };
 #include "plasma_vent_layer.h"
 volatile uint32_t hc_vent_paint[4][1+3*HC_VIEWS];
 #endif
-#ifdef HC_RENDER_PROBE_TRACER_VISUAL
+#if defined(HC_RENDER_PROBE_TRACER_VISUAL) || defined(HC_RENDER_PROBE_PROJ_FX)
 #include "tracer_layer.h"
+#endif
+#ifdef HC_RENDER_PROBE_PROJ_FX
+static HcSaturnProjectileLayer proj_layer;
+#endif
+#ifdef HC_RENDER_PROBE_TELEPORTERS
+#include "teleporter_layer.h"
+static HcSaturnTeleporterLayer teleporter_layer;
+#endif
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+#include "shield_fx_layer.h"
+static HcSaturnShieldFxLayer shield_fx;
 #endif
 #ifdef HC_RENDER_PROBE_ACTORS
 #include "actor_layer.h"
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLES
+#include "vehicle_layer.h"
+#if defined(HC_RENDER_PROBE_VEHICLE_HYBRID) && !defined(HC_RENDER_PROBE_VEHICLE_HYBRID_DISC)
+#include "vehicle_hybrid_source.h"
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLE_HYBRID_DISC
+static HcBuffer vehicle_hybrid_geom;
+static size_t vehicle_hybrid_geom_bytes;
+static uint8_t skip_hybrid_vehicles;
+#endif
+static uint32_t staged_vehicles[HC_VIEWS];
+volatile uint32_t hc_live_vehicles[4][1+HC_VIEWS];
 #endif
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
 #include "ctf_flag_layer.h"
@@ -51,6 +75,9 @@ volatile uint32_t hc_vent_paint[4][1+3*HC_VIEWS];
 #ifdef HC_RENDER_PROBE_PLASMA_METER
 #include "plasma_meter_layer.h"
 #endif
+#ifdef HC_SATURN_PLASMA_METER_DISC
+static HcBuffer plasma_meter_work;
+#endif
 #endif
 #ifdef HC_RENDER_PROBE_RETICLES
 #include "reticle_layer.h"
@@ -63,6 +90,9 @@ volatile uint32_t hc_vent_paint[4][1+3*HC_VIEWS];
 #endif
 #ifdef HC_RENDER_PROBE_PLAYER_HUD
 #include "player_hud.h"
+#endif
+#ifdef HC_RENDER_PROBE_SKYBOX
+#include "skybox_layer.h"
 #endif
 #endif
 #ifdef HC_RENDER_PROBE_EFFECTS
@@ -84,7 +114,7 @@ static unsigned active_views = HC_RENDER_PROBE_VIEWS;
 enum { active_views = HC_RENDER_PROBE_VIEWS };
 #endif
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
-enum { PROBE_COMMAND_CAPACITY = 6144 };
+enum { PROBE_COMMAND_CAPACITY = 3072 };
 #elif defined(HC_RENDER_PROBE_MAP)
 enum { PROBE_COMMAND_CAPACITY = 4096 };
 #else
@@ -136,7 +166,12 @@ static HcGrenadeVfx replay_visual;
 static uint8_t live_mask;
 #endif
 #ifndef HC_RENDER_PROBE_EFFECTS_LIVE_CONTROL
-typedef struct { HcEffectFrame frame; HcBillboardExtent extent; uint32_t pixels[2048]; } LiveLayer;
+#ifdef HC_RENDER_PROBE_COMBINED
+enum { LIVE_LAYER_PIXELS = 1360 };
+#else
+enum { LIVE_LAYER_PIXELS = 2048 };
+#endif
+typedef struct { HcEffectFrame frame; HcBillboardExtent extent; uint32_t pixels[LIVE_LAYER_PIXELS]; } LiveLayer;
 #ifdef HC_RENDER_PROBE_INTERACTIVE
 static HcSaturnMatchDriver interactive;
 volatile uint32_t hc_live_initial_grenades[HC_GRENADES];
@@ -160,6 +195,10 @@ static HcBuffer reticle_work;
 static HcSaturnPlayerHud player_hud;
 static HcBuffer player_hud_work;
 #endif
+#ifdef HC_RENDER_PROBE_FP_ARM_MASK
+static HcSaturnFpArmMask fp_arm_mask;
+static HcBuffer fp_arm_mask_work;
+#endif
 #ifdef HC_RENDER_PROBE_AMMO
 enum { AMMO_TAG_WORDS = 1+2*HC_VIEWS };
 static HcSaturnAmmoHud ammo_hud;
@@ -172,6 +211,9 @@ enum { MATCH_SOUND_MAP_BYTES = 16384, MATCH_SOUND_CLIP_BYTES = 81920 };
 static HcBuffer sound_work;
 static HcSaturnWeaponAudio weapon_audio;
 static HcSaturnGrenadeAudio grenade_audio;
+#ifdef HC_SATURN_FEEDBACK_AUDIO
+static HcSaturnFeedbackAudio feedback_audio;
+#endif
 #ifdef HC_SATURN_MATCH_VOICE
 static HcSaturnMatchVoice voice_audio;
 volatile uint32_t hc_live_match_voice[2+2*HC_RESIDENT_MATCH_VOICE_COUNT];
@@ -195,8 +237,26 @@ static HcBuffer viewmodel_index, viewmodel_scratch;
 #ifdef HC_RENDER_PROBE_PLASMA
 static HcFpPose plasma_pose[HC_VIEWS], plasma_scene_pose[HC_VIEWS];
 #endif
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+static HcFpPose prepared_pose[HC_VIEWS];
+static uint8_t prepared_subframe[HC_VIEWS];
+#endif
 static uint8_t fired_weapon[HC_VIEWS] = {HC_MATCH_NO_SLOT,HC_MATCH_NO_SLOT};
 static uint32_t fired_generation[HC_VIEWS], staged_weapon[HC_VIEWS];
+typedef struct {
+    uint32_t last_tick;
+    uint16_t walk_phase;
+    uint8_t fire_ticks;
+    uint8_t fire_max;
+    uint8_t fire_pose_ticks;
+    uint8_t shot_parity;
+    uint8_t overcharged;
+    uint8_t shell_bump;
+    uint8_t prev_loaded;
+    uint8_t last_weapon;
+    int16_t dx, dy;
+} VmKinematics;
+static VmKinematics vm_kin[HC_VIEWS];
 /* Resident bytes and a publication ring containing the actual weapon/pose pair. */
 volatile uint32_t hc_live_viewmodels[1+4*(1+HC_VIEWS)];
 #ifdef HC_RENDER_PROBE_MUZZLE
@@ -279,6 +339,9 @@ static uint32_t high_map_used;
 static uint8_t *patch_low_payload;
 static uint32_t patch_high_bytes, patch_low_bytes;
 static HcBuffer map_expansion;
+static void *spill_cache_owned;
+static void *patch_index_owned;
+static uint32_t patch_index_owned_bytes;
 static bool patch_in_expansion;
 enum { PATCH_READAHEAD_BYTES = 16u << 10 };
 static HcBuffer patch_read_ahead;
@@ -289,7 +352,7 @@ static bool geometry_cache_resident;
 static uint32_t geometry_cache_offset;
 static uint32_t geometry_projection_end;
 static void *geometry_cache_owned;
-enum { DEFERRED_PAD_CAPACITY = 512, DEFERRED_PAD_RUN_LIMIT = UINT16_MAX };
+enum { DEFERRED_PAD_CAPACITY = 64, DEFERRED_PAD_RUN_LIMIT = UINT16_MAX };
 typedef struct {
     uint16_t buttons;
     uint8_t family, mode, stick_x, stick_y, trigger_l, trigger_r;
@@ -590,6 +653,12 @@ static void require(HcStatus status)
         stop(status);
 }
 
+static void require_or_capacity(HcStatus status)
+{
+    if (status != HC_CAPACITY)
+        require(status);
+}
+
 #ifdef HC_SCENE_TEST_FAIL_SECOND
 static HcStatus fail_second_batch(void *context, jo_vdp1_command *commands, size_t count)
 {
@@ -679,7 +748,7 @@ static const uint8_t *map_section(HcMapSection kind, HcMapEntry *entry)
     return data;
 }
 
-static HcStatus open_resident_map(uint8_t **work, const HcMapBankLimits *limits)
+static __attribute__((optimize("Os"), noinline)) HcStatus open_resident_map(uint8_t **work, const HcMapBankLimits *limits)
 {
     HcMapEntry entry;
     uint32_t index_size;
@@ -730,7 +799,7 @@ static HcStatus resident_map_read(void *context, uint32_t offset, uint32_t bytes
     return HC_OK;
 }
 #else
-static HcStatus selective_contact_bytes(unsigned map, const HcHash *source, const HcMapBankLimits *limits,
+static __attribute__((optimize("Os"), noinline)) HcStatus selective_contact_bytes(unsigned map, const HcHash *source, const HcMapBankLimits *limits,
                                         HcBuffer arena, HcBuffer scratch, uint32_t *bytes)
 {
     HcSaturnDiscFile file = {0};
@@ -752,22 +821,105 @@ static HcStatus selective_contact_bytes(unsigned map, const HcHash *source, cons
     return status;
 }
 
-static bool open_map_expansion(void)
+#ifndef JO_COMPILE_WITH_RAM_CARD_SUPPORT
+static int8_t map_expansion_state; /* 0 = untested, 1 = verified 4 MB, -1 = unavailable */
+
+static __attribute__((optimize("Os"), noinline)) bool verify_expansion_ram_4mb(void)
+{
+    static const uint32_t offsets[] = {
+        0x000000u, 0x080000u, 0x0FFFF0u,
+        0x100000u, 0x180000u, 0x1FFFF0u,
+        0x200000u, 0x280000u, 0x2FFFF0u,
+        0x300000u, 0x380000u, 0x3FFFF0u
+    };
+    enum { COUNT = sizeof(offsets) / sizeof(*offsets) };
+    volatile uint8_t *const base = (volatile uint8_t *)((uintptr_t)JO_RAM_CARTRIDGE_ADDRESS | UINT32_C(0x20000000));
+
+    /* Verify distinct non-aliased storage across all four 1 MB banks with both
+       polarity passes before trusting expansion RAM on real Saturn / SAROO. */
+    for (unsigned pass = 0u; pass < 2u; ++pass) {
+        for (unsigned i = 0u; i < COUNT; ++i) {
+            const uint32_t pattern = (UINT32_C(0xA55A1357) ^ (i * UINT32_C(0x11223344))) ^
+                                     (pass ? UINT32_C(0xFFFFFFFF) : 0u);
+            *(volatile uint32_t *)(base + offsets[i]) = pattern;
+        }
+        for (unsigned i = 0u; i < COUNT; ++i) {
+            const uint32_t expected = (UINT32_C(0xA55A1357) ^ (i * UINT32_C(0x11223344))) ^
+                                      (pass ? UINT32_C(0xFFFFFFFF) : 0u);
+            if (*(volatile uint32_t *)(base + offsets[i]) != expected)
+                return false;
+        }
+    }
+    /* Verify 8-bit and 16-bit byte-lane writes/reads in every 1 MB bank. */
+    for (unsigned bank = 0u; bank < 4u; ++bank) {
+        volatile uint8_t *const b = base + (bank << 20) + 0x10u;
+        const uint8_t v0 = (uint8_t)(0x12u + bank);
+        const uint8_t v1 = (uint8_t)(0x34u + bank);
+        const uint8_t v2 = (uint8_t)(0x56u + bank);
+        const uint8_t v3 = (uint8_t)(0x78u + bank);
+        b[0] = v0; b[1] = v1; b[2] = v2; b[3] = v3;
+        const uint32_t word = ((uint32_t)v0 << 24) | ((uint32_t)v1 << 16) |
+                              ((uint32_t)v2 << 8) | (uint32_t)v3;
+        if (*(volatile uint32_t *)b != word) return false;
+        const uint16_t hi = (uint16_t)(((uint16_t)v3 << 8) | v2);
+        const uint16_t lo = (uint16_t)(((uint16_t)v1 << 8) | v0);
+        *(volatile uint16_t *)(b + 0) = hi;
+        *(volatile uint16_t *)(b + 2) = lo;
+        if (b[0] != v3 || b[1] != v2 || b[2] != v1 || b[3] != v0) return false;
+        *(volatile uint32_t *)b = 0u;
+    }
+    for (unsigned i = 0u; i < COUNT; ++i)
+        *(volatile uint32_t *)(base + offsets[i]) = 0u;
+    return true;
+}
+#endif
+
+static __attribute__((optimize("Os"), noinline)) bool open_map_expansion(void)
 {
 #ifndef JO_COMPILE_WITH_RAM_CARD_SUPPORT
     if (map_expansion.data) return true;
-    if (JO_RAM_CARTRIDGE_ID != JO_RAM_CARTRIDGE_ID_32MBITS) return false;
+    if (map_expansion_state < 0) return false;
+    if (map_expansion_state > 0) {
+        map_expansion = (HcBuffer){(void *)JO_RAM_CARTRIDGE_ADDRESS, JO_RAM_CARTRIDGE_32MBITS_SIZE, 0};
+        return true;
+    }
+    if (JO_RAM_CARTRIDGE_ID != JO_RAM_CARTRIDGE_ID_32MBITS) {
+        map_expansion_state = -1;
+        return false;
+    }
+    /* 1. Probe without touching SCU A-Bus timings: SAROO configures its own
+       FPGA wait states at boot and can break if ASR0/AREF are overwritten. */
+    if (verify_expansion_ram_4mb()) {
+        map_expansion_state = 1;
+        map_expansion = (HcBuffer){(void *)JO_RAM_CARTRIDGE_ADDRESS, JO_RAM_CARTRIDGE_32MBITS_SIZE, 0};
+        return true;
+    }
+    /* 2. Enable cartridge RAM without altering SCU A-Bus timings. */
     JO_RAM_CARTRIDGE_ENABLE = 1;
+    if (verify_expansion_ram_4mb()) {
+        map_expansion_state = 1;
+        map_expansion = (HcBuffer){(void *)JO_RAM_CARTRIDGE_ADDRESS, JO_RAM_CARTRIDGE_32MBITS_SIZE, 0};
+        return true;
+    }
+    /* 3. Apply standard Sega 4 MB DRAM timings; SCU ASR0/AREF are write-only, so
+       restore documented Saturn BIOS defaults on failure without reading them. */
     JO_SCU_ASR0 = JO_RAM_CARTRIDGE_ASR0;
     JO_SCU_AREF = JO_RAM_CARTRIDGE_AREF;
-    map_expansion = (HcBuffer){(void *)JO_RAM_CARTRIDGE_ADDRESS, JO_RAM_CARTRIDGE_32MBITS_SIZE, 0};
-    return true;
+    if (verify_expansion_ram_4mb()) {
+        map_expansion_state = 1;
+        map_expansion = (HcBuffer){(void *)JO_RAM_CARTRIDGE_ADDRESS, JO_RAM_CARTRIDGE_32MBITS_SIZE, 0};
+        return true;
+    }
+    JO_SCU_ASR0 = UINT32_C(0x1FF11FF1);
+    JO_SCU_AREF = 0u;
+    map_expansion_state = -1;
+    return false;
 #else
     return false;
 #endif
 }
 
-static HcStatus open_selective_map(uint8_t **work, const HcMapBankLimits *limits)
+static __attribute__((optimize("Os"), noinline)) HcStatus open_selective_map(uint8_t **work, const HcMapBankLimits *limits)
 {
     enum { SCRATCH_BYTES = 8192 };
     uint8_t *end = (uint8_t *)(JO_WORK_RAM_LOW + 0x100000u);
@@ -783,19 +935,22 @@ static HcStatus open_selective_map(uint8_t **work, const HcMapBankLimits *limits
 #endif
     hc_render_boot_stage = 1;
     /* World admission must leave the shared decoder and asset scratch alive. */
-    const size_t workspace_headroom = 160u << 10;
+    const size_t workspace_headroom = 200u << 10;
     if (arena.capacity <= workspace_headroom) return HC_CAPACITY;
     arena.capacity -= workspace_headroom;
-    HcStatus status = hc_saturn_runtime_map_open_world(&streamed_map, map, source,
-                                                       limits, &arena, scratch, NULL);
-    /* Keep the command arena and texture workspace in internal RAM. Use the
-       cartridge's data-only area when the world tables exhaust internal RAM. */
-    if (status == HC_CAPACITY && open_map_expansion()) {
+    HcStatus status = HC_CAPACITY;
+    /* When 4 MB expansion RAM is present, place world tables directly in
+       expansion first so 0-wait-state Low WRAM stays free for prepared pages. */
+    if (open_map_expansion()) {
         status = hc_saturn_runtime_map_open_world(&streamed_map, map, source, limits,
                                                   &map_expansion, scratch, NULL);
     }
     if (status == HC_CAPACITY) {
-        uint32_t contact_bytes;
+        status = hc_saturn_runtime_map_open_world(&streamed_map, map, source,
+                                                  limits, &arena, scratch, NULL);
+    }
+    if (status == HC_CAPACITY) {
+        uint32_t contact_bytes = 0u;
         const HcStatus bound = selective_contact_bytes(map, source, limits, arena, scratch, &contact_bytes);
         if (bound != HC_OK && bound != HC_MISSING_SOURCE) return bound;
         if (bound == HC_OK && contact_bytes <= HIGH_MAP_DATA_BYTES) {
@@ -840,7 +995,7 @@ static HcStatus open_selective_map(uint8_t **work, const HcMapBankLimits *limits
 #endif
 
 #ifdef HC_RENDER_PROBE_PVS_CACHE
-static HcStatus open_map_masks(uint8_t **work)
+static __attribute__((optimize("Os"), noinline)) HcStatus open_map_masks(uint8_t **work)
 {
     const size_t mask_bytes = (map_bank.triangles + 7u) / 8u;
     unsigned first = 0;
@@ -851,8 +1006,14 @@ static HcStatus open_map_masks(uint8_t **work)
 #else
     const uint32_t hidden = 0;
 #endif
-    /* The renderer needs the decoder's mask to trim a copy on some maps. */
-    if (!hidden) {
+    /* Selective maps use scratch_mask for spilled span culling in every view;
+       split-screen views must keep map_masks[0] disjoint from scratch_mask. */
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+    const bool share_scratch = false;
+#else
+    const bool share_scratch = !hidden && active_views == 1;
+#endif
+    if (share_scratch) {
         map_masks[0] = (HcSaturnMapMaskCache){.storage = {
             (uint8_t *)map_work.data + map_work.capacity - mask_bytes, mask_bytes, 0}};
         first = 1;
@@ -870,18 +1031,17 @@ static HcStatus diagnostic_style(void *context, const HcMapMaterial *material, u
 {
     HcStatus status = hc_saturn_patch_style(context, material, surface, out);
     if (status == HC_NOT_READY) {
-        unsigned int plane = (material->flags & HC_MAP_MATERIAL_TWO_SIDED) ? JO_3D_DUAL_PLANE : JO_3D_SINGLE_PLANE;
-#ifdef HC_RENDER_PROBE_COMBINED
-        /* Keep unresolved geometry depth-sorted without the diagnostic marker. */
-        const uint16_t fallback = JO_COLOR_RGB(36, 40, 47);
-#else
-        const uint16_t fallback = JO_COLOR_Red;
-#endif
-        *out = (jo_3d_polygon_attribute)JO_3D_ATTRIBUTE(
-            plane, JO_3D_SORT_CENTER, JO_3D_NO_TEXTURE, fallback, JO_VDP1_NO_GOURAUD,
-            JO_VDP1_COLOR_MODE_RGB, JO_VDP1_POLYGON, JO_3D_NO_OPTION);
         ++unresolved;
+#ifdef HC_RENDER_PROBE_COMBINED
+        /* Signal map_render.c:decode_page() to skip omitted NO_PATCH invisible surfaces. */
+        return HC_SCOPE_UNRESOLVED;
+#else
+        unsigned int plane = (material->flags & HC_MAP_MATERIAL_TWO_SIDED) ? JO_3D_DUAL_PLANE : JO_3D_SINGLE_PLANE;
+        *out = (jo_3d_polygon_attribute)JO_3D_ATTRIBUTE(
+            plane, JO_3D_SORT_CENTER, JO_3D_NO_TEXTURE, JO_COLOR_Red, JO_VDP1_NO_GOURAUD,
+            JO_VDP1_COLOR_MODE_RGB, JO_VDP1_POLYGON, JO_3D_NO_OPTION);
         return HC_OK;
+#endif
     }
     return status;
 }
@@ -911,30 +1071,152 @@ static HcSaturnMapRenderRequest map_request(void)
 }
 #endif
 
-#ifdef HC_RENDER_PROBE_VIEWMODELS
-static unsigned viewmodel_scratch_size(void)
+#ifdef HC_RENDER_PROBE_PLASMA
+static bool plasma_loadout(void)
 {
-#if defined(HC_RENDER_PROBE_COMBINED_SHOTGUN) || defined(HC_RENDER_PROBE_SHOTGUN)
-    if (active_views == 1) return 92160;
+#ifdef HC_RENDER_PROBE_COMBINED
+    const HcMatchOptions *o = &interactive.game.session.launch.options;
+    return o->gun1 == HC_PLASMA_PISTOL || o->gun2 == HC_PLASMA_PISTOL;
+#else
+    return true;
+#endif
+}
+#endif
+
+#ifdef HC_SATURN_PLASMA_METER_DISC
+static bool plasma_meter_needed(void)
+{
+#if defined(HC_RENDER_PROBE_VIEWMODEL_BANDED) && defined(HC_RENDER_PROBE_SELECTIVE_MAP)
+    if (open_map_expansion()) return true;
+#endif
+#ifdef HC_RENDER_PROBE_COMBINED
+    const HcMatchOptions *o = &interactive.game.session.launch.options;
+    if (o->gun1 == HC_PLASMA_PISTOL || o->gun2 == HC_PLASMA_PISTOL ||
+        o->gun1 == HC_PLASMA_RIFLE || o->gun2 == HC_PLASMA_RIFLE)
+        return true;
 #endif
 #ifdef HC_RENDER_PROBE_PLASMA
-    return active_views == 1 ? 92160 : 40960;
+    if (plasma_loadout()) return true;
+#endif
+    return false;
+}
+#endif
+
+#ifdef HC_RENDER_PROBE_VIEWMODELS
+#ifndef HC_RENDER_PROBE_VIEWMODEL_BANDED
+static HcEdition weapon_edition(HcEdition map_edition, unsigned weapon)
+{
+    return weapon >= HC_FUEL_ROD ? HC_PC : map_edition;
+}
+#endif
+
+enum { HC_FP_BANDED_INDEX_RESERVE = 8u * HC_FP_SPRITE_SECTOR };
+
+static __attribute__((optimize("Os"), noinline)) unsigned viewmodel_scratch_size(void)
+{
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    return active_views == 1u ? (60u << 10) : (32u << 10);
 #else
-    return 32768;
+    unsigned size = 32768u;
+#if defined(HC_RENDER_PROBE_COMBINED_SHOTGUN) || defined(HC_RENDER_PROBE_SHOTGUN)
+    if (active_views == 1) size = 92160u;
+#endif
+#if defined(HC_RENDER_PROBE_COMBINED) && defined(HC_RENDER_VIEWMODEL_RESERVE)
+    const HcMatchOptions *o = &interactive.game.session.launch.options;
+    const HcEdition map_ed = o->map < HC_MAPS ? hc_maps[o->map].edition : HC_XBOX;
+    const unsigned layout = active_views > 1u ? 1u : 0u;
+    uint16_t mask = (uint16_t)(1u << o->gun1);
+    if (o->gun2 >= 0 && o->gun2 < HC_WEAPONS) mask |= (uint16_t)(1u << o->gun2);
+    for (unsigned w = 0u; w < HC_WEAPONS; ++w) {
+        if (!(mask & (1u << w))) continue;
+        const unsigned need = hc_viewmodel_scratch_bytes[weapon_edition(map_ed, w)][layout][w];
+        if (need > size) size = need;
+    }
+#elif defined(HC_RENDER_PROBE_COMBINED_SHOTGUN)
+    if (interactive.game.session.launch.options.gun1 == HC_ROCKET_LAUNCHER && size < 45056u) size = 45056u;
+#endif
+#ifdef HC_RENDER_PROBE_PLASMA
+    if (plasma_loadout()) {
+        const unsigned need = active_views == 1 ? 92160u : 40960u;
+        if (need > size) size = need;
+    }
+#endif
+    return size;
+#endif
+}
+#endif
+
+#ifdef HC_RENDER_PROBE_COMBINED
+#ifdef HC_RENDER_PROBE_COMBINED_SHOTGUN
+enum {
+    COMBINED_STANDALONE_WEAPONS = (1u << HC_SHOTGUN) | (1u << HC_ROCKET_LAUNCHER)
+#ifdef HC_RENDER_PROBE_COMBINED_SNIPER
+        | (1u << HC_SNIPER_RIFLE)
+#endif
+};
+#endif
+
+static __attribute__((optimize("Os"), noinline)) uint16_t combined_cycle_weapons(const HcMatchOptions *options)
+{
+    if (!options->radial_weapon_cycle) return 0;
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    return (uint16_t)((1u << HC_WEAPONS) - 1u);
+#elif defined(HC_RENDER_PROBE_ALL_WEAPONS) && defined(HC_RENDER_VIEWMODEL_RESERVE)
+    const HcEdition edition = options->map < HC_MAPS ? hc_maps[options->map].edition : HC_XBOX;
+    const unsigned layout = options->roster.humans > 1u ? 1u : 0u;
+    uint16_t mask = (uint16_t)((1u << options->gun1) | (1u << HC_ASSAULT_RIFLE) | (1u << HC_PISTOL));
+    if (options->gun2 >= 0 && options->gun2 < HC_WEAPONS) mask |= (uint16_t)(1u << options->gun2);
+    /* Guard solo VRAM budget when cycling across all 10 resident weapons. */
+    const size_t vram_cap = layout ? (260u << 10) : (220u << 10);
+    size_t used_bytes = 0u;
+    for (unsigned w = 0u; w < HC_WEAPONS; ++w) {
+        if (!(mask & (1u << w))) continue;
+        const HcEdition wep_ed = weapon_edition(edition, w);
+        if (!hc_viewmodel_texture_slots[wep_ed][layout][w]) {
+            mask &= (uint16_t)~(1u << w);
+            continue;
+        }
+        used_bytes += hc_viewmodel_texture_bytes[wep_ed][layout][w];
+    }
+    for (unsigned w = 0u; w < HC_WEAPONS; ++w) {
+        if (mask & (1u << w)) continue;
+        const HcEdition wep_ed = weapon_edition(edition, w);
+        if (!hc_viewmodel_texture_slots[wep_ed][layout][w]) continue;
+        const size_t add = hc_viewmodel_texture_bytes[wep_ed][layout][w];
+        if (used_bytes + add > vram_cap) continue;
+        mask |= (uint16_t)(1u << w);
+        used_bytes += add;
+    }
+    return mask;
+#else
+#ifdef HC_RENDER_PROBE_PLASMA
+    if (options->gun1 == HC_PLASMA_PISTOL && options->gun2 < 0) return 1u << HC_PLASMA_PISTOL;
+#endif
+#ifdef HC_RENDER_PROBE_COMBINED_SHOTGUN
+    const uint16_t weapon = (uint16_t)(1u << options->gun1);
+    if (options->gun2 < 0 && (COMBINED_STANDALONE_WEAPONS & weapon)) return weapon;
+#endif
+    uint16_t mask = (uint16_t)((1u << HC_ASSAULT_RIFLE) | (1u << HC_PISTOL) | (1u << options->gun1));
+    if (options->gun2 >= 0 && options->gun2 < HC_WEAPONS) mask |= (uint16_t)(1u << options->gun2);
+    return mask;
 #endif
 }
 #endif
 
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
-#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_VIEWMODEL_RESERVE)
-static HcStatus selective_texture_budget(HcBuffer header, uint32_t *slots)
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && (defined(HC_RENDER_VIEWMODEL_RESERVE) || defined(HC_RENDER_PROBE_VIEWMODEL_BANDED))
+static uint16_t preloaded_viewmodel_mask;
+
+static __attribute__((optimize("Os"), noinline)) HcStatus selective_texture_budget(HcBuffer header, uint32_t *slots)
 {
     const HcEdition edition = (HcEdition)map_bank.edition;
+#ifndef HC_RENDER_PROBE_VIEWMODEL_BANDED
     const unsigned layout = active_views - 1u;
+#endif
     uint16_t weapons;
 #ifdef HC_RENDER_PROBE_COMBINED
     const HcMatchOptions *options = &interactive.game.session.launch.options;
-    weapons = 1u << options->gun1;
+    weapons = (1u << options->gun1) | combined_cycle_weapons(options);
     if (options->gun2 >= 0) weapons |= 1u << options->gun2;
 #elif defined(HC_RENDER_PROBE_PLASMA)
     weapons = 1u << HC_PLASMA_PISTOL;
@@ -945,17 +1227,25 @@ static HcStatus selective_texture_budget(HcBuffer header, uint32_t *slots)
 #endif
     size_t sprite_bytes = 0;
     unsigned sprite_ids = 0;
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    hc_saturn_viewmodels_vram_budget(active_views, &sprite_bytes, &sprite_ids);
+    weapons = (uint16_t)((1u << HC_WEAPONS) - 1u);
+#else
     for (unsigned weapon = 0; weapon < HC_WEAPONS; ++weapon) {
         if (!(weapons & (1u << weapon))) continue;
-        const unsigned ids = hc_viewmodel_texture_slots[edition][layout][weapon];
+        const HcEdition wep_ed = weapon_edition(edition, weapon);
+        const unsigned ids = hc_viewmodel_texture_slots[wep_ed][layout][weapon];
         if (!ids) return HC_MISSING_SOURCE;
         sprite_ids += ids;
-        sprite_bytes += hc_viewmodel_texture_bytes[edition][layout][weapon];
+        sprite_bytes += hc_viewmodel_texture_bytes[wep_ed][layout][weapon];
     }
 #ifdef HC_RENDER_PROBE_PLASMA
-    if (!hc_plasma_texture_slots[edition][layout]) return HC_MISSING_SOURCE;
-    sprite_ids += hc_plasma_texture_slots[edition][layout];
-    sprite_bytes += hc_plasma_texture_bytes[edition][layout];
+    if (plasma_loadout()) {
+        if (!hc_plasma_texture_slots[edition][layout]) return HC_MISSING_SOURCE;
+        sprite_ids += hc_plasma_texture_slots[edition][layout];
+        sprite_bytes += hc_plasma_texture_bytes[edition][layout];
+    }
+#endif
 #endif
 #ifdef HC_RENDER_PROBE_ACTORS
     unsigned actors = active_views;
@@ -964,11 +1254,23 @@ static HcStatus selective_texture_budget(HcBuffer header, uint32_t *slots)
     actors += options->roster.bots;
     actor_mode = options->mode;
 #endif
-    size_t actor_bytes;
-    MAP_LOAD_CHECK(hc_saturn_actor_texture_budget(edition, actors, actor_mode, header, &actor_bytes));
-    if (actor_mode == HC_GAME_CTF && actors > HC_ACTOR_TEAM_COLORS) actors = HC_ACTOR_TEAM_COLORS;
-    sprite_ids += actors;
-    sprite_bytes += actor_bytes;
+    bool need_actors = (actors >= 2u);
+#ifdef HC_RENDER_PROBE_VEHICLES
+    if (!need_actors) {
+        size_t vb = 0u;
+        unsigned vs = 0u;
+        hc_saturn_vehicle_budget(map_bank.map_index, actor_mode, &vb, &vs);
+        if (vs > 0u) need_actors = true;
+    }
+#endif
+    if (need_actors) {
+        size_t actor_bytes;
+        MAP_LOAD_CHECK(hc_saturn_actor_texture_budget(edition, actors, actor_mode, header, &actor_bytes));
+        if (actor_mode == HC_GAME_CTF && actors > HC_ACTOR_TEAM_COLORS) actors = HC_ACTOR_TEAM_COLORS;
+        /* ACTORCOL.HCC v4 shares one VDP1 sprite ID across all actors and poses. */
+        sprite_ids += 8u;
+        sprite_bytes += actor_bytes;
+    }
 #else
     (void)header;
 #endif
@@ -980,16 +1282,145 @@ static HcStatus selective_texture_budget(HcBuffer header, uint32_t *slots)
         sprite_bytes += flag_bytes;
     }
 #endif
+#ifdef HC_RENDER_PROBE_VEHICLES
+#ifdef HC_RENDER_PROBE_VEHICLE_HYBRID_DISC
+    size_t hv_reserved_bytes = 0u;
+    unsigned hv_reserved_sprites = 0u;
+    vehicle_hybrid_geom_bytes = 0u;
+    skip_hybrid_vehicles = 0u;
+    {
+        size_t hv_bytes = 0u, hv_geom = 0u;
+        unsigned hv_sprites = 0u;
+        HcStatus hv_status = hc_saturn_vehicles_budget_hybrid_disc(
+            map_bank.map_index, options->mode, header, &hv_bytes, &hv_sprites, &hv_geom);
+        if (hv_status == HC_OK) {
+            sprite_bytes += hv_bytes;
+            sprite_ids += hv_sprites;
+            hv_reserved_bytes = hv_bytes;
+            hv_reserved_sprites = hv_sprites;
+            vehicle_hybrid_geom_bytes = hv_geom;
+        } else if (hv_status != HC_MISSING_SOURCE) {
+            return hv_status;
+        }
+    }
+#elif defined(HC_RENDER_PROBE_VEHICLE_HYBRID)
+    MAP_LOAD_CHECK(hc_saturn_vehicles_set_hybrid_bank(&hc_vehicle_hybrid_bank));
+#endif
+    hc_saturn_vehicle_budget(map_bank.map_index,options->mode,&sprite_bytes,&sprite_ids);
+#endif
+#ifdef HC_RENDER_PROBE_TELEPORTERS
+    {
+        size_t tp_bytes = 0u;
+        unsigned tp_sprites = 0u;
+        HcStatus tp_status = hc_saturn_teleporters_budget_disc(edition, header, &tp_bytes, &tp_sprites);
+        if (tp_status == HC_OK) {
+            sprite_bytes += tp_bytes;
+            sprite_ids += tp_sprites;
+        } else if (tp_status != HC_MISSING_SOURCE) {
+            return tp_status;
+        }
+    }
+#endif
+#ifdef HC_RENDER_PROBE_PROJ_FX
+    {
+        size_t pf_bytes = 0u;
+        unsigned pf_sprites = 0u;
+        HcStatus pf_status = hc_saturn_projectiles_budget_disc(edition, header, &pf_bytes, &pf_sprites);
+        if (pf_status == HC_OK) {
+            sprite_bytes += pf_bytes;
+            sprite_ids += pf_sprites;
+        } else if (pf_status != HC_MISSING_SOURCE) {
+            return pf_status;
+        }
+    }
+#endif
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+    {
+        size_t sf_bytes = 0u;
+        unsigned sf_sprites = 0u;
+        HcStatus sf_status = hc_saturn_shield_fx_budget_disc(edition, header, &sf_bytes, &sf_sprites);
+        if (sf_status == HC_OK) {
+            sprite_bytes += sf_bytes;
+            sprite_ids += sf_sprites;
+        } else if (sf_status != HC_MISSING_SOURCE) {
+            return sf_status;
+        }
+    }
+#endif
+#ifdef HC_RENDER_PROBE_MUZZLE
+    {
+        size_t mf_bytes = 0u;
+        unsigned mf_sprites = 0u;
+        HcStatus mf_status = hc_saturn_muzzle_budget_disc(edition, header, &mf_bytes, &mf_sprites);
+        if (mf_status == HC_OK) {
+            sprite_bytes += mf_bytes;
+            sprite_ids += mf_sprites;
+        } else if (mf_status != HC_MISSING_SOURCE) {
+            return mf_status;
+        }
+    }
+#endif
+    preloaded_viewmodel_mask = weapons;
     *slots = hc_saturn_patch_cache_fit(patch_bank.patches, sprite_bytes, sprite_ids);
+#ifndef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    const uint16_t mandatory_weapons =
+#ifdef HC_RENDER_PROBE_COMBINED
+        (uint16_t)((1u << options->gun1) | (options->gun2 >= 0 ? (1u << options->gun2) : 0u));
+#else
+        weapons;
+#endif
+    if (*slots < 128u && weapons != mandatory_weapons) {
+        for (unsigned weapon = 0; weapon < HC_WEAPONS; ++weapon) {
+            if (!(weapons & (1u << weapon)) || (mandatory_weapons & (1u << weapon))) continue;
+            const HcEdition wep_ed = weapon_edition(edition, weapon);
+            const unsigned ids = hc_viewmodel_texture_slots[wep_ed][layout][weapon];
+            const size_t bytes = hc_viewmodel_texture_bytes[wep_ed][layout][weapon];
+            if (sprite_ids >= ids) sprite_ids -= ids;
+            if (sprite_bytes >= bytes) sprite_bytes -= bytes;
+        }
+        weapons = mandatory_weapons;
+        preloaded_viewmodel_mask = weapons;
+        *slots = hc_saturn_patch_cache_fit(patch_bank.patches, sprite_bytes, sprite_ids);
+    }
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLE_HYBRID_DISC
+    if (*slots < 128u && hv_reserved_bytes > 0u) {
+        /* Heavy vehicle map + large mandatory weapon (e.g. Blood Gulch + Plasma Pistol / Rocket):
+           scale back hybrid-vehicle VRAM reservation so world patches & viewmodels fit cleanly. */
+        if (sprite_bytes >= hv_reserved_bytes) sprite_bytes -= hv_reserved_bytes;
+        if (sprite_ids >= hv_reserved_sprites) sprite_ids -= hv_reserved_sprites;
+        vehicle_hybrid_geom_bytes = 0u;
+        skip_hybrid_vehicles = 1u;
+        *slots = hc_saturn_patch_cache_fit(patch_bank.patches, sprite_bytes, sprite_ids);
+    }
+#endif
+#if defined(HC_RENDER_PROBE_COMBINED) && !defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    if (*slots && *slots == patch_bank.patches) {
+        const unsigned max_scratch = viewmodel_scratch_size();
+        for (unsigned weapon = 0; weapon < HC_WEAPONS; ++weapon) {
+            if (preloaded_viewmodel_mask & (1u << weapon)) continue;
+            const HcEdition wep_ed = weapon_edition(edition, weapon);
+            const unsigned ids = hc_viewmodel_texture_slots[wep_ed][layout][weapon];
+            const size_t add_bytes = hc_viewmodel_texture_bytes[wep_ed][layout][weapon];
+            if (!ids || hc_viewmodel_scratch_bytes[wep_ed][layout][weapon] > max_scratch) continue;
+            if (hc_saturn_patch_cache_fit(patch_bank.patches, sprite_bytes + add_bytes,
+                                          sprite_ids + ids) == patch_bank.patches) {
+                preloaded_viewmodel_mask |= (uint16_t)(1u << weapon);
+                sprite_bytes += add_bytes;
+                sprite_ids += ids;
+            }
+        }
+    }
+#endif
     return *slots ? HC_OK : HC_CAPACITY;
 }
 #endif
 
-static HcStatus post_mesh_bytes(size_t *out)
+static __attribute__((optimize("Os"), noinline)) HcStatus post_mesh_bytes(size_t *out)
 {
     size_t hud = 0, sprites = 0, audio = 0;
 #ifdef HC_RENDER_PROBE_RIFLE_COMPACT
-    size_t rifle_scratch_bytes;
+    size_t rifle_scratch_bytes = 0;
 #endif
 #if defined(HC_RENDER_PROBE_RETICLES) || defined(HC_RENDER_PROBE_RIFLE_DISPLAY) || defined(HC_RENDER_PROBE_PLAYER_HUD)
     size_t bytes;
@@ -1015,8 +1446,20 @@ static HcStatus post_mesh_bytes(size_t *out)
     MAP_LOAD_CHECK(hud_blob_size("PLAYER.HUD", HC_SATURN_PLAYER_HUD_BYTES, &bytes));
     hud += bytes + 3u;
 #endif
+#ifdef HC_RENDER_PROBE_FP_ARM_MASK
+    hud += HC_SATURN_FP_ARM_MASK_BYTES + 3u;
+#endif
+#ifdef HC_SATURN_PLASMA_METER_DISC
+    if (plasma_meter_needed()) hud += hc_saturn_plasma_meter_bytes(map_bank.edition,active_views) + 3u;
+#endif
 #ifdef HC_RENDER_PROBE_VIEWMODELS
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    hud += HC_FP_BANDED_INDEX_RESERVE + 3u;
+    if (!open_map_expansion()) hud += viewmodel_scratch_size() + 3u;
+    sprites = 0;
+#else
     sprites = HC_FP_SPRITE_INDEX_MAX + viewmodel_scratch_size();
+#endif
 #endif
 #ifdef HC_RENDER_PROBE_MATCH_AUDIO
     audio = MATCH_SOUND_MAP_BYTES + MATCH_SOUND_CLIP_BYTES + 31u;
@@ -1028,23 +1471,25 @@ static HcStatus post_mesh_bytes(size_t *out)
 #endif
 #ifdef HC_RENDER_PROBE_RIFLE_COMPACT
     if (hud > scratch) scratch = hud;
-#if !defined(HC_RENDER_PROBE_MATCH_AUDIO) || defined(HC_SATURN_CHARGE_AUDIO) || defined(HC_SATURN_MATCH_VOICE_STREAM)
-    scratch += rifle_scratch_bytes + 3u;
-#else
-    const size_t rifle_load = hud + rifle_scratch_bytes + 3u;
-    if (rifle_load > scratch) scratch = rifle_load;
-#endif
+    {
+        const size_t rifle_compact = active_views == 1 ? HC_SATURN_RIFLE_DISPLAY_SOLO_BYTES : HC_SATURN_RIFLE_DISPLAY_SPLIT_BYTES;
+        const size_t rifle_load = rifle_compact + 3u + rifle_scratch_bytes + 3u;
+        if (rifle_load > scratch) scratch = rifle_load;
+    }
 #endif
     *out = hud > scratch ? hud : scratch;
     return HC_OK;
 }
 
-static HcStatus cache_high_map_data(void)
+static __attribute__((optimize("Os"), noinline)) HcStatus cache_high_map_data(void)
 {
-    uint32_t budget = HIGH_MAP_DATA_BYTES - high_contact_bytes;
+    uint32_t used_high = high_contact_bytes + patch_index_owned_bytes;
+    uint32_t budget = used_high < HIGH_MAP_DATA_BYTES ? HIGH_MAP_DATA_BYTES - used_high : 0u;
 #if defined(HC_RENDER_PROBE_PLASMA) && defined(HC_RENDER_VIEWMODEL_RESERVE)
-    const uint32_t plasma_work = hc_plasma_work_bytes[map_bank.edition][active_views-1];
-    budget = plasma_work < budget ? budget-plasma_work : 0;
+    if (plasma_loadout()) {
+        const uint32_t plasma_work = hc_plasma_work_bytes[map_bank.edition][active_views-1];
+        budget = plasma_work < budget ? budget-plasma_work : 0;
+    }
 #endif
     uint32_t high_tail = high_contact_bytes - high_map_used;
     if (prepared.streamed_pages) {
@@ -1098,7 +1543,8 @@ static HcStatus cache_high_map_data(void)
     if (high_tail >= PATCH_READAHEAD_BYTES)
         patch_read_ahead = (HcBuffer){(uint8_t *)high_contact_data + high_map_used, PATCH_READAHEAD_BYTES, 0};
     const uint32_t size = patch_bank.file_bytes - patch_bank.index_bytes;
-    if (size > budget && open_map_expansion()) {
+    bool expansion_patches = false;
+    if (open_map_expansion()) {
         size_t start = (map_expansion.used + 3u) & ~(size_t)3u;
         if (start <= map_expansion.capacity && size <= map_expansion.capacity - start) {
             uint8_t *payload = (uint8_t *)map_expansion.data + start;
@@ -1107,9 +1553,41 @@ static HcStatus cache_high_map_data(void)
             patch_high_bytes = size;
             patch_in_expansion = true;
             map_expansion.used = start + size;
-            return HC_OK;
+            expansion_patches = true;
         }
     }
+    if (prepared.streamed_pages && !prepared.spill_cache) {
+        if (open_map_expansion()) {
+            const size_t sc_start = (map_expansion.used + 7u) & ~(size_t)7u;
+            const size_t reserve_tail = 65536u;
+            if (sc_start <= map_expansion.capacity &&
+                map_expansion.capacity - sc_start >= 49152u + reserve_tail) {
+                size_t avail = (map_expansion.capacity - sc_start - reserve_tail) & ~(size_t)16383u;
+                if (avail > 262144u) avail = 262144u;
+                if (avail >= 49152u) {
+                    hc_saturn_map_set_spill_cache(&prepared, (uint8_t *)map_expansion.data + sc_start, avail);
+                    if (prepared.spill_cache)
+                        map_expansion.used = sc_start + avail;
+                }
+            }
+        }
+        if (!prepared.spill_cache && !spill_cache_owned && budget >= 49152u) {
+            uint32_t spill_try = budget >= 131072u ? 131072u : (budget & ~16383u);
+            while (spill_try >= 49152u) {
+                void *sc = jo_malloc(spill_try);
+                if (sc && (uintptr_t)sc >= JO_WORK_RAM_HIGH) {
+                    spill_cache_owned = sc;
+                    hc_saturn_map_set_spill_cache(&prepared, sc, spill_try);
+                    budget -= spill_try;
+                    break;
+                }
+                if (sc) jo_free(sc);
+                spill_try = spill_try > 49152u ? spill_try - 16384u : 0u;
+            }
+        }
+    }
+    if (expansion_patches)
+        return HC_OK;
     uint32_t candidate = size < budget ? size : budget;
     while (candidate) {
         uint8_t *payload = jo_malloc(candidate);
@@ -1125,7 +1603,7 @@ static HcStatus cache_high_map_data(void)
 }
 #endif
 
-static HcStatus open_streamed_patches(uint8_t *work)
+static __attribute__((optimize("Os"), noinline)) HcStatus open_streamed_patches(uint8_t *work)
 {
     HcMapBankLimits limits = {128u << 10, 16u << 20, 1024, 1};
     HcBuffer header, contents;
@@ -1180,9 +1658,25 @@ static HcStatus open_streamed_patches(uint8_t *work)
     MAP_LOAD_CHECK(hc_saturn_disc_read(&patch_file, 0, HC_MAP_SECTOR_BYTES, &header));
     MAP_LOAD_CHECK(hc_render_patch_index_size(header.data, header.used, &size));
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
-    if (high_contact_data && size <= high_contact_bytes - high_map_used) {
+    if (open_map_expansion() &&
+        ((map_expansion.used + 3u) & ~(size_t)3u) <= map_expansion.capacity &&
+        size <= map_expansion.capacity - ((map_expansion.used + 3u) & ~(size_t)3u)) {
+        const size_t start = (map_expansion.used + 3u) & ~(size_t)3u;
+        contents = (HcBuffer){(uint8_t *)map_expansion.data + start, size, 0};
+        map_expansion.used = start + size;
+    } else if (high_contact_data && size <= high_contact_bytes - high_map_used) {
         contents = (HcBuffer){(uint8_t *)high_contact_data + high_map_used, size, 0};
         high_map_used += size;
+    } else if (size >= 32768u) {
+        void *hi = jo_malloc(size);
+        if (hi && (uintptr_t)hi >= JO_WORK_RAM_HIGH) {
+            patch_index_owned = hi;
+            patch_index_owned_bytes = size;
+            contents = (HcBuffer){hi, size, 0};
+        } else {
+            if (hi) jo_free(hi);
+            MAP_LOAD_CHECK(take_work_buffer(&work, size, &contents));
+        }
     } else
 #endif
     {
@@ -1194,7 +1688,7 @@ static HcStatus open_streamed_patches(uint8_t *work)
 #ifdef HC_RENDER_PROBE_RESIDENT
     slots = patch_bank.patches;
 #elif defined(HC_RENDER_PROBE_SELECTIVE_MAP)
-#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_VIEWMODEL_RESERVE)
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && (defined(HC_RENDER_VIEWMODEL_RESERVE) || defined(HC_RENDER_PROBE_VIEWMODEL_BANDED))
     MAP_LOAD_CHECK(selective_texture_budget(header, &slots));
 #else
     slots = patch_bank.patches < 3072u ? patch_bank.patches : 3072u;
@@ -1241,6 +1735,7 @@ static HcStatus open_streamed_patches(uint8_t *work)
                                              contents, slots, JO_3D_SINGLE_PLANE));
 #endif
     MAP_LOAD_CHECK(hc_saturn_scene_set_batch_resolver(hc_saturn_patch_bind_batch, &texture_cache));
+    MAP_LOAD_CHECK(hc_saturn_scene_set_batch_limit(slots));
 #ifdef HC_RENDER_PROBE_MAP
     HcBuffer meshes_arena = {work, JO_WORK_RAM_LOW + 0x100000u - (uintptr_t)work, 0};
     HcSaturnMapRenderRequest request = map_request();
@@ -1249,19 +1744,37 @@ static HcStatus open_streamed_patches(uint8_t *work)
     size_t extra;
     MAP_LOAD_CHECK(post_mesh_bytes(&extra));
     if (extra > meshes_arena.capacity) return HC_CAPACITY;
+#if defined(HC_RENDER_PROBE_INTERACTIVE) && defined(HC_RENDER_PROBE_VEHICLES) && defined(HC_RENDER_PROBE_VEHICLE_HYBRID_DISC)
+    const size_t full_cap = meshes_arena.capacity;
+    size_t hv_reserve = 0u;
+    if (!open_map_expansion() && vehicle_hybrid_geom_bytes)
+        hv_reserve = (vehicle_hybrid_geom_bytes + 3u) & ~(size_t)3u;
+    if (extra + hv_reserve > full_cap) {
+        hv_reserve = 0u;
+        vehicle_hybrid_geom_bytes = 0u;
+        skip_hybrid_vehicles = 1u;
+    }
+    meshes_arena.capacity = full_cap - extra - hv_reserve;
+#else
     meshes_arena.capacity -= extra;
+#endif
     if (high_contact_data)
         request.spill_bounds = (HcBuffer){(uint8_t *)high_contact_data + high_map_used,
                                          high_contact_bytes - high_map_used, 0};
 #endif
+#if defined(HC_RENDER_PROBE_SELECTIVE_MAP) && defined(HC_RENDER_PROBE_INTERACTIVE) && defined(HC_RENDER_PROBE_VEHICLES) && defined(HC_RENDER_PROBE_VEHICLE_HYBRID_DISC)
+    {
+        HcStatus prep_status = hc_saturn_map_prepare(&request, &meshes_arena, &prepared);
+        if (prep_status == HC_CAPACITY && hv_reserve) {
+            meshes_arena = (HcBuffer){work, full_cap - extra, 0};
+            vehicle_hybrid_geom_bytes = 0u;
+            skip_hybrid_vehicles = 1u;
+            prep_status = hc_saturn_map_prepare(&request, &meshes_arena, &prepared);
+        }
+        MAP_LOAD_CHECK(prep_status);
+    }
+#else
     MAP_LOAD_CHECK(hc_saturn_map_prepare(&request, &meshes_arena, &prepared));
-#ifdef HC_RENDER_PROBE_MUZZLE
-#ifdef HC_RENDER_PROBE_COMBINED
-    const HcMatchOptions *options = &interactive.game.session.launch.options;
-    if (options->gun1 == HC_ASSAULT_RIFLE || options->gun1 == HC_PISTOL ||
-        options->gun2 == HC_ASSAULT_RIFLE || options->gun2 == HC_PISTOL)
-#endif
-        MAP_LOAD_CHECK(hc_saturn_muzzle_open(active_views));
 #endif
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
     high_map_used += prepared.spill_bounds_used;
@@ -1269,18 +1782,37 @@ static HcStatus open_streamed_patches(uint8_t *work)
     if (!prepared.streamed_pages) hc_saturn_disc_close(&streamed_map.geometry_file);
     MAP_LOAD_CHECK(cache_high_map_data());
 #endif
+#ifdef HC_RENDER_PROBE_MUZZLE
+    HcBuffer *muzzle_expansion = NULL;
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+    if (open_map_expansion()) muzzle_expansion = &map_expansion;
+#endif
+    uint16_t muzzle_weapons = (1u << HC_PISTOL) | (1u << HC_ASSAULT_RIFLE);
+#ifdef HC_RENDER_PROBE_COMBINED
+    const HcMatchOptions *muzzle_options = &interactive.game.session.launch.options;
+    muzzle_weapons = 1u << muzzle_options->gun1;
+    if (muzzle_options->gun2 >= 0) muzzle_weapons |= 1u << muzzle_options->gun2;
+    /* Load the owned Pistol/AR additive flash bank even for non-ballistic loadouts
+       so every weapon gets a crisp 1P muzzle-flash cue at 0 VDP1 VRAM cost. */
+    if (!(muzzle_weapons & ((1u << HC_PISTOL) | (1u << HC_ASSAULT_RIFLE) | (1u << HC_SHOTGUN))))
+        muzzle_weapons = (1u << HC_PISTOL) | (1u << HC_ASSAULT_RIFLE);
+#elif defined(HC_RENDER_PROBE_SHOTGUN)
+    muzzle_weapons = 1u << HC_SHOTGUN;
+#endif
+    HcStatus muzzle_status = hc_saturn_muzzle_open(active_views,(HcEdition)map_bank.edition,muzzle_weapons,muzzle_expansion);
+#ifdef HC_RENDER_PROBE_COMBINED
+    if (muzzle_status == HC_CAPACITY) muzzle_status = HC_OK;
+#endif
+    MAP_LOAD_CHECK(muzzle_status);
+#endif
     hc_map_render_probe[0] = 0x48434d52;
     hc_map_render_probe[7] = unresolved;
     hc_map_render_probe[8] = (uintptr_t)work - JO_WORK_RAM_LOW + meshes_arena.used;
 #if defined(HC_RENDER_PROBE_RETICLES) || defined(HC_RENDER_PROBE_RIFLE_DISPLAY) || defined(HC_RENDER_PROBE_PLAYER_HUD)
     uint8_t *reticle_cursor = work+meshes_arena.used;
-#ifdef HC_RENDER_PROBE_RETICLES
-    MAP_LOAD_CHECK(reserve_hud_blob(&reticle_cursor,"RETICLE.HUD",HC_SATURN_RETICLE_BYTES,&reticle_work));
-#ifdef HC_RENDER_PROBE_AMMO
-    MAP_LOAD_CHECK(reserve_hud_blob(&reticle_cursor,"AMMO.HUD",HC_SATURN_AMMO_HUD_BYTES,&ammo_work));
-#endif
-#endif
 #ifdef HC_RENDER_PROBE_RIFLE_DISPLAY
+    /* Place compact rifle_work first so transient RIFLE.HUD boot read can safely reuse
+       the unloaded HUD/viewmodel Low WRAM immediately after it before those layers open. */
 #ifdef HC_RENDER_PROBE_RIFLE_COMPACT
     const size_t rifle_bytes = active_views == 1 ? HC_SATURN_RIFLE_DISPLAY_SOLO_BYTES : HC_SATURN_RIFLE_DISPLAY_SPLIT_BYTES;
     MAP_LOAD_CHECK(take_work_buffer(&reticle_cursor, rifle_bytes, &rifle_work));
@@ -1288,8 +1820,33 @@ static HcStatus open_streamed_patches(uint8_t *work)
     MAP_LOAD_CHECK(reserve_hud_blob(&reticle_cursor,"RIFLE.HUD",HC_SATURN_RIFLE_DISPLAY_BYTES,&rifle_work));
 #endif
 #endif
+#ifdef HC_RENDER_PROBE_RETICLES
+    MAP_LOAD_CHECK(reserve_hud_blob(&reticle_cursor,"RETICLE.HUD",HC_SATURN_RETICLE_BYTES,&reticle_work));
+#ifdef HC_RENDER_PROBE_AMMO
+    MAP_LOAD_CHECK(reserve_hud_blob(&reticle_cursor,"AMMO.HUD",HC_SATURN_AMMO_HUD_BYTES,&ammo_work));
+#endif
+#endif
 #ifdef HC_RENDER_PROBE_PLAYER_HUD
     MAP_LOAD_CHECK(reserve_hud_blob(&reticle_cursor,"PLAYER.HUD",HC_SATURN_PLAYER_HUD_BYTES,&player_hud_work));
+#endif
+#ifdef HC_RENDER_PROBE_FP_ARM_MASK
+    MAP_LOAD_CHECK(take_work_buffer(&reticle_cursor,HC_SATURN_FP_ARM_MASK_BYTES,&fp_arm_mask_work));
+#endif
+#ifdef HC_SATURN_PLASMA_METER_DISC
+    plasma_meter_work = (HcBuffer){0};
+    if (plasma_meter_needed()) {
+        /* The meter is loaded after the audio and viewmodel boot reads, like the other HUD assets. */
+        size_t bytes = hc_saturn_plasma_meter_bytes(map_bank.edition,active_views);
+        MAP_LOAD_CHECK(take_work_buffer(&reticle_cursor,bytes,&plasma_meter_work));
+    }
+#endif
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    /* Persistent dynamic banded index (+ 2 MB LRU RAM cache when 4 MB Cart RAM is absent). */
+    MAP_LOAD_CHECK(take_work_buffer(&reticle_cursor, HC_FP_BANDED_INDEX_RESERVE, &viewmodel_index));
+    viewmodel_scratch = (HcBuffer){0};
+    if (!open_map_expansion()) {
+        MAP_LOAD_CHECK(take_work_buffer(&reticle_cursor, viewmodel_scratch_size(), &viewmodel_scratch));
+    }
 #endif
     hc_map_render_probe[8] = (uintptr_t)reticle_cursor - JO_WORK_RAM_LOW;
 #endif
@@ -1307,7 +1864,7 @@ static HcStatus open_streamed_patches(uint8_t *work)
     if ((uintptr_t)audio_cursor - JO_WORK_RAM_LOW > hc_map_render_probe[8])
         hc_map_render_probe[8] = (uintptr_t)audio_cursor - JO_WORK_RAM_LOW;
 #endif
-#ifdef HC_RENDER_PROBE_VIEWMODELS
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && !defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
     work += meshes_arena.used;
     MAP_LOAD_CHECK(take_work_buffer(&work,HC_FP_SPRITE_INDEX_MAX,&viewmodel_index));
     const unsigned scratch_bytes = viewmodel_scratch_size();
@@ -1320,18 +1877,12 @@ static HcStatus open_streamed_patches(uint8_t *work)
     MAP_LOAD_CHECK(take_work_buffer(&announcer_cursor,HC_MATCH_ANNOUNCER_BLOCK_BYTES,&announcer_work));
     hc_map_render_probe[8] = (uintptr_t)announcer_cursor - JO_WORK_RAM_LOW;
 #ifdef HC_SATURN_CHARGE_AUDIO
-    if (active_views == 1)
+    if (plasma_loadout())
         charge_work = (HcBuffer){announcer_cursor,JO_WORK_RAM_LOW+0x100000u-(uintptr_t)announcer_cursor,0};
 #endif
 #endif
 #ifdef HC_RENDER_PROBE_RIFLE_COMPACT
-    /* HUD selection runs after aliased boot reads. Keep its transient
-       input outside the selected HUD and any persistent audio buffer. */
-    uint8_t *rifle_scratch_cursor = reticle_cursor;
-#if !defined(HC_RENDER_PROBE_MATCH_AUDIO) || defined(HC_SATURN_CHARGE_AUDIO) || defined(HC_SATURN_MATCH_VOICE_STREAM)
-    rifle_scratch_cursor = (uint8_t *)(JO_WORK_RAM_LOW + hc_map_render_probe[8]);
-#endif
-    MAP_LOAD_CHECK(reserve_hud_blob(&rifle_scratch_cursor,"RIFLE.HUD",HC_SATURN_RIFLE_DISPLAY_BYTES,&rifle_boot_scratch));
+    rifle_boot_scratch = (HcBuffer){0};
 #endif
 #endif
     return HC_OK;
@@ -1340,7 +1891,7 @@ static HcStatus open_streamed_patches(uint8_t *work)
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
 volatile uint32_t hc_render_backing_fault[5];
 
-static HcStatus check_patch_sector(uint32_t offset, const uint8_t *sector)
+static __attribute__((optimize("Os"), noinline)) HcStatus check_patch_sector(uint32_t offset, const uint8_t *sector)
 {
     MAP_LOAD_CHECK(hc_render_patch_validate_sector(&patch_bank, offset, sector, HC_MAP_SECTOR_BYTES));
     const uint32_t first = ((offset - patch_bank.index_bytes) / HC_MAP_SECTOR_BYTES) * HC_RENDER_PATCH_PER_SECTOR;
@@ -1353,7 +1904,7 @@ static HcStatus check_patch_sector(uint32_t offset, const uint8_t *sector)
     return HC_OK;
 }
 
-static HcStatus validate_patch_backing(const uint8_t *payload, uint32_t start, uint32_t *bytes)
+static __attribute__((optimize("Os"), noinline)) HcStatus validate_patch_backing(const uint8_t *payload, uint32_t start, uint32_t *bytes)
 {
     for (uint32_t at = 0; at < *bytes; at += HC_MAP_SECTOR_BYTES) {
         const uint32_t offset = patch_bank.index_bytes + start + at;
@@ -1378,7 +1929,7 @@ static HcStatus validate_patch_backing(const uint8_t *payload, uint32_t start, u
 }
 
 #ifdef HC_RENDER_PROBE_MATCH_AUDIO
-static HcBuffer retired_sound_scratch(void)
+static __attribute__((optimize("Os"), noinline)) HcBuffer retired_sound_scratch(void)
 {
     const HcBuffer persistent[] = {
 #ifdef HC_RENDER_PROBE_VIEWMODELS
@@ -1396,6 +1947,16 @@ static HcBuffer retired_sound_scratch(void)
 #ifdef HC_RENDER_PROBE_PLAYER_HUD
         player_hud_work,
 #endif
+#ifdef HC_RENDER_PROBE_FP_ARM_MASK
+        fp_arm_mask_work,
+#endif
+#ifdef HC_SATURN_PLASMA_METER_DISC
+        plasma_meter_work,
+#endif
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+        viewmodel_index,
+        viewmodel_scratch,
+#endif
         {0},
     };
     uintptr_t first = (uintptr_t)sound_work.data;
@@ -1412,16 +1973,29 @@ static HcBuffer retired_sound_scratch(void)
 }
 #endif
 
-static HcStatus cache_remaining_patch_sectors(void)
+static __attribute__((optimize("Os"), noinline)) HcStatus cache_remaining_patch_sectors(void)
 {
     const uint32_t payload_bytes = patch_bank.file_bytes - patch_bank.index_bytes;
     hc_render_boot_stage = 16;
     MAP_LOAD_CHECK(validate_patch_backing(patch_payload, 0, &patch_high_bytes));
-#ifndef HC_SATURN_CHARGE_AUDIO
+#if !defined(HC_SATURN_CHARGE_AUDIO) || defined(HC_RENDER_PROBE_COMBINED)
+#ifdef HC_SATURN_CHARGE_AUDIO
+    if (!plasma_loadout()) {
+#endif
     hc_render_boot_stage = 17;
     const uint32_t high_water = (hc_map_render_probe[8] + 3u) & ~3u;
-    const uint32_t free_bytes = (0x100000u - high_water) & ~(HC_MAP_SECTOR_BYTES - 1u);
+    uint32_t free_bytes = (0x100000u - high_water) & ~(HC_MAP_SECTOR_BYTES - 1u);
     const uint32_t remaining = payload_bytes - patch_high_bytes;
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    /* Keep a modest Low WRAM viewmodel cache reserve on 2 MB maps whose texture bank
+       exceeds Low WRAM so IDLE/FIRE stay simultaneously hot without evicting active textures. */
+    if (viewmodels.unified && !viewmodels.resident_all && texture_cache.slots < patch_bank.patches &&
+        free_bytes <= remaining) {
+        const uint32_t vm_reserve = active_views == 1u ? (48u << 10) : (24u << 10);
+        if (free_bytes > vm_reserve + (32u << 10))
+            free_bytes -= vm_reserve;
+    }
+#endif
     patch_low_bytes = free_bytes < remaining ? free_bytes : remaining;
     if (patch_low_bytes) {
         patch_low_payload = (uint8_t *)(JO_WORK_RAM_LOW + high_water);
@@ -1430,6 +2004,10 @@ static HcStatus cache_remaining_patch_sectors(void)
         MAP_LOAD_CHECK(validate_patch_backing(patch_low_payload, patch_high_bytes, &patch_low_bytes));
         hc_map_render_probe[8] = high_water + patch_low_bytes;
     }
+#ifdef HC_SATURN_CHARGE_AUDIO
+    }
+#endif
+    hc_saturn_patch_cache_set_validated_bytes(&texture_cache, patch_high_bytes + patch_low_bytes);
 #endif
 #ifdef HC_RENDER_PROBE_MATCH_AUDIO
     /* Match/voice PCM now resides in SCSP. The active stream has its own
@@ -1451,6 +2029,34 @@ static HcStatus cache_remaining_patch_sectors(void)
         if (texture_cache.slots == patch_bank.patches)
             MAP_LOAD_CHECK(hc_saturn_patch_cache_prefill(&texture_cache));
     }
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    if (viewmodels.unified && !viewmodels.resident_all) {
+        uintptr_t vm_first = (texture_cache.resident && patch_low_bytes)
+            ? (uintptr_t)patch_low_payload
+            : (JO_WORK_RAM_LOW + ((hc_map_render_probe[8] + 3u) & ~3u));
+#ifdef HC_SATURN_CHARGE_AUDIO
+        if (charge_audio.low_cache_bytes && charge_work.data) {
+            const uintptr_t ch_end = ((uintptr_t)charge_work.data + charge_audio.low_cache_bytes + 3u) & ~(uintptr_t)3u;
+            if (ch_end > vm_first) vm_first = ch_end;
+        }
+#endif
+        const uintptr_t low_end = JO_WORK_RAM_LOW + 0x100000u;
+        if (vm_first < low_end && low_end - vm_first >= (24u << 10)) {
+            hc_saturn_viewmodels_attach_cache(&viewmodels,
+                (HcBuffer){(void *)vm_first, low_end - vm_first, 0u});
+        }
+        /* Warm-preload starting weapon FIRE + IDLE at match boot so even Shot #1 has 0 CD stall. */
+        const HcMatch *wm = &interactive.game.match;
+        for (unsigned eye = 0u; eye < viewmodels.views; ++eye) {
+            const HcMatchActor *wa = &wm->actors[eye];
+            if (!wa->alive || wa->active_weapon >= 2u) continue;
+            const HcWeaponId wid = (HcWeaponId)wa->weapons[wa->active_weapon].id;
+            if ((unsigned)wid >= HC_WEAPONS) continue;
+            (void)hc_saturn_viewmodels_prepare(&viewmodels, eye, wid, HC_FP_FIRE, 0u);
+            (void)hc_saturn_viewmodels_prepare(&viewmodels, eye, wid, HC_FP_IDLE, 0u);
+        }
+    }
+#endif
 #if defined(HC_RENDER_PROBE_STATIC_VIEW) && !defined(HC_RENDER_WORLD_CLIP)
     if (texture_cache.resident && active_views > 1) {
         /* Prefill has retired the disc reader and its low RAM backing. */
@@ -1486,8 +2092,14 @@ static HcStatus cache_remaining_patch_sectors(void)
 }
 
 #ifdef HC_RENDER_PROBE_COMBINED
-static void close_selective_map(void)
+static __attribute__((optimize("Os"), noinline)) void close_selective_map(void)
 {
+    hc_saturn_map_set_spill_cache(&prepared, NULL, 0);
+    if (spill_cache_owned) jo_free(spill_cache_owned);
+    spill_cache_owned = NULL;
+    if (patch_index_owned) jo_free(patch_index_owned);
+    patch_index_owned = NULL;
+    patch_index_owned_bytes = 0;
     hc_saturn_disc_close(&patch_file);
     hc_saturn_runtime_map_close(&streamed_map);
     if (patch_payload && !patch_in_expansion) jo_free((void *)patch_payload);
@@ -1512,6 +2124,9 @@ static void close_selective_map(void)
     deferred_pad_head = 0;
     deferred_pad_frames = 0;
     deferred_sink = false;
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && (defined(HC_RENDER_VIEWMODEL_RESERVE) || defined(HC_RENDER_PROBE_VIEWMODEL_BANDED))
+    preloaded_viewmodel_mask = 0;
+#endif
 }
 #endif
 #endif
@@ -1556,8 +2171,25 @@ volatile uint32_t hc_vent_edges[HC_VIEWS][1+VENT_TRACE_EDGES];
 
 static void observe_match(const HcCapturedPads *pads)
 {
+#ifdef HC_RENDER_PROBE_COMBINED
+    _Static_assert(sizeof(match_layers) >= HC_MATCH_EVENT_CAPACITY * sizeof(HcMatchEvent),
+                   "match_layers must cover observe_match event storage");
+    _Static_assert(__alignof__(MatchLayers) >= __alignof__(HcMatchEvent),
+                   "match_layers alignment must satisfy HcMatchEvent");
+    HcMatchEvent *const storage = (HcMatchEvent *)(void *)&match_layers;
+#else
     static HcMatchEvent storage[HC_MATCH_EVENT_CAPACITY];
+#endif
     HcMatchEvents events = {storage, HC_MATCH_EVENT_CAPACITY, 0};
+#ifdef HC_RENDER_PROBE_MATCH_AUDIO
+    hc_saturn_sfx_set_listener(interactive.game.match.actors[0].position,
+                               interactive.game.match.actors[0].yaw, 0,
+                               interactive.game.session.phase == HC_SESSION_PLAYING &&
+                               interactive.game.match.config.roster.humans == 1 &&
+                               interactive.game.match.actors[0].kind == HC_HUMAN);
+#endif
+    const uint32_t prev_tick = interactive.game.match.tick;
+    const HcSessionPhase prev_phase = interactive.game.session.phase;
     HcStatus status = hc_saturn_match_driver_observe(&interactive,pads,&events);
     if (status != HC_OK) {
 #ifdef HC_RENDER_PROBE_MAP
@@ -1566,15 +2198,47 @@ static void observe_match(const HcCapturedPads *pads)
         stop(status);
     }
     const HcMatch *match = &interactive.game.match;
+    if (prev_tick != 0u && match->tick == prev_tick && events.count == 0u &&
+        interactive.game.session.phase == prev_phase)
+        return;
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+    hc_saturn_shield_fx_observe(&shield_fx, match, &events);
+#endif
+#ifdef HC_RENDER_PROBE_ACTORS
+    hc_saturn_actors_observe_events(&events);
+#endif
+#ifdef HC_RENDER_PROBE_PLAYER_HUD
+    hc_saturn_player_hud_observe(&player_hud, match, &events);
+#endif
+#ifdef HC_SATURN_FEEDBACK_AUDIO
+    (void)hc_saturn_feedback_audio_update(&feedback_audio, match, &events);
+#endif
+#ifdef HC_RENDER_PROBE_MATCH_AUDIO
+    {
+        unsigned veh_viewer = 0u;
+#ifdef HC_MATCH_WARTHOGS
+        if (!hc_match_vehicle_occupant(match, 0u, NULL) &&
+            match->config.roster.humans > 1u &&
+            hc_match_vehicle_occupant(match, 1u, NULL)) {
+            veh_viewer = 1u;
+        }
+#endif
+        hc_saturn_vehicle_audio_tick(&weapon_audio, match, veh_viewer);
+    }
+#endif
 #ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
     hc_saturn_weapon_impacts_record(hc_render_map_index,match->tick,&events);
 #endif
 #ifdef HC_RENDER_PROBE_TRACERS
 #if defined(HC_RENDER_PROBE_TRACER_VISUAL) && !defined(HC_RENDER_PROBE_TRACER_CONTROL)
     if (hc_live_tracers[1] != match->tick) {
+        hc_saturn_tracers_observe(match);
+        /* Rifle trails expire within one simulation tick. A late frame can
+           catch up on input without resurrecting shots from earlier ticks. */
+        tracer_pending = 0;
         for (unsigned i = 0; i < HC_MATCH_PROJECTILES; ++i) {
             const HcMatchProjectile *p = &match->projectiles[i];
-            if (p->trace_segment && p->weapon == HC_ASSAULT_RIFLE && p->owner < HC_ACTORS) {
+            if (p->trace_segment && (p->weapon == HC_ASSAULT_RIFLE || p->weapon == HC_PISTOL) && p->owner < HC_ACTORS) {
                 tracer_paths[p->owner] = (HcSaturnTracerPath){p->trace_start,p->position,p->velocity};
                 tracer_pending |= 1u << p->owner;
             }
@@ -1667,7 +2331,8 @@ static void observe_match(const HcCapturedPads *pads)
         if (event->kind == HC_MATCH_SPAWNED || event->kind == HC_MATCH_WEAPON_SELECTED)
             plasma_pose[event->actor] = HC_FP_IDLE;
         if (event->weapon == HC_PLASMA_PISTOL) {
-            if (event->kind == HC_MATCH_FIRED && event->effect_variant)
+            if (event->kind == HC_MATCH_FIRED && event->effect_variant &&
+                event->vehicle_weapon == HC_VEH_WEP_NONE)
                 plasma_pose[event->actor] = HC_FP_SECONDARY_FIRE;
             if (event->kind == HC_MATCH_WEAPON_OVERHEATED && event->weapon_presented &&
                 plasma_pose[event->actor] != HC_FP_SECONDARY_FIRE)
@@ -1688,16 +2353,35 @@ static void observe_match(const HcCapturedPads *pads)
         if (event->kind == HC_MATCH_FIRED) {
             ++out[5];
 #ifdef HC_RENDER_PROBE_VIEWMODELS
-            fired_weapon[event->actor] = event->weapon;
-            fired_generation[event->actor] = match->actors[event->actor].generation;
+            if (event->vehicle_weapon == HC_VEH_WEP_NONE) {
+                static const uint8_t recoil_dur[HC_WEAPONS] = { 5u, 4u, 8u, 12u, 4u, 4u, 6u, 5u, 9u, 3u };
+                static const uint8_t pose_hold[HC_WEAPONS]  = { 4u, 4u, 7u,  9u, 4u, 4u, 8u, 4u, 8u, 3u };
+                fired_weapon[event->actor] = event->weapon;
+                fired_generation[event->actor] = match->actors[event->actor].generation;
+                VmKinematics *kin = &vm_kin[event->actor];
+                kin->shot_parity ^= 1u;
+                kin->overcharged = (event->weapon == HC_PLASMA_PISTOL && event->effect_variant) ? 1u : 0u;
+                uint8_t dur = event->weapon < HC_WEAPONS ? recoil_dur[event->weapon] : 5u;
+                if (kin->overcharged) dur = 9u;
+                kin->fire_ticks = dur;
+                kin->fire_max = dur;
+                kin->fire_pose_ticks = event->weapon < HC_WEAPONS ? pose_hold[event->weapon] : 4u;
+                kin->last_weapon = event->weapon;
 #ifdef HC_RENDER_PROBE_MUZZLE
-            hc_saturn_muzzle_record(event->actor,event->weapon,match->tick,fired_generation[event->actor]);
+                hc_saturn_muzzle_record(event->actor,event->weapon,match->tick,fired_generation[event->actor]);
 #endif
+            }
 #endif
         }
 #ifdef HC_RENDER_PROBE_VIEWMODELS
         if (event->kind == HC_MATCH_WEAPON_SELECTED || event->kind == HC_MATCH_SPAWNED) {
             fired_weapon[event->actor] = HC_MATCH_NO_SLOT;
+            vm_kin[event->actor].fire_ticks = 0u;
+            vm_kin[event->actor].fire_pose_ticks = 0u;
+            vm_kin[event->actor].overcharged = 0u;
+            vm_kin[event->actor].shell_bump = 0u;
+            vm_kin[event->actor].dx = 0;
+            vm_kin[event->actor].dy = 0;
 #ifdef HC_RENDER_PROBE_MUZZLE
             hc_saturn_muzzle_reset(event->actor);
 #endif
@@ -1726,27 +2410,47 @@ static HcStatus consume_input(void)
 #ifdef HC_RENDER_PROBE_INTERACTIVE
     hc_interactive_match_probe[MATCH_EXPORT_PAD_PEAK] = stats.high_water;
 #endif
+#ifdef HC_RENDER_PROBE_INTERACTIVE
+    const uint32_t start_tick = interactive.game.match.tick;
+    uint32_t last_ticked_vblank = 0u, last_raw_vblank = 0u;
+    bool sim_capped = false;
+#define OBSERVE_PADS_CAPPED(p_ptr) do { \
+    const uint32_t raw_vb = (p_ptr)->engine_vblank; \
+    if (!sim_capped && interactive.field_ready && last_ticked_vblank != 0u && \
+        interactive.game.match.tick - start_tick >= 2u) \
+        sim_capped = true; \
+    if (sim_capped) { \
+        (p_ptr)->engine_vblank = last_ticked_vblank; \
+        last_raw_vblank = raw_vb; \
+    } else { \
+        last_ticked_vblank = raw_vb; \
+    } \
+    observe_match(p_ptr); \
+} while (0)
+#endif
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
     if (deferred_sink) {
         const unsigned count = deferred_input_count();
         for (unsigned i = 0; i < count; ++i) {
             if (!take_deferred_input(&pads)) return HC_INTEGRITY;
-            observe_match(&pads);
+            OBSERVE_PADS_CAPPED(&pads);
         }
+        if (sim_capped && last_raw_vblank > last_ticked_vblank)
+            interactive.first_field += last_raw_vblank - last_ticked_vblank;
         return HC_OK;
     }
     for (unsigned i = deferred_input_count(); i; --i) {
         if (!take_deferred_input(&pads)) return HC_INTEGRITY;
-        observe_match(&pads);
+        OBSERVE_PADS_CAPPED(&pads);
     }
 #endif
     while (consumed < HC_CAPTURE_FRAMES) {
         status = hc_saturn_pad_capture_take(&pads);
         if (status == HC_NOT_READY)
-            return HC_OK;
+            break;
         if (status != HC_OK) return status;
 #ifdef HC_RENDER_PROBE_INTERACTIVE
-        observe_match(&pads);
+        OBSERVE_PADS_CAPPED(&pads);
 #else
         require(hc_diag_input_apply(&input, &pads, &input_frame));
         if (input_frame.actions[0].look_x) {
@@ -1762,6 +2466,11 @@ static HcStatus consume_input(void)
 #endif
         ++consumed;
     }
+#ifdef HC_RENDER_PROBE_INTERACTIVE
+    if (sim_capped && last_raw_vblank > last_ticked_vblank)
+        interactive.first_field += last_raw_vblank - last_ticked_vblank;
+#undef OBSERVE_PADS_CAPPED
+#endif
     return HC_OK;
 }
 
@@ -1773,7 +2482,7 @@ static HcEffectRect effect_clip(const jo_vdp1_window *window)
 }
 
 #ifdef HC_RENDER_PROBE_EFFECTS_LIVE
-static void load_match_data(HcSaturnRuntimeMap *out)
+static __attribute__((optimize("Os"), noinline)) void load_match_data(HcSaturnRuntimeMap *out)
 {
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
     *out = streamed_map;
@@ -1875,7 +2584,7 @@ static void step_replay_throw(HcGrenadeVfx *visual)
 static void run_grenade_replay(void)
 {
     static HcSweepInterval intervals[256];
-    static HcSweepScratch scratch = {intervals, 256, 32768};
+    static HcSweepScratch scratch = {.intervals=intervals,.interval_capacity=256,.visit_limit=32768};
     static HcSaturnRuntimeMap gameplay_map;
     load_match_data(&gameplay_map);
     replay_config = (HcMatchConfig){
@@ -1904,14 +2613,21 @@ static void run_grenade_replay(void)
 }
 #else
 #ifdef HC_RENDER_PROBE_MATCH_AUDIO
-static HcStatus open_match_audio(const HcSaturnRuntimeMap *map, const HcMatchConfig *config,
+static __attribute__((optimize("Os"), noinline)) HcStatus open_match_audio(const HcSaturnRuntimeMap *map, const HcMatchConfig *config,
                                  uint16_t weapons)
 {
     HcSaturnDiscFile file = {0};
     HcGameSfxMap sound_map;
-    const bool expanded = (weapons & (1u << HC_SHOTGUN)) != 0;
-    const uint32_t voice_begin = expanded ? HC_SATURN_EXPANDED_VOICE_PCM_BEGIN : HC_SATURN_PORTAL_PCM_BEGIN;
-    HcStatus status = hc_saturn_disc_open(&file,"MATCHSFX.HCA");
+    HcSaturnMatchSfxLayout layout;
+    const bool streamed_voice =
+#ifdef HC_SATURN_MATCH_VOICE_STREAM
+        true;
+#else
+        false;
+#endif
+    HcStatus status = hc_saturn_match_sfx_plan(weapons, config->plasma_preview != 0, streamed_voice, &layout);
+    if (status == HC_OK)
+        status = hc_saturn_disc_open(&file,"MATCHSFX.HCA");
     if (status == HC_OK)
         status = hc_saturn_sfx_read_map(&file,map->bank.map_index,
             (HcBuffer){sound_work.data,MATCH_SOUND_MAP_BYTES,0},&sound_map);
@@ -1921,49 +2637,66 @@ static HcStatus open_match_audio(const HcSaturnRuntimeMap *map, const HcMatchCon
     if (status == HC_OK) {
         const HcSaturnSfxPlayer source = {.map = &sound_map,.read = hc_saturn_sfx_disc_read,.context = &file,
             .scratch = (uint8_t *)sound_work.data+MATCH_SOUND_MAP_BYTES,.scratch_bytes = MATCH_SOUND_CLIP_BYTES,
-            .sound_offset = HC_SATURN_GAME_PCM_BEGIN};
+            .sound_offset = layout.weapon_begin};
         const HcGrenadePhysics *physics = config->rules->grenade_physics;
         const uint64_t material_mask = hc_collision_materials_mask(&map->contact_materials) |
             (UINT64_C(1) << physics->body_material) | (UINT64_C(1) << physics->shield_material);
-        status = hc_saturn_weapon_audio_prepare(&weapon_audio,&source,weapons);
+        status = hc_saturn_weapon_audio_prepare_range(&weapon_audio,&source,weapons,
+                                                      layout.weapon_begin,layout.weapon_end);
 #ifdef HC_RENDER_PROBE_SHOTGUN
         hc_live_match_audio[11] = status;
         hc_live_match_audio[12] = weapon_audio.resident_bytes;
 #endif
         if (status == HC_OK) {
-            uint32_t grenade_begin = HC_SATURN_GAME_PCM_BEGIN + weapon_audio.resident_bytes;
+            uint32_t cursor = layout.weapon_begin + weapon_audio.resident_bytes;
+            const uint32_t grenade_end = layout.feedback_begin ? layout.feedback_begin : layout.voice_begin;
 #ifdef HC_SATURN_CHARGE_AUDIO
-            uint32_t charge_begin = grenade_begin;
-            grenade_begin += HC_CHARGE_RESIDENT_BYTES;
+            if (config->plasma_preview) {
+                HcBuffer *cartridge = NULL;
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+                if (open_map_expansion()) cartridge = &map_expansion;
 #endif
-            if (grenade_begin < HC_SATURN_MATCH_GRENADE_PCM_BEGIN) grenade_begin = HC_SATURN_MATCH_GRENADE_PCM_BEGIN;
+                const uint32_t charge_end = (grenade_end - layout.grenade_reserve) & ~UINT32_C(31);
+                status = hc_saturn_charge_audio_open_range(&charge_audio,&source,&weapon_audio,
+                                                           cursor,cursor,charge_end,charge_work,cartridge);
+                if (status == HC_OK) cursor += charge_audio.resident_bytes;
+                if (status == HC_OK && charge_audio.low_cache_bytes) {
+                    uint32_t used = (uintptr_t)charge_work.data-JO_WORK_RAM_LOW+charge_audio.low_cache_bytes;
+                    if (used > hc_map_render_probe[8]) hc_map_render_probe[8] = used;
+                }
+            }
+#endif
             if (status == HC_OK)
-                status = hc_saturn_grenade_audio_prepare_range(&grenade_audio,&source,material_mask,grenade_begin,voice_begin);
+                status = hc_saturn_grenade_audio_prepare_shared(&grenade_audio,&source,&weapon_audio,
+                                                                material_mask,cursor,grenade_end);
 #ifdef HC_RENDER_PROBE_SHOTGUN
             hc_live_match_audio[13] = status;
-#endif
-#ifdef HC_SATURN_CHARGE_AUDIO
-            if (status == HC_OK) status = hc_saturn_charge_audio_open(&charge_audio,&source,&weapon_audio,charge_begin,charge_work);
-            if (status == HC_OK && charge_audio.low_cache_bytes) {
-                uint32_t used = (uintptr_t)charge_work.data-JO_WORK_RAM_LOW+charge_audio.low_cache_bytes;
-                if (used > hc_map_render_probe[8]) hc_map_render_probe[8] = used;
-            }
 #endif
         }
     }
     hc_saturn_disc_close(&file);
+#ifdef HC_SATURN_FEEDBACK_AUDIO
+    if (status == HC_OK && layout.feedback_end > layout.feedback_begin) {
+        HcStatus fb_status = hc_saturn_feedback_audio_prepare(&feedback_audio, map->bank.map_index,
+                                                              sound_work, layout.feedback_begin, layout.feedback_end);
+        if (fb_status != HC_OK && fb_status != HC_MISSING_SOURCE) status = fb_status;
+    }
+#endif
 #ifdef HC_SATURN_MATCH_VOICE
     if (status == HC_OK) {
 #ifdef HC_SATURN_MATCH_VOICE_STREAM
         status = hc_saturn_match_voice_open_stream(&voice_audio,map->bank.map_index,sound_work,announcer_work,
-                                                    voice_begin,HC_SATURN_THERMAL_PCM_BEGIN);
+                                                    layout.voice_begin,layout.voice_end);
 #else
-        const uint32_t voice_end = expanded ? HC_SATURN_PCM_END : HC_SATURN_MENU_PCM_BEGIN;
-        status = hc_saturn_match_voice_open_range(&voice_audio,map->bank.map_index,sound_work,voice_begin,voice_end);
+        status = hc_saturn_match_voice_open_range(&voice_audio,map->bank.map_index,sound_work,
+                                                  layout.voice_begin,layout.voice_end);
 #endif
     }
 #endif
     if (status != HC_OK) {
+#ifdef HC_SATURN_FEEDBACK_AUDIO
+        hc_saturn_feedback_audio_stop(&feedback_audio);
+#endif
 #ifdef HC_SATURN_CHARGE_AUDIO
         hc_saturn_charge_audio_close(&charge_audio);
 #endif
@@ -1977,7 +2710,7 @@ static HcStatus open_match_audio(const HcSaturnRuntimeMap *map, const HcMatchCon
     interactive.game.voice_audio = &voice_audio;
 #endif
 #ifdef HC_SATURN_CHARGE_AUDIO
-    interactive.game.charge_audio = &charge_audio;
+    interactive.game.charge_audio = config->plasma_preview ? &charge_audio : NULL;
 #endif
     hc_live_match_audio[0] = UINT32_C(0x48434d41);
     hc_live_match_audio[1] = weapon_audio.resident_bytes;
@@ -2007,21 +2740,30 @@ static void record_vent_pulses(void *context, const HcMatch *match, const HcVent
 }
 #endif
 
-static HcStatus open_interactive_match(void)
+static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match(void)
 {
     static HcSaturnRuntimeMap gameplay_map;
-    static HcSweepInterval intervals[256];
-    static HcSweepScratch scratch = {intervals, 256, 32768};
+    static HcSweepInterval intervals[96];
+    static HcSweepScratch scratch = {.intervals=intervals,.interval_capacity=96,.visit_limit=32768};
+    static HcSweepPlaneLength plane_lengths[32];
     hc_render_boot_stage = 9;
     load_match_data(&gameplay_map);
+    HcStatus status = hc_collision_sweep_cache_lengths(&scratch,&gameplay_map.collision,plane_lengths,
+        sizeof(plane_lengths)/sizeof(*plane_lengths));
+    if (status != HC_OK) return status;
 #ifdef HC_RENDER_PROBE_COMBINED
     hc_render_boot_stage = 10;
     interactive.field_ready = 0;
     const HcMatchOptions *options = &interactive.game.session.launch.options;
-    const uint16_t practice_weapons = (1u << HC_ASSAULT_RIFLE) | (1u << HC_PISTOL);
-    interactive.game.test_weapon_mask = options->roster.humans == 1 && options->radial_solo_diagnostic &&
-        (options->gun1 == HC_ASSAULT_RIFLE || options->gun1 == HC_PISTOL) ? practice_weapons : 0;
-    HcStatus status = hc_saturn_match_driver_load(&interactive, &gameplay_map, hc_gameplay_rules, &scratch,
+#if defined(HC_RENDER_PROBE_SELECTIVE_MAP) && defined(HC_RENDER_PROBE_VIEWMODELS) && (defined(HC_RENDER_VIEWMODEL_RESERVE) || defined(HC_RENDER_PROBE_VIEWMODEL_BANDED))
+    interactive.game.test_weapon_mask = preloaded_viewmodel_mask;
+#else
+    interactive.game.test_weapon_mask = combined_cycle_weapons(options);
+#endif
+#ifdef HC_RENDER_PROBE_PLASMA
+    interactive.game.plasma_preview = plasma_loadout();
+#endif
+    status = hc_saturn_match_driver_load(&interactive, &gameplay_map, hc_gameplay_rules, &scratch,
                 effect_lifetimes, interactive.game.session.launch.generation, 0, 0);
     if (status != HC_OK) return status;
 #else
@@ -2053,7 +2795,7 @@ static HcStatus open_interactive_match(void)
 #ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
     hc_saturn_weapon_impacts_reset();
 #endif
-#if defined(HC_RENDER_PROBE_ACTORS) || defined(HC_RENDER_PROBE_VIEWMODELS) || defined(HC_RENDER_PROBE_RETICLES) || defined(HC_RENDER_PROBE_RIFLE_DISPLAY) || defined(HC_RENDER_PROBE_PLAYER_HUD)
+#if defined(HC_RENDER_PROBE_ACTORS) || defined(HC_RENDER_PROBE_VIEWMODELS) || defined(HC_RENDER_PROBE_RETICLES) || defined(HC_RENDER_PROBE_RIFLE_DISPLAY) || defined(HC_RENDER_PROBE_PLAYER_HUD) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PROJ_FX) || defined(HC_RENDER_PROBE_SHIELD_FX)
     const HcEdition edition = (HcEdition)gameplay_map.bank.edition;
 #endif
     for (unsigned i = 0; i < HC_GRENADES; ++i)
@@ -2062,23 +2804,155 @@ static HcStatus open_interactive_match(void)
     interactive.game.vent_periods = hc_vent_periods;
     interactive.game.vent_emit = record_vent_pulses;
 #endif
-#ifdef HC_RENDER_PROBE_ACTORS
+#if defined(HC_RENDER_PROBE_ACTORS) || defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PROJ_FX) || defined(HC_RENDER_PROBE_SHIELD_FX)
+#ifdef HC_RENDER_PROBE_COMBINED
+    _Static_assert(sizeof(match_layers) >= 3u * 1024u * sizeof(uint32_t),
+                   "match_layers must cover open_interactive_match scratch");
+    uint32_t *const actor_scratch = (uint32_t *)(void *)&match_layers;
+    const size_t actor_scratch_bytes = 3u * 1024u * sizeof(uint32_t);
+#else
     static uint32_t actor_scratch[3*1024];
+    const size_t actor_scratch_bytes = sizeof(actor_scratch);
+#endif
+#endif
+#ifdef HC_RENDER_PROBE_ACTORS
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
     if (interactive.game.match.config.mode == HC_GAME_CTF) {
         HcStatus flag_status = hc_saturn_ctf_flags_open(&ctf_flags,edition,
-            (HcBuffer){actor_scratch,sizeof(actor_scratch),0});
+            (HcBuffer){actor_scratch,actor_scratch_bytes,0});
         if (flag_status != HC_OK) return flag_status;
         for (unsigned i = 0; i < 2+HC_VIEWS; ++i) hc_ctf_flag_probe[i] = 0;
         for (unsigned i = 0; i < HC_CTF_TEAMS; ++i)
             hc_ctf_flag_probe[i] = ctf_flags.sprites[i].address;
     }
 #endif
-    HcStatus actor_status = hc_saturn_actors_open(&actors,edition,&interactive.game.session,&interactive.game.match,
-                                 (HcBuffer){actor_scratch,sizeof(actor_scratch),0});
-    if (actor_status != HC_OK) return actor_status;
+    bool open_actors = (interactive.game.match.config.roster.humans + interactive.game.match.config.roster.bots >= 2u);
+#ifdef HC_RENDER_PROBE_VEHICLES
+    if (!open_actors) {
+        size_t vb = 0u;
+        unsigned vs = 0u;
+        hc_saturn_vehicle_budget(gameplay_map.bank.map_index, interactive.game.match.config.mode, &vb, &vs);
+        if (vs > 0u) open_actors = true;
+    }
+#endif
+    if (open_actors) {
+        HcStatus actor_status = hc_saturn_actors_open(&actors,edition,&interactive.game.session,&interactive.game.match,
+                                     (HcBuffer){actor_scratch,actor_scratch_bytes,0});
+        if (actor_status != HC_OK) return actor_status;
+    } else {
+        memset(&actors, 0, sizeof(actors));
+    }
     hc_actor_layer_probe[0] = actors.address[0];
     hc_actor_layer_probe[1] = actors.address[1];
+#ifdef HC_RENDER_PROBE_VEHICLES
+#if defined(HC_RENDER_PROBE_VEHICLE_HYBRID) && !defined(HC_RENDER_PROBE_VEHICLE_HYBRID_DISC)
+    HcStatus hybrid_status = hc_saturn_vehicles_set_hybrid_bank(&hc_vehicle_hybrid_bank);
+    if (hybrid_status != HC_OK) return hybrid_status;
+#endif
+    hc_saturn_vehicles_set_command_budget(PROBE_COMMAND_CAPACITY);
+    HcStatus vehicle_status = hc_saturn_vehicles_open(gameplay_map.bank.map_index,edition,
+        &interactive.game.match,(HcBuffer){actor_scratch,actor_scratch_bytes,0});
+    if (vehicle_status != HC_OK) return vehicle_status;
+#ifdef HC_RENDER_PROBE_VEHICLE_HYBRID_DISC
+    vehicle_hybrid_geom = (HcBuffer){0};
+    {
+        if (!skip_hybrid_vehicles && !vehicle_hybrid_geom_bytes) {
+            size_t hv_bytes = 0u, hv_geom = 0u;
+            unsigned hv_sprites = 0u;
+            if (hc_saturn_vehicles_budget_hybrid_disc(gameplay_map.bank.map_index,
+                    interactive.game.match.config.mode,
+                    (HcBuffer){actor_scratch, actor_scratch_bytes, 0},
+                    &hv_bytes, &hv_sprites, &hv_geom) == HC_OK) {
+                vehicle_hybrid_geom_bytes = hv_geom;
+            }
+        }
+        if (vehicle_hybrid_geom_bytes) {
+            const uintptr_t low_end = JO_WORK_RAM_LOW + 0x100000u;
+            uintptr_t low_cur = (JO_WORK_RAM_LOW + hc_map_render_probe[8] + 3u) & ~(uintptr_t)3u;
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+            if (open_map_expansion()) {
+                const size_t exp_start = (map_expansion.used + 3u) & ~(size_t)3u;
+                if (exp_start <= map_expansion.capacity &&
+                    vehicle_hybrid_geom_bytes <= map_expansion.capacity - exp_start) {
+                    vehicle_hybrid_geom = (HcBuffer){(uint8_t *)map_expansion.data + exp_start,
+                                                     vehicle_hybrid_geom_bytes, 0u};
+                    map_expansion.used = exp_start + vehicle_hybrid_geom_bytes;
+                }
+            }
+#endif
+            if (!vehicle_hybrid_geom.data && low_cur < low_end &&
+                vehicle_hybrid_geom_bytes <= low_end - low_cur) {
+                vehicle_hybrid_geom = (HcBuffer){(void *)low_cur, vehicle_hybrid_geom_bytes, 0u};
+                low_cur = (low_cur + vehicle_hybrid_geom_bytes + 3u) & ~(uintptr_t)3u;
+                hc_map_render_probe[8] = (uint32_t)(low_cur - JO_WORK_RAM_LOW);
+#ifdef HC_SATURN_CHARGE_AUDIO
+                if (charge_work.data && (uintptr_t)charge_work.data < low_cur)
+                    charge_work = (HcBuffer){(void *)low_cur, low_end > low_cur ? low_end - low_cur : 0u, 0u};
+#endif
+            }
+            if (vehicle_hybrid_geom.data) {
+                HcBuffer hybrid_scratch = (low_cur < low_end && (low_end - low_cur) >= actor_scratch_bytes)
+                    ? (HcBuffer){(void *)low_cur, low_end - low_cur, 0u}
+                    : (HcBuffer){actor_scratch, actor_scratch_bytes, 0u};
+                HcStatus hd_status = hc_saturn_vehicles_open_hybrid_disc(
+                    gameplay_map.bank.map_index, interactive.game.match.config.mode,
+                    vehicle_hybrid_geom, hybrid_scratch);
+                if (hd_status != HC_OK && hd_status != HC_MISSING_SOURCE && hd_status != HC_CAPACITY)
+                    return hd_status;
+            }
+        }
+    }
+#endif
+#endif
+#endif
+#ifdef HC_RENDER_PROBE_TELEPORTERS
+    {
+        HcStatus tp_status = hc_saturn_teleporters_open_disc(&teleporter_layer, edition,
+            (HcBuffer){actor_scratch, actor_scratch_bytes, 0});
+        if (tp_status == HC_OK) {
+            hc_saturn_teleporters_set_limits(&teleporter_layer, active_views > 1u ? 8u : 12u,
+                HC_SATURN_TELEPORTER_DEFAULT_MAX_DIST_Q16, PROBE_COMMAND_CAPACITY);
+            tp_status = hc_saturn_teleporters_bind_map(&teleporter_layer,
+                interactive.game.match.config.teleporters, interactive.game.match.config.teleporter_count);
+            if (tp_status != HC_OK) return tp_status;
+        } else if (tp_status != HC_MISSING_SOURCE) {
+            return tp_status;
+        }
+    }
+#endif
+#ifdef HC_RENDER_PROBE_SKYBOX
+    {
+        HcStatus sky_status = hc_saturn_skybox_open(gameplay_map.bank.map_index,
+            (HcBuffer){actor_scratch, actor_scratch_bytes, 0});
+        if (sky_status != HC_OK && sky_status != HC_MISSING_SOURCE) return sky_status;
+    }
+#endif
+#ifdef HC_RENDER_PROBE_PROJ_FX
+    {
+        HcStatus pf_status = hc_saturn_projectiles_open_disc(&proj_layer, edition,
+            (HcBuffer){actor_scratch, actor_scratch_bytes, 0});
+        if (pf_status == HC_OK) {
+            hc_saturn_projectiles_set_limits(&proj_layer, HC_SATURN_PROJ_DEFAULT_PER_VIEW,
+                active_views > 1u ? 8u : 12u, PROBE_COMMAND_CAPACITY);
+        } else if (pf_status != HC_MISSING_SOURCE) {
+            return pf_status;
+        }
+    }
+#endif
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+    {
+        HcStatus sf_status = hc_saturn_shield_fx_open_disc(&shield_fx, edition,
+            (HcBuffer){actor_scratch, actor_scratch_bytes, 0});
+        if (sf_status == HC_OK) {
+            hc_saturn_shield_fx_set_command_budget(&shield_fx, PROBE_COMMAND_CAPACITY);
+        } else if (sf_status != HC_MISSING_SOURCE) {
+            return sf_status;
+        }
+        hc_saturn_shield_fx_reset(&shield_fx);
+    }
+#endif
+#ifdef HC_RENDER_PROBE_COMBINED
+    memset(&match_layers, 0, sizeof(match_layers));
 #endif
 #if defined(HC_RENDER_PROBE_VIEWMODELS) || defined(HC_RENDER_PROBE_MATCH_AUDIO)
     const HcMatchConfig *config = &interactive.game.match.config;
@@ -2087,23 +2961,114 @@ static HcStatus open_interactive_match(void)
 #ifdef HC_RENDER_PROBE_COMBINED
     weapons |= config->test_weapon_mask;
 #endif
+    uint16_t vm_weapons = weapons;
+#if defined(HC_RENDER_PROBE_SELECTIVE_MAP) && defined(HC_RENDER_PROBE_VIEWMODELS) && (defined(HC_RENDER_VIEWMODEL_RESERVE) || defined(HC_RENDER_PROBE_VIEWMODEL_BANDED))
+    vm_weapons |= preloaded_viewmodel_mask;
+#endif
+#endif
+#if defined(HC_RENDER_PROBE_MATCH_AUDIO) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    /* Open match SFX first so transient sound_work completes before rifle/viewmodels/HUD. */
+    {
+        const uint16_t all_weapons = (uint16_t)((1u << HC_WEAPONS) - 1u);
+        HcStatus audio_status = open_match_audio(&gameplay_map, config, all_weapons);
+        if (audio_status == HC_MISSING_SOURCE) {
+            const uint16_t ed_weapons = (uint16_t)(((1u << HC_FUEL_ROD) - 1u) | vm_weapons);
+            if (ed_weapons != all_weapons)
+                audio_status = open_match_audio(&gameplay_map, config, ed_weapons);
+        }
+        if ((audio_status == HC_CAPACITY || audio_status == HC_MISSING_SOURCE) && vm_weapons != all_weapons)
+            audio_status = open_match_audio(&gameplay_map, config, vm_weapons);
+        if (audio_status == HC_CAPACITY && vm_weapons != weapons)
+            audio_status = open_match_audio(&gameplay_map, config, weapons);
+        if (audio_status != HC_OK) return audio_status;
+    }
+#endif
+#if defined(HC_RENDER_PROBE_RIFLE_DISPLAY) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    /* Open compact AR display before viewmodels/HUD so its transient RIFLE.HUD read
+       safely reuses the unloaded Low WRAM between rifle_work.end and announcer/charge/vehicle_geom. */
+    {
+#ifdef HC_RENDER_PROBE_RIFLE_COMPACT
+        const uintptr_t rifle_tmp = ((uintptr_t)rifle_work.data + rifle_work.capacity + 3u) & ~(uintptr_t)3u;
+        uintptr_t rifle_lim = JO_WORK_RAM_LOW + 0x100000u;
+#ifdef HC_SATURN_MATCH_VOICE_STREAM
+        if (announcer_work.data && (uintptr_t)announcer_work.data < rifle_lim)
+            rifle_lim = (uintptr_t)announcer_work.data;
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLE_HYBRID_DISC
+        if (vehicle_hybrid_geom.data && (uintptr_t)vehicle_hybrid_geom.data < rifle_lim)
+            rifle_lim = (uintptr_t)vehicle_hybrid_geom.data;
+#endif
+#ifdef HC_SATURN_CHARGE_AUDIO
+        if (charge_audio.low_cache_bytes && charge_work.data && (uintptr_t)charge_work.data < rifle_lim)
+            rifle_lim = (uintptr_t)charge_work.data;
+#endif
+        if (rifle_tmp >= rifle_lim) return HC_CAPACITY;
+        rifle_boot_scratch = (HcBuffer){(void *)rifle_tmp, rifle_lim - rifle_tmp, 0u};
+        HcStatus rifle_status = hc_saturn_rifle_display_open_compact(&rifle_display, edition, active_views,
+                                             gameplay_map.bank.map_index, rifle_work, rifle_boot_scratch);
+#else
+        HcStatus rifle_status = hc_saturn_rifle_display_open(&rifle_display, edition, active_views,
+                                             gameplay_map.bank.map_index, rifle_work);
+#endif
+        if (rifle_status != HC_OK) return rifle_status;
+    }
 #endif
 #ifdef HC_RENDER_PROBE_VIEWMODELS
     const unsigned int free_before = jo_sprite_free_memory();
-    HcStatus viewmodel_status = hc_saturn_viewmodels_open(&viewmodels,edition,active_views,weapons,
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    HcBuffer *vm_expansion = NULL;
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+    if (open_map_expansion()) vm_expansion = &map_expansion;
+#endif
+    HcStatus viewmodel_status = hc_saturn_viewmodels_open_banded(
+        &viewmodels, edition, active_views, viewmodel_index, viewmodel_scratch, vm_expansion, NULL);
+    if (viewmodel_status != HC_OK) return viewmodel_status;
+    memset(vm_kin, 0, sizeof(vm_kin));
+    for (unsigned i = 0; i < HC_VIEWS; ++i) {
+        prepared_pose[i] = HC_FP_IDLE;
+        prepared_subframe[i] = 0u;
+#ifdef HC_RENDER_PROBE_PLASMA
+        plasma_pose[i] = HC_FP_IDLE;
+        plasma_scene_pose[i] = HC_FP_IDLE;
+#endif
+    }
+#else
+    HcStatus viewmodel_status = hc_saturn_viewmodels_open(&viewmodels,edition,active_views,vm_weapons,
                                      viewmodel_index,viewmodel_scratch);
     if (viewmodel_status != HC_OK) return viewmodel_status;
+    memset(vm_kin, 0, sizeof(vm_kin));
 #ifdef HC_RENDER_PROBE_PLASMA
-    require(hc_saturn_viewmodels_preload_plasma(&viewmodels,edition,viewmodel_index,viewmodel_scratch));
+    if ((vm_weapons & (1u << HC_PLASMA_PISTOL)) && plasma_loadout()) {
+        viewmodel_status = hc_saturn_viewmodels_preload_plasma(&viewmodels,edition,viewmodel_index,viewmodel_scratch);
+        if (viewmodel_status != HC_OK) return viewmodel_status;
+        for (unsigned i = 0; i < HC_VIEWS; ++i) plasma_pose[i] = HC_FP_IDLE;
+    }
+#endif
 #endif
     hc_live_viewmodels[0] = free_before - jo_sprite_free_memory();
 #endif
     hc_render_boot_stage = 12;
-#ifdef HC_RENDER_PROBE_MATCH_AUDIO
-    HcStatus audio_status = open_match_audio(&gameplay_map,config,weapons);
+#if defined(HC_RENDER_PROBE_MATCH_AUDIO) && !defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    const uint16_t all_weapons = (uint16_t)((1u << HC_WEAPONS) - 1u);
+    HcStatus audio_status = open_match_audio(&gameplay_map, config, all_weapons);
+    if (audio_status == HC_MISSING_SOURCE) {
+        const uint16_t ed_weapons = (uint16_t)(((1u << HC_FUEL_ROD) - 1u) | vm_weapons);
+        if (ed_weapons != all_weapons)
+            audio_status = open_match_audio(&gameplay_map, config, ed_weapons);
+    }
+    if ((audio_status == HC_CAPACITY || audio_status == HC_MISSING_SOURCE) && vm_weapons != all_weapons)
+        audio_status = open_match_audio(&gameplay_map, config, vm_weapons);
+    if (audio_status == HC_CAPACITY && vm_weapons != weapons)
+        audio_status = open_match_audio(&gameplay_map, config, weapons);
     if (audio_status != HC_OK) return audio_status;
 #endif
     hc_render_boot_stage = 13;
+#ifdef HC_SATURN_PLASMA_METER_DISC
+    if (plasma_meter_needed()) {
+        HcStatus meter_status = hc_saturn_plasma_meter_open(edition,active_views,plasma_meter_work);
+        if (meter_status != HC_OK) return meter_status;
+    }
+#endif
 #ifdef HC_RENDER_PROBE_RETICLES
     /* The earlier audio and viewmodel reads have released this Work RAM. */
     HcStatus reticle_status = hc_saturn_reticles_open(&reticles,edition,active_views,reticle_work);
@@ -2113,12 +3078,20 @@ static HcStatus open_interactive_match(void)
     HcStatus ammo_status = hc_saturn_ammo_hud_open(&ammo_hud,edition,active_views,ammo_work);
     if (ammo_status != HC_OK) return ammo_status;
 #endif
-#ifdef HC_RENDER_PROBE_RIFLE_DISPLAY
+#if defined(HC_RENDER_PROBE_RIFLE_DISPLAY) && !defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
 #ifdef HC_RENDER_PROBE_RIFLE_COMPACT
+    {
+        const uintptr_t low_end = JO_WORK_RAM_LOW + 0x100000u;
+        uintptr_t rifle_base = (JO_WORK_RAM_LOW + hc_map_render_probe[8] + 3u) & ~(uintptr_t)3u;
 #ifdef HC_SATURN_CHARGE_AUDIO
-    if (charge_audio.low_cache_bytes && (uintptr_t)rifle_boot_scratch.data <
-        (uintptr_t)charge_work.data + charge_audio.low_cache_bytes) return HC_CAPACITY;
+        if (charge_audio.low_cache_bytes && charge_work.data) {
+            const uintptr_t ch_end = ((uintptr_t)charge_work.data + charge_audio.low_cache_bytes + 3u) & ~(uintptr_t)3u;
+            if (ch_end > rifle_base) rifle_base = ch_end;
+        }
 #endif
+        if (rifle_base >= low_end) return HC_CAPACITY;
+        rifle_boot_scratch = (HcBuffer){(void *)rifle_base, low_end - rifle_base, 0u};
+    }
     HcStatus rifle_status = hc_saturn_rifle_display_open_compact(&rifle_display,edition,active_views,
                                          gameplay_map.bank.map_index,rifle_work,rifle_boot_scratch);
 #else
@@ -2130,6 +3103,10 @@ static HcStatus open_interactive_match(void)
 #ifdef HC_RENDER_PROBE_PLAYER_HUD
     HcStatus player_hud_status = hc_saturn_player_hud_open(&player_hud, edition, active_views, player_hud_work);
     if (player_hud_status != HC_OK) return player_hud_status;
+#ifdef HC_RENDER_PROBE_FP_ARM_MASK
+    if (hc_saturn_fp_arm_mask_open(&fp_arm_mask, edition, fp_arm_mask_work) == HC_OK)
+        hc_saturn_player_hud_bind_fp_arm_mask(&player_hud, &fp_arm_mask);
+#endif
 #endif
 #ifdef HC_RENDER_PROBE_TRACERS
     memset((void *)hc_live_tracers,0,sizeof(hc_live_tracers));
@@ -2138,11 +3115,12 @@ static HcStatus open_interactive_match(void)
     memset((void *)hc_live_tracer_stage,0,sizeof(hc_live_tracer_stage));
 #ifndef HC_RENDER_PROBE_TRACER_CONTROL
     tracer_pending = 0;
+    hc_saturn_tracers_reset();
 #endif
 #endif
 #endif
 #if defined(HC_RENDER_PROBE_MUZZLE) && !defined(HC_RENDER_PROBE_MAP)
-    HcStatus muzzle_status = hc_saturn_muzzle_open(active_views);
+    HcStatus muzzle_status = hc_saturn_muzzle_open(active_views,(HcEdition)gameplay_map.bank.edition,weapons,NULL);
     if (muzzle_status != HC_OK) return muzzle_status;
 #endif
 #ifdef HC_RENDER_PROBE_VENT_SPANS
@@ -2287,8 +3265,11 @@ static HcStatus paint_live_effect(void *context, const jo_vdp1_window *window)
 {
     const LivePaint *paint = context;
     HcEffectBlendStats stats;
-    HcStatus status = hc_effect_blit((void *)JO_VDP1_FB, 512, 256, effect_clip(window),
-                                    paint->rect, paint->frame, &stats);
+    HcStatus status = paint->frame->blend == HC_EFFECT_ADD
+        ? hc_effect_blit_add_faded((void *)JO_VDP1_FB, 512, 256, effect_clip(window),
+                                   paint->rect, paint->frame, 255, &stats)
+        : hc_effect_blit((void *)JO_VDP1_FB, 512, 256, effect_clip(window),
+                         paint->rect, paint->frame, &stats);
     unsigned int at = 8 + 2*(paint->type*HC_VIEWS + paint->view);
     if (status == HC_OK && stats.changed > hc_live_effect_probe[at]) hc_live_effect_probe[at] = stats.changed;
 #ifdef HC_RENDER_PROBE_INTERACTIVE
@@ -2313,7 +3294,7 @@ static void stage_live_layer(unsigned int view, unsigned int slot, unsigned int 
     int key = (int)depth + __jo_vdp1_depth_bias;
     depth = key < 0 ? 0 : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key;
     hc_live_effect_probe[9 + 2*(grenade*HC_VIEWS + view)] = depth;
-    require(hc_saturn_scene_paint(paint_live_effect, paint, depth));
+    require_or_capacity(hc_saturn_scene_paint(paint_live_effect, paint, depth));
 }
 
 static void stage_live_effect(unsigned int view)
@@ -2388,6 +3369,7 @@ static void prepare_effects(void)
 }
 #endif
 
+#ifndef HC_RENDER_PROBE_COMBINED
 static HcStatus paint_order_test(void *context, const jo_vdp1_window *window)
 {
     static const uint8_t pixel[] = {248, 0, 0, 255};
@@ -2424,8 +3406,99 @@ static void stage_paint_order(int top)
     require(hc_saturn_scene_paint(check_paint_order, NULL, 0));
 }
 #endif
+#endif
 
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+static void prepare_dynamic_viewmodels(void)
+{
+    if (!viewmodels.views || interactive.game.session.phase == HC_SESSION_MENU) return;
+    const HcMatch *match = &interactive.game.match;
+    for (unsigned int view = 0; view < viewmodels.views; ++view) {
+        const HcMatchActor *actor = &match->actors[view];
+        prepared_pose[view] = HC_FP_IDLE;
+        prepared_subframe[view] = 0u;
+        if (!actor->alive) continue;
+#ifdef HC_MATCH_WARTHOGS
+        {
+            HcVehicleSeat vm_seat = HC_VSEAT_NONE;
+            if (hc_match_vehicle_occupant(match, view, &vm_seat) && vm_seat != HC_VSEAT_PASSENGER)
+                continue;
+        }
+#endif
+        const HcMatchWeapon *weapon = &actor->weapons[actor->active_weapon];
+        if (weapon->id >= HC_WEAPONS) continue;
+        if (hc_saturn_viewmodel_hidden_for_zoom((HcWeaponId)weapon->id, actor->zoom_level)) continue;
+        const HcMatchWeaponRules *wrule = match->config.rules ? &match->config.rules->weapons[weapon->id] : NULL;
+        bool firing = (fired_weapon[view] == weapon->id ||
+                       (vm_kin[view].fire_pose_ticks > 0u && vm_kin[view].last_weapon == weapon->id)) &&
+                      fired_generation[view] == actor->generation;
+#ifdef HC_RENDER_PROBE_MUZZLE
+        if (!firing && hc_saturn_muzzle_firing(view, weapon->id, match->tick, actor->generation))
+            firing = true;
+#endif
+        HcFpPose pose = HC_FP_IDLE;
+        uint8_t sf = 0u;
+        if (actor->melee_wait > 0u) {
+            pose = HC_FP_MELEE;
+            const unsigned mticks = (wrule && wrule->melee_ticks) ? wrule->melee_ticks : 20u;
+            const unsigned mkey = (wrule && wrule->melee_key && wrule->melee_key < mticks) ? wrule->melee_key : 5u;
+            sf = hc_saturn_viewmodel_melee_subframe(actor->melee_wait, mticks, mkey);
+        } else if (weapon->id == HC_ROCKET_LAUNCHER && vm_kin[view].fire_pose_ticks > 4u &&
+                   vm_kin[view].last_weapon == HC_ROCKET_LAUNCHER && fired_generation[view] == actor->generation) {
+            pose = HC_FP_FIRE;
+        } else if (weapon->reload_phase == HC_RELOAD_ENTER) {
+            pose = HC_FP_RELOAD_ENTER;
+        } else if (weapon->reload_phase == HC_RELOAD_EXIT_EMPTY) {
+            pose = HC_FP_RELOAD_EXIT_EMPTY;
+        } else if (weapon->reload_phase == HC_RELOAD_EXIT_FULL) {
+            pose = HC_FP_RELOAD_EXIT_FULL;
+        } else if (weapon->reload_wait > 0u) {
+            pose = weapon->loaded ? HC_FP_RELOAD_FULL : HC_FP_RELOAD_EMPTY;
+            const unsigned rticks = (wrule && wrule->reload_ticks) ? wrule->reload_ticks : 45u;
+            sf = hc_saturn_viewmodel_reload_subframe(weapon->reload_wait, rticks);
+        } else if (weapon->id == HC_PLASMA_PISTOL) {
 #ifdef HC_RENDER_PROBE_PLASMA
+            pose = plasma_pose[view];
+            if (pose == HC_FP_IDLE) {
+                if (weapon->overheated) pose = HC_FP_OVERHEATED;
+                else if (match->config.rules && match->config.rules->plasma_trigger &&
+                         weapon->charge_ticks > match->config.rules->plasma_trigger->charge_ticks)
+                    pose = HC_FP_OVERCHARGED;
+                else if (firing) pose = HC_FP_FIRE;
+            }
+            plasma_scene_pose[view] = pose;
+            plasma_pose[view] = (pose == HC_FP_SECONDARY_FIRE && weapon->overheated)
+                ? HC_FP_OVERHEATED_RECOIL : HC_FP_IDLE;
+#else
+            pose = weapon->overheated ? HC_FP_OVERHEATED : firing ? HC_FP_FIRE : HC_FP_IDLE;
+#endif
+            if (pose == HC_FP_OVERHEATED || pose == HC_FP_OVERHEATING)
+                sf = hc_saturn_viewmodel_overheat_subframe((unsigned)(weapon->heat >> 16), match->tick, weapon->overheated != 0u);
+        } else if (weapon->id == HC_PLASMA_RIFLE || weapon->id == HC_FUEL_ROD || weapon->id == HC_FLAMETHROWER) {
+            const unsigned heat_u8 = (unsigned)(weapon->heat >> 16);
+            if (weapon->overheated) {
+                pose = HC_FP_OVERHEATED;
+                sf = hc_saturn_viewmodel_overheat_subframe(heat_u8, match->tick, true);
+            } else if (weapon->id == HC_PLASMA_RIFLE && heat_u8 >= 180u && !firing) {
+                pose = HC_FP_OVERHEATING;
+                sf = hc_saturn_viewmodel_overheat_subframe(heat_u8, match->tick, false);
+            } else if (firing) {
+                pose = HC_FP_FIRE;
+            }
+        } else if (firing) {
+            pose = HC_FP_FIRE;
+            if (weapon->id == HC_NEEDLER)
+                sf = hc_saturn_viewmodel_needler_subframe(weapon->loaded);
+        } else if (weapon->id == HC_NEEDLER) {
+            pose = HC_FP_IDLE;
+            sf = hc_saturn_viewmodel_needler_subframe(weapon->loaded);
+        }
+        prepared_pose[view] = pose;
+        prepared_subframe[view] = sf;
+        (void)hc_saturn_viewmodels_prepare(&viewmodels, view, (HcWeaponId)weapon->id, pose, sf);
+    }
+}
+#elif defined(HC_RENDER_PROBE_PLASMA)
 static void prepare_plasma_viewmodels(void)
 {
     const HcMatch *match = &interactive.game.match;
@@ -2438,7 +3511,9 @@ static void prepare_plasma_viewmodels(void)
             if (weapon->overheated) pose = HC_FP_OVERHEATED;
             else if (weapon->charge_ticks > match->config.rules->plasma_trigger->charge_ticks)
                 pose = HC_FP_OVERCHARGED;
-            else if (fired_weapon[view] == weapon->id && fired_generation[view] == actor->generation)
+            else if ((fired_weapon[view] == weapon->id ||
+                      (vm_kin[view].fire_pose_ticks > 0u && vm_kin[view].last_weapon == weapon->id)) &&
+                     fired_generation[view] == actor->generation)
                 pose = HC_FP_FIRE;
         }
         require(hc_saturn_viewmodels_prepare_plasma(&viewmodels,pose));
@@ -2449,17 +3524,289 @@ static void prepare_plasma_viewmodels(void)
 #endif
 
 #ifdef HC_RENDER_PROBE_VIEWMODELS
+static __attribute__((optimize("Os"), noinline)) void update_viewmodel_kinematics(
+    unsigned int view, const HcMatch *match, const HcMatchActor *actor, const HcMatchWeapon *weapon)
+{
+    VmKinematics *k = &vm_kin[view];
+    const HcMatchWeaponRules *wrule = (match->config.rules && weapon->id < HC_WEAPONS)
+        ? &match->config.rules->weapons[weapon->id] : NULL;
+    const uint32_t tick = match->tick;
+    if (k->last_weapon != weapon->id) {
+        k->fire_ticks = 0u;
+        k->fire_max = 0u;
+        k->fire_pose_ticks = 0u;
+        k->overcharged = 0u;
+        k->shell_bump = 0u;
+        k->prev_loaded = (uint8_t)weapon->loaded;
+        k->last_weapon = weapon->id;
+        k->last_tick = tick;
+    }
+    uint32_t dt = (tick >= k->last_tick) ? (tick - k->last_tick) : 0u;
+    if (dt > 8u) dt = 8u;
+    k->last_tick = tick;
+    if (dt > 0u) {
+        k->fire_ticks = (k->fire_ticks > dt) ? (uint8_t)(k->fire_ticks - dt) : 0u;
+        k->fire_pose_ticks = (k->fire_pose_ticks > dt) ? (uint8_t)(k->fire_pose_ticks - dt) : 0u;
+        k->shell_bump = (k->shell_bump > dt) ? (uint8_t)(k->shell_bump - dt) : 0u;
+        if (weapon->id == HC_SHOTGUN && weapon->reload_wait > 0u && weapon->loaded > k->prev_loaded)
+            k->shell_bump = 4u;
+        k->prev_loaded = (uint8_t)weapon->loaded;
+        if (actor->grounded && actor->zoom_level == 0u) {
+            const int32_t vx = actor->velocity.x < 0 ? -actor->velocity.x : actor->velocity.x;
+            const int32_t vy = actor->velocity.y < 0 ? -actor->velocity.y : actor->velocity.y;
+            if (vx + vy > 600)
+                k->walk_phase = (uint16_t)(k->walk_phase + dt * 4u);
+            else
+                k->walk_phase = 0u;
+        } else {
+            k->walk_phase = 0u;
+        }
+    }
+
+    int dx = 0, dy = 0;
+
+    /* 1. Per-weapon Open CE firing recoil & decay. */
+    if (k->fire_ticks > 0u && k->fire_max > 0u) {
+        const int t = (int)k->fire_ticks, m = (int)k->fire_max;
+        switch (weapon->id) {
+        case HC_SHOTGUN:
+            dx += (6 * t) / m;
+            dy += (10 * t) / m;
+            break;
+        case HC_ROCKET_LAUNCHER:
+            dx += (8 * t) / m;
+            dy += (12 * t) / m;
+            break;
+        case HC_SNIPER_RIFLE:
+            dx += (3 * t) / m;
+            dy += (10 * t) / m;
+            break;
+        case HC_PISTOL:
+            dx += (3 * t) / m;
+            dy += (7 * t) / m;
+            break;
+        case HC_ASSAULT_RIFLE:
+            dx += ((k->shot_parity ? 2 : -2) * t) / m;
+            dy += ((k->shot_parity ? 5 : 3) * t) / m;
+            break;
+        case HC_PLASMA_RIFLE:
+            dx += ((k->shot_parity ? 2 : -1) * t) / m;
+            dy += (4 * t) / m;
+            break;
+        case HC_PLASMA_PISTOL:
+            if (k->overcharged) {
+                dx += (6 * t) / m;
+                dy += (10 * t) / m;
+            } else {
+                dx += (2 * t) / m;
+                dy += (5 * t) / m;
+            }
+            break;
+        case HC_NEEDLER:
+            dx += ((k->shot_parity ? 2 : -2) * t) / m;
+            dy += ((k->shot_parity ? 4 : 3) * t) / m;
+            break;
+        case HC_FUEL_ROD:
+            dx += (5 * t) / m;
+            dy += (9 * t) / m;
+            break;
+        case HC_FLAMETHROWER:
+            dx += (tick & 1u) ? 1 : -1;
+            dy += (tick & 2u) ? 3 : 2;
+            break;
+        default:
+            break;
+        }
+    }
+
+    /* 2. Shotgun pump-action rack & Sniper bolt-cycle during chamber_wait. */
+    if (weapon->chamber_wait > 0u) {
+        const unsigned ch_max = (wrule && wrule->chamber_ticks) ? (unsigned)wrule->chamber_ticks : 16u;
+        const unsigned rem = weapon->chamber_wait < ch_max ? weapon->chamber_wait : ch_max;
+        const unsigned el = ch_max - rem;
+        if (weapon->id == HC_SHOTGUN && ch_max > 2u) {
+            /* Dip down-left to pump the forend, then snap sharply back up. */
+            const unsigned peak = (ch_max * 2u) / 3u;
+            int rack_q4;
+            if (el <= peak && peak > 0u)
+                rack_q4 = (int)((el * 16u) / peak);
+            else
+                rack_q4 = (ch_max > peak) ? (int)((rem * 16u) / (ch_max - peak)) : 0;
+            dx -= (4 * rack_q4) >> 4;
+            dy += (11 * rack_q4) >> 4;
+        } else if (weapon->id == HC_SNIPER_RIFLE && ch_max > 2u) {
+            const unsigned half = ch_max >> 1;
+            const unsigned dist = el <= half ? el : rem;
+            const int bolt_q4 = half > 0u ? (int)((dist * 16u) / half) : 0;
+            dx -= (2 * bolt_q4) >> 4;
+            dy += (4 * bolt_q4) >> 4;
+        }
+    }
+
+    /* 3. Plasma heat jitter, charging tremor & overheat vent dip. */
+    if (weapon->id == HC_PLASMA_RIFLE) {
+        const unsigned heat_u8 = (unsigned)(weapon->heat >> 16);
+        if (weapon->overheated) {
+            dy += 6;
+        } else if (heat_u8 > 140u) {
+            dx += (tick & 1u) ? 1 : -1;
+            if (heat_u8 > 200u) dy += (tick & 2u) ? 2 : 1;
+        }
+    } else if (weapon->id == HC_PLASMA_PISTOL) {
+        if (weapon->charge_ticks > 0u && !weapon->overheated) {
+            dx += (tick & 1u) ? 1 : -1;
+            dy += (int)((tick >> 1) & 1u);
+        }
+    } else if (weapon->id == HC_FUEL_ROD && weapon->overheated) {
+        dy += 6;
+    }
+
+    /* 4. Reload dip & Shotgun per-shell insertion bump.
+       Under unified banded viewmodels, real owned 3D reload keyframes provide the motion;
+       keep only a subtle <= 3 px kinematic sway. */
+    if (weapon->reload_wait > 0u || weapon->reload_phase != HC_RELOAD_NONE) {
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+        if (weapon->id == HC_SHOTGUN) {
+            dx -= 1;
+            dy += 2 + (k->shell_bump ? 1 : 0);
+        } else {
+            dy += 2;
+        }
+#else
+        if (weapon->id == HC_SHOTGUN) {
+            dx -= 2;
+            dy += 6 + (int)k->shell_bump * 2;
+        } else {
+            const unsigned rmax = (wrule && wrule->reload_ticks) ? (unsigned)wrule->reload_ticks : 45u;
+            const unsigned rem = weapon->reload_wait;
+            const unsigned el = rmax > rem ? (rmax - rem) : rmax;
+            int dip = 16;
+            if (el < 4u) dip = (int)((el + 1u) * 4u);
+            else if (rem < 5u) dip = (int)((rem + 1u) * 3u);
+            dy += dip;
+        }
+#endif
+    }
+
+    /* 5. Melee swing & 1P grenade-throw dip/sweep.
+       Under unified banded viewmodels, owned 3-frame 3D melee keyframes animate the strike;
+       keep only a subtle <= 3 px impact accent. */
+    if (actor->melee_wait > 0u) {
+        const unsigned mmax = (wrule && wrule->melee_ticks) ? (unsigned)wrule->melee_ticks : 20u;
+        const unsigned key = (wrule && wrule->melee_key && wrule->melee_key < mmax) ? (unsigned)wrule->melee_key : 5u;
+        const unsigned rem = actor->melee_wait < mmax ? actor->melee_wait : mmax;
+        const unsigned el = mmax - rem;
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+        if (el <= key && key > 0u) {
+            dx -= 1 + (int)((2u * el) / key);
+            dy += 1;
+        } else if (mmax > key) {
+            const unsigned tail = mmax - key;
+            dx -= (int)((2u * rem) / tail);
+        }
+#else
+        if (el <= key && key > 0u) {
+            /* Immediate left strike lunge on tick 0 (-12 px) sweeping hard to -26 px at impact. */
+            dx -= 12 + (int)((14u * el) / key);
+            dy += 4 + (int)((6u * el) / key);
+        } else if (mmax > key) {
+            /* Follow-through dip and smooth recovery back to ready. */
+            const unsigned tail = mmax - key;
+            dx -= (int)((24u * rem) / tail);
+            dy += (int)((12u * rem) / tail);
+        }
+#endif
+    } else if (actor->throw_frame > 0u) {
+        /* Crisp 1P weapon dip down-right while left arm winds up and releases the grenade. */
+        const HcGrenadePhysics *gphys = match->config.rules ? match->config.rules->grenade_physics : NULL;
+        const unsigned gd = (gphys && gphys->duration > 2u) ? (unsigned)gphys->duration : 24u;
+        const unsigned gr = (gphys && gphys->release_frame > 0u && gphys->release_frame < gd)
+            ? (unsigned)gphys->release_frame : 8u;
+        const unsigned tf = actor->throw_frame < gd ? (unsigned)actor->throw_frame : gd;
+        if (tf <= gr) {
+            dx += 4 + (int)((10u * tf) / gr);
+            dy += 10 + (int)((16u * tf) / gr);
+        } else {
+            const unsigned rem = gd - tf;
+            const unsigned tail = gd - gr;
+            dx += (int)((14u * rem) / tail);
+            dy += (int)((26u * rem) / tail);
+        }
+    } else if (k->walk_phase > 0u && weapon->reload_wait == 0u && k->fire_ticks == 0u) {
+        /* 6. Gentle ground walk bob (figure-8 triangle wave, zero when stationary/zoomed). */
+        const unsigned p = k->walk_phase & 63u;
+        const int tri_x = (p < 16u) ? (int)p : (p < 48u) ? (32 - (int)p) : ((int)p - 64);
+        const unsigned p2 = (p * 2u) & 63u;
+        const int tri_y = (p2 < 32u) ? (int)p2 : (64 - (int)p2);
+        dx += (tri_x * 2) / 16;
+        dy += (tri_y * 2) / 32;
+    }
+
+    if (active_views > 1u) dy = (dy * 2) / 3;
+    if (dx < -28) dx = -28;
+    if (dx > 16) dx = 16;
+    if (dy < 0) dy = 0;
+    if (dy > 28) dy = 28;
+
+    k->dx = (int16_t)dx;
+    k->dy = (int16_t)dy;
+    hc_saturn_viewmodels_set_offset(view, k->dx, k->dy);
+#ifdef HC_RENDER_PROBE_MUZZLE
+    hc_saturn_muzzle_set_offset(view, k->dx, k->dy);
+#endif
+}
+
 static void stage_viewmodel(unsigned int view)
 {
     const HcMatchActor *actor = &interactive.game.match.actors[view];
     staged_weapon[view] = UINT32_MAX;
-    if (!actor->alive) {
+    bool hidden_in_vehicle = false;
+#ifdef HC_MATCH_WARTHOGS
+    {
+        HcVehicleSeat vm_seat = HC_VSEAT_NONE;
+        if (hc_match_vehicle_occupant(&interactive.game.match, view, &vm_seat) &&
+            vm_seat != HC_VSEAT_PASSENGER)
+            hidden_in_vehicle = true;
+    }
+#endif
+    if (!actor->alive || hidden_in_vehicle) {
         fired_weapon[view] = HC_MATCH_NO_SLOT;
+        vm_kin[view].fire_ticks = 0u;
+        vm_kin[view].fire_pose_ticks = 0u;
+        vm_kin[view].dx = 0;
+        vm_kin[view].dy = 0;
+        hc_saturn_viewmodels_set_offset(view, 0, 0);
+        hc_saturn_viewmodels_set_reload_progress(view, 0u, false);
+#ifdef HC_RENDER_PROBE_MUZZLE
+        hc_saturn_muzzle_set_offset(view, 0, 0);
+        hc_saturn_muzzle_reset(view);
+#endif
+#ifdef HC_RENDER_PROBE_PLAYER_HUD
+        hc_saturn_player_hud_set_fp_pose(&player_hud, view, HC_ASSAULT_RIFLE, HC_FP_IDLE, true);
+#endif
         return;
     }
     const HcMatchWeapon *weapon = &actor->weapons[actor->active_weapon];
-    HcFpPose pose = HC_FP_IDLE, drawn;
-    if (weapon->reload_phase == HC_RELOAD_ENTER)
+    update_viewmodel_kinematics(view, &interactive.game.match, actor, weapon);
+    {
+        const HcMatchWeaponRules *vm_rule = (interactive.game.match.config.rules && weapon->id < HC_WEAPONS)
+            ? &interactive.game.match.config.rules->weapons[weapon->id] : NULL;
+        if (weapon->reload_wait > 0u && vm_rule && vm_rule->reload_ticks > 0u) {
+            const unsigned rmax = vm_rule->reload_ticks;
+            const unsigned el = rmax > weapon->reload_wait ? (rmax - weapon->reload_wait) : rmax;
+            hc_saturn_viewmodels_set_reload_progress(view,
+                el >= rmax ? 255u : (uint8_t)((el * 255u) / rmax), true);
+        } else {
+            hc_saturn_viewmodels_set_reload_progress(view, 0u, false);
+        }
+    }
+    HcFpPose drawn;
+#ifndef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    HcFpPose pose = HC_FP_IDLE;
+    if (weapon->id == HC_ROCKET_LAUNCHER && vm_kin[view].fire_pose_ticks > 4u &&
+        vm_kin[view].last_weapon == HC_ROCKET_LAUNCHER && fired_generation[view] == actor->generation)
+        pose = HC_FP_FIRE;
+    else if (weapon->reload_phase == HC_RELOAD_ENTER)
         pose = HC_FP_RELOAD_ENTER;
     else if (weapon->reload_phase == HC_RELOAD_EXIT_EMPTY)
         pose = HC_FP_RELOAD_EXIT_EMPTY;
@@ -2467,7 +3814,11 @@ static void stage_viewmodel(unsigned int view)
         pose = HC_FP_RELOAD_EXIT_FULL;
     else if (weapon->reload_wait)
         pose = weapon->loaded ? HC_FP_RELOAD_FULL : HC_FP_RELOAD_EMPTY;
-    else if (fired_weapon[view] == weapon->id && fired_generation[view] == actor->generation)
+    else if (weapon->overheated && (weapon->id == HC_PLASMA_RIFLE || weapon->id == HC_FUEL_ROD))
+        pose = HC_FP_OVERHEATED;
+    else if ((fired_weapon[view] == weapon->id ||
+              (vm_kin[view].fire_pose_ticks > 0u && vm_kin[view].last_weapon == weapon->id)) &&
+             fired_generation[view] == actor->generation)
         pose = HC_FP_FIRE;
 #ifdef HC_RENDER_PROBE_MUZZLE
     else if (hc_saturn_muzzle_firing(view,weapon->id,interactive.game.match.tick,actor->generation))
@@ -2476,9 +3827,43 @@ static void stage_viewmodel(unsigned int view)
 #ifdef HC_RENDER_PROBE_PLASMA
     if (weapon->id == HC_PLASMA_PISTOL) pose = plasma_scene_pose[view];
 #endif
+#endif
     fired_weapon[view] = HC_MATCH_NO_SLOT;
-    require(hc_saturn_viewmodels_stage(&viewmodels,view,(HcWeaponId)weapon->id,pose,&drawn));
-    staged_weapon[view] = ((uint32_t)weapon->id << 8) | drawn;
+    hc_saturn_viewmodels_set_camo(&viewmodels, view, actor->camo_ticks > 0u);
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    HcStatus vm_status = hc_saturn_viewmodels_stage_frame(
+        &viewmodels, view, (HcWeaponId)weapon->id, prepared_pose[view], prepared_subframe[view],
+        actor->zoom_level, &drawn);
+#else
+    HcStatus vm_status = hc_saturn_viewmodels_stage_zoomed(&viewmodels,view,(HcWeaponId)weapon->id,pose,
+                                                           actor->zoom_level,&drawn);
+#endif
+    if (vm_status == HC_MISSING_SOURCE) {
+#ifdef HC_RENDER_PROBE_PLAYER_HUD
+        hc_saturn_player_hud_set_fp_pose(&player_hud, view, (HcWeaponId)weapon->id, HC_FP_IDLE, true);
+#endif
+        return;
+    }
+    require(vm_status);
+    const bool vm_hidden = hc_saturn_viewmodel_hidden_for_zoom((HcWeaponId)weapon->id, actor->zoom_level);
+#ifdef HC_RENDER_PROBE_PLAYER_HUD
+    hc_saturn_player_hud_set_fp_pose(&player_hud, view, (HcWeaponId)weapon->id, drawn, vm_hidden);
+#endif
+    if (!vm_hidden)
+        staged_weapon[view] = ((uint32_t)weapon->id << 8) | drawn;
+}
+#endif
+
+#ifdef HC_RENDER_PROBE_RETICLES
+static bool reticle_viewer_camera(const HcMatch *match, uint8_t viewer,
+                                  HcCollisionPoint *eye_out, HcCollisionPoint *fwd_out)
+{
+#ifdef HC_MATCH_WARTHOGS
+    if (hc_match_warthog_camera(match, viewer, eye_out, fwd_out) == HC_OK)
+        return true;
+#endif
+    return hc_match_camera(match, viewer, eye_out) == HC_OK &&
+           hc_match_view_direction(match, viewer, fwd_out) == HC_OK;
 }
 #endif
 
@@ -2540,6 +3925,39 @@ static HcStatus world_view(unsigned int view)
 #endif
     jo_3d_push_matrix();
     jo_3d_camera_look_at(&camera);
+    uint16_t base_fov = WORLD_FOV_DEGREES;
+    bool in_veh_3p = false;
+#ifdef HC_RENDER_PROBE_INTERACTIVE
+#ifdef HC_MATCH_WARTHOGS
+    {
+        HcVehicleSeat fov_seat = HC_VSEAT_NONE;
+        if (hc_match_vehicle_occupant(&interactive.game.match, (uint8_t)view, &fov_seat) &&
+            fov_seat != HC_VSEAT_PASSENGER)
+            in_veh_3p = true;
+    }
+#endif
+    if (active_views > 1u) {
+        base_fov = in_veh_3p ? 96u : 90u;
+        jo_3d_perspective_angle(base_fov);
+        jo_3d_display_level(8);
+    }
+#endif
+#if defined(HC_RENDER_PROBE_INTERACTIVE) && defined(HC_RENDER_PROBE_SHIELD_FX)
+    HcSaturnZoomState view_zoom = {0};
+    {
+        const HcMatchActor *zactor = &interactive.game.match.actors[view];
+        if (!in_veh_3p && zactor->alive && zactor->zoom_level > 0u && zactor->active_weapon < 2u &&
+            interactive.game.match.config.rules) {
+            const uint8_t wid = zactor->weapons[zactor->active_weapon].id;
+            if (wid < HC_WEAPONS) {
+                const uint16_t zq8 = hc_saturn_zoom_factor_for_weapon(
+                    &interactive.game.match.config.rules->weapons[wid], zactor->zoom_level);
+                if (hc_saturn_zoom_compute(base_fov, 8u, zq8, &view_zoom) == HC_OK && view_zoom.active)
+                    hc_saturn_zoom_apply(&view_zoom);
+            }
+        }
+    }
+#endif
 #ifdef HC_RENDER_PROBE_MAP
     HcSaturnMapRenderRequest request = map_request();
     HcSaturnMapRenderStats stats;
@@ -2583,6 +4001,11 @@ static HcStatus world_view(unsigned int view)
     status = hc_saturn_map_stage_view(&request, &stats);
 #endif
     if (status != HC_OK) {
+#if defined(HC_RENDER_PROBE_INTERACTIVE) && defined(HC_RENDER_PROBE_SHIELD_FX)
+        if (view_zoom.active || base_fov != WORLD_FOV_DEGREES) hc_saturn_zoom_restore(WORLD_FOV_DEGREES, 8u);
+#else
+        if (base_fov != WORLD_FOV_DEGREES) { jo_3d_perspective_angle(WORLD_FOV_DEGREES); jo_3d_display_level(8); }
+#endif
         jo_3d_pop_matrix();
         return status;
     }
@@ -2611,21 +4034,69 @@ static HcStatus world_view(unsigned int view)
     stage_live_effect(view);
 #endif
 #ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
-    require(hc_saturn_weapon_impacts_stage(view,interactive.game.match.tick));
+    require_or_capacity(hc_saturn_weapon_impacts_stage(view,interactive.game.match.tick));
 #endif
 #if defined(HC_RENDER_PROBE_TRACER_VISUAL) && !defined(HC_RENDER_PROBE_TRACER_CONTROL)
-    if (tracer_pending) {
+    require_or_capacity(hc_saturn_tracers_stage(tracer_paths,tracer_pending,(HcEdition)map_bank.edition,
+                                    view,interactive.game.match.tick,&staged_tracers[view]));
+    if (staged_tracers[view]) {
         ++hc_live_tracer_stage[0];
-        require(hc_saturn_tracers_stage(tracer_paths,tracer_pending,(HcEdition)map_bank.edition,
-                                        view,&staged_tracers[view]));
         hc_live_tracer_stage[2] += staged_tracers[view];
     }
 #endif
+#ifdef HC_RENDER_PROBE_PROJ_FX
+    {
+        unsigned proj_staged = 0u;
+        require_or_capacity(hc_saturn_projectiles_stage(&proj_layer, &interactive.game.match, (uint8_t)view, &proj_staged));
+    }
+#endif
 #ifdef HC_RENDER_PROBE_ACTORS
-    uint32_t actor_mask;
-    require(hc_saturn_actors_stage(&actors,&interactive.game.match,(uint8_t)view,&actor_mask));
+    uint32_t actor_mask = 0u;
+    if (actors.humans) {
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+        {
+            HcSaturnActorVisualFx actor_fx[HC_ACTORS];
+            for (uint8_t a = 0u; a < HC_ACTORS; ++a)
+                hc_saturn_shield_fx_get_visual(&shield_fx, &interactive.game.match, a, &actor_fx[a]);
+            hc_saturn_actors_set_visual_fx(&actors, actor_fx);
+        }
+#endif
+        require(hc_saturn_actors_stage(&actors,&interactive.game.match,(uint8_t)view,&actor_mask));
+    }
     hc_actor_layer_probe[2+view*2] = actor_mask;
     if (actor_mask) ++hc_actor_layer_probe[3+view*2];
+#endif
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+    {
+        unsigned shield_staged = 0u;
+        require_or_capacity(hc_saturn_shield_fx_stage_world(&shield_fx, &interactive.game.match, (uint8_t)view, &shield_staged));
+    }
+#endif
+#if defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS)
+    const HcCollisionPoint source_eye = {camera.viewpoint[0]/16,camera.viewpoint[2]/16,
+                                         (int32_t)(-(int64_t)camera.viewpoint[1]/16)};
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLES
+#ifdef HC_MATCH_WARTHOGS
+    hc_saturn_vehicles_clear_poses();
+    for (uint8_t v = 0u; v < interactive.game.match.warthog_count; ++v) {
+        HcMatchVehiclePose vp;
+        if (hc_match_vehicle_pose(&interactive.game.match, v, &vp) == HC_OK) {
+            const HcSaturnVehiclePose sp = {
+                .position = vp.position,
+                .yaw = vp.yaw,
+                .pitch = vp.pitch,
+                .roll = vp.roll,
+                .turret_yaw = vp.turret_yaw,
+                .turret_pitch = vp.turret_pitch,
+                .wheel_spin = (uint8_t)((vp.wheel_spin >> 13) & 7u),
+                .active = 1u
+            };
+            (void)hc_saturn_vehicles_set_pose(vp.site, &sp);
+        }
+    }
+#endif
+    require(hc_saturn_vehicles_stage(&interactive.game.match,view,source_eye,&staged_vehicles[view]));
 #endif
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
     if (ctf_flags.ready) {
@@ -2634,50 +4105,149 @@ static HcStatus world_view(unsigned int view)
         hc_ctf_flag_probe[2+view] |= flag_mask;
     }
 #endif
+#ifdef HC_RENDER_PROBE_TELEPORTERS
+    {
+        unsigned tp_staged = 0u;
+        require(hc_saturn_teleporters_stage(&teleporter_layer, &interactive.game.match, (uint8_t)view,
+                                            source_eye, &tp_staged));
+    }
+#endif
 #ifdef HC_RENDER_PROBE_VIEWMODELS
     stage_viewmodel(view);
 #endif
 #ifdef HC_RENDER_PROBE_PLASMA_METER
-    require(hc_saturn_plasma_meter_stage(&interactive.game.match,(HcEdition)map_bank.edition,
-                                        active_views,view,(HcFpPose)(staged_weapon[view] & 255u)));
+    if (hc_saturn_plasma_meter_ready())
+        require_or_capacity(hc_saturn_plasma_meter_stage(&interactive.game.match,(HcEdition)map_bank.edition,
+                                            active_views,view,(HcFpPose)(staged_weapon[view] & 255u)));
 #endif
-#ifdef HC_RENDER_PROBE_EFFECTS
+#if defined(HC_RENDER_PROBE_EFFECTS) && !defined(HC_RENDER_PROBE_COMBINED)
     if (!view && !hc_effect_probe[0]) stage_paint_order(y);
 #endif
 #if defined(HC_RENDER_PROBE_RIFLE_DISPLAY) && !defined(HC_RENDER_PROBE_RIFLE_DISPLAY_CONTROL)
-    if (staged_weapon[view]>>8 == HC_ASSAULT_RIFLE) {
+    if (staged_weapon[view] != UINT32_MAX && staged_weapon[view]>>8 == HC_ASSAULT_RIFLE) {
         const HcMatchActor *rifle_actor = &interactive.game.match.actors[view];
         const unsigned loaded = rifle_actor->weapons[rifle_actor->active_weapon].loaded;
         const HcFpPose pose = (HcFpPose)(staged_weapon[view]&255u);
-        require(hc_saturn_rifle_display_stage(&rifle_display,view,pose,loaded,rifle_actor->yaw,rifle_actor->pitch));
-        staged_rifle[2*view] = (uint32_t)loaded<<16 | rifle_actor->yaw;
-        staged_rifle[2*view+1] = (uint32_t)pose<<8 | rifle_display.eyes[view].compass;
+        if (pose == HC_FP_IDLE || pose == HC_FP_FIRE) {
+            require_or_capacity(hc_saturn_rifle_display_stage(&rifle_display,view,pose,loaded,rifle_actor->yaw,rifle_actor->pitch));
+            staged_rifle[2*view] = (uint32_t)loaded<<16 | rifle_actor->yaw;
+            staged_rifle[2*view+1] = (uint32_t)pose<<8 | rifle_display.eyes[view].compass;
+        }
     }
 #endif
 #ifdef HC_RENDER_PROBE_MUZZLE
     const uint32_t key = staged_weapon[view];
-    require(hc_saturn_muzzle_stage(view,key>>8,(HcFpPose)(key&255u),interactive.game.match.tick,
-                                  interactive.game.match.actors[view].generation));
+    if (key != UINT32_MAX) {
+        require_or_capacity(hc_saturn_muzzle_stage(view,key>>8,(HcFpPose)(key&255u),interactive.game.match.tick,
+                                      interactive.game.match.actors[view].generation));
+        require_or_capacity(hc_saturn_muzzle_stage_plasma_fx(&interactive.game.match, (HcEdition)map_bank.edition,
+                                      active_views, view, (HcFpPose)(key&255u)));
+    }
 #endif
 #ifdef HC_RENDER_PROBE_VENT_SPANS
-    require(hc_saturn_plasma_vent_stage(&interactive.game.match,view));
+#ifdef HC_MATCH_WARTHOGS
+    if (!hc_match_vehicle_occupant(&interactive.game.match,view,NULL))
+#endif
+    require_or_capacity(hc_saturn_plasma_vent_stage(&interactive.game.match,view));
 #endif
 #ifdef HC_RENDER_PROBE_RETICLES
     const HcMatchActor *actor = &interactive.game.match.actors[view];
-    if (actor->alive)
-        require(hc_saturn_reticle_stage(&reticles,(HcWeaponId)actor->weapons[actor->active_weapon].id));
+    bool in_vehicle_weapon = false;
+#ifdef HC_MATCH_WARTHOGS
+    {
+        HcVehicleSeat occ_seat = HC_VSEAT_NONE;
+        if (hc_match_vehicle_occupant(&interactive.game.match, view, &occ_seat) &&
+            occ_seat != HC_VSEAT_PASSENGER)
+            in_vehicle_weapon = true;
+    }
+#endif
+    const bool hand_weapon = actor->alive && !in_vehicle_weapon;
+    if (actor->alive) {
+        uint8_t ret_state = HC_RETICLE_NEUTRAL;
+        HcCollisionPoint eye_pt, aim_dir;
+        if (reticle_viewer_camera(&interactive.game.match, (uint8_t)view, &eye_pt, &aim_dir)) {
+            const HcMatch *rm = &interactive.game.match;
+            const bool is_teams = rm->config.mode == HC_GAME_CTF ||
+                                  rm->config.variant == HC_MODE_CTF ||
+                                  rm->config.variant == HC_MODE_TEAM_SLAYER;
+            const int32_t half_h = rm->config.rules ? rm->config.rules->biped.height[0] / 2 : 24576;
+            for (unsigned a = 0u; a < HC_ACTORS; ++a) {
+                if (a == view || !rm->actors[a].alive || rm->actors[a].kind == HC_EMPTY) continue;
+#ifdef HC_RENDER_PROBE_ACTORS
+#ifdef HC_MATCH_WARTHOGS
+                if (!(actor_mask & (1u << a)) && !hc_match_vehicle_occupant(rm, a, NULL)) continue;
+#else
+                if (!(actor_mask & (1u << a))) continue;
+#endif
+#endif
+                const int64_t dx = (int64_t)rm->actors[a].position.x - eye_pt.x;
+                const int64_t dy = (int64_t)rm->actors[a].position.y - eye_pt.y;
+                const int64_t dz = (int64_t)rm->actors[a].position.z + half_h - eye_pt.z;
+                const int64_t fwd = (dx * aim_dir.x + dy * aim_dir.y + dz * aim_dir.z) >> 16;
+                if (fwd <= 16384 || fwd > 24 * 65536) continue;
+                const int64_t px = dx - ((fwd * aim_dir.x) >> 16);
+                const int64_t py = dy - ((fwd * aim_dir.y) >> 16);
+                const int64_t pz = dz - ((fwd * aim_dir.z) >> 16);
+                const int64_t r = 24576 + (fwd >> 5);
+                if (px * px + py * py + pz * pz <= r * r) {
+                    const HcCollisionPoint target_pt = {
+                        rm->actors[a].position.x, rm->actors[a].position.y,
+                        rm->actors[a].position.z + half_h
+                    };
+                    HcSweepHit los_hit = {0};
+                    if (rm->config.collision && rm->config.collision_scratch &&
+                        hc_collision_sweep(rm->config.collision, eye_pt, target_pt,
+                                           (HcSweepBody){0, 0}, rm->config.collision_scratch, &los_hit) == HC_OK &&
+                        los_hit.hit)
+                        continue;
+                    const bool ally = is_teams && rm->actors[a].team == actor->team;
+                    ret_state = ally ? HC_RETICLE_ALLY : HC_RETICLE_ENEMY;
+                    if (ret_state == HC_RETICLE_ENEMY) break;
+                }
+            }
+        }
+        const HcWeaponId ret_wid = hand_weapon
+            ? (HcWeaponId)actor->weapons[actor->active_weapon].id
+            : HC_ASSAULT_RIFLE;
+        require_or_capacity(hc_saturn_reticle_stage_colored(&reticles, ret_wid, ret_state));
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+        if (hand_weapon && actor->zoom_level > 0u) {
+            unsigned scope_staged = 0u;
+            require_or_capacity(hc_saturn_scope_overlay_stage(&shield_fx,
+                (HcWeaponId)actor->weapons[actor->active_weapon].id,
+                actor->zoom_level, view_zoom.zoom_factor_q8,
+                (uint8_t)view, (uint8_t)active_views, &scope_staged));
+        }
+#endif
+    }
+#elif defined(HC_RENDER_PROBE_INTERACTIVE) && defined(HC_RENDER_PROBE_SHIELD_FX)
+    {
+        const HcMatchActor *zactor = &interactive.game.match.actors[view];
+        if (zactor->alive && zactor->zoom_level > 0u) {
+            unsigned scope_staged = 0u;
+            require_or_capacity(hc_saturn_scope_overlay_stage(&shield_fx,
+                (HcWeaponId)zactor->weapons[zactor->active_weapon].id,
+                zactor->zoom_level, view_zoom.zoom_factor_q8,
+                (uint8_t)view, (uint8_t)active_views, &scope_staged));
+        }
+    }
 #endif
 #ifdef HC_RENDER_PROBE_PLAYER_HUD
-    require(hc_saturn_player_hud_stage(&player_hud, &interactive.game.match, view));
+    require_or_capacity(hc_saturn_player_hud_stage(&player_hud, &interactive.game.match, view));
 #endif
 #ifdef HC_RENDER_PROBE_AMMO
-    if (actor->alive) {
+    if (hand_weapon) {
         const HcMatchWeapon *weapon = &actor->weapons[actor->active_weapon];
         const HcMatchWeaponRules *rules = &interactive.game.match.config.rules->weapons[weapon->id];
-        require(hc_saturn_ammo_hud_stage(&ammo_hud,view,weapon,rules->magazine));
+        if (rules->magazine) require_or_capacity(hc_saturn_ammo_hud_stage(&ammo_hud,view,weapon,rules->magazine));
         staged_ammo[2*view] = weapon->id;
         staged_ammo[2*view+1] = (uint32_t)weapon->loaded<<16 | weapon->reserve;
     }
+#endif
+#if defined(HC_RENDER_PROBE_INTERACTIVE) && defined(HC_RENDER_PROBE_SHIELD_FX)
+    if (view_zoom.active || base_fov != WORLD_FOV_DEGREES) hc_saturn_zoom_restore(WORLD_FOV_DEGREES, 8u);
+#else
+    if (base_fov != WORLD_FOV_DEGREES) { jo_3d_perspective_angle(WORLD_FOV_DEGREES); jo_3d_display_level(8); }
 #endif
     jo_3d_pop_matrix();
 #ifdef HC_RENDER_PROBE_EFFECTS
@@ -2712,16 +4282,44 @@ static HcStatus draw_scene(void)
 #ifdef HC_RENDER_PROBE_VIEWMODELS
     if (viewmodels.views && interactive.game.session.phase == HC_SESSION_MENU)
         require(hc_saturn_viewmodels_close(&viewmodels));
-#ifdef HC_RENDER_PROBE_PLASMA
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+    prepare_dynamic_viewmodels();
+#elif defined(HC_RENDER_PROBE_PLASMA)
     prepare_plasma_viewmodels();
 #endif
     for (unsigned int i = 0; i < HC_VIEWS; ++i) staged_weapon[i] = UINT32_MAX;
+#endif
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+    if (shield_fx.ready && interactive.game.session.phase == HC_SESSION_MENU)
+        require(hc_saturn_shield_fx_close(&shield_fx));
+#endif
+#ifdef HC_RENDER_PROBE_PROJ_FX
+    if (proj_layer.ready && interactive.game.session.phase == HC_SESSION_MENU)
+        require(hc_saturn_projectiles_close(&proj_layer));
+#endif
+#ifdef HC_RENDER_PROBE_TELEPORTERS
+    if (teleporter_layer.ready && interactive.game.session.phase == HC_SESSION_MENU)
+        require(hc_saturn_teleporters_close(&teleporter_layer));
+#endif
+#ifdef HC_RENDER_PROBE_SKYBOX
+    if (hc_saturn_skybox_active() && interactive.game.session.phase == HC_SESSION_MENU)
+        hc_saturn_skybox_close();
 #endif
 #ifdef HC_RENDER_PROBE_AMMO
     for (unsigned int i = 0; i < 2*HC_VIEWS; ++i) staged_ammo[i] = UINT32_MAX;
 #endif
 #ifdef HC_RENDER_PROBE_RIFLE_DISPLAY
     for (unsigned int i = 0; i < 2*HC_VIEWS; ++i) staged_rifle[i] = UINT32_MAX;
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLES
+    memset(staged_vehicles,0,sizeof(staged_vehicles));
+    if (interactive.game.session.phase == HC_SESSION_MENU) {
+        require(hc_saturn_vehicles_close());
+#ifdef HC_RENDER_PROBE_VEHICLE_HYBRID_DISC
+        vehicle_hybrid_geom = (HcBuffer){0};
+        vehicle_hybrid_geom_bytes = 0u;
+#endif
+    }
 #endif
 #ifdef HC_RENDER_PROBE_ACTORS
     if (actors.humans && interactive.game.session.phase == HC_SESSION_MENU)
@@ -2781,10 +4379,26 @@ static HcStatus draw_scene(void)
     hc_render_profile_add(HC_PROFILE_SUBMIT,submit_start);
     hc_render_profile_add(HC_PROFILE_FRAME,frame_start);
 #if defined(HC_RENDER_PROBE_TRACER_VISUAL) && !defined(HC_RENDER_PROBE_TRACER_CONTROL)
-    /* Each viewport samples the paths collected since the previous scene. */
+    /* Each viewport samples the same latest tick once. */
     tracer_pending = 0;
 #endif
     metrics = hc_saturn_scene_metrics();
+#if defined(HC_RENDER_PROBE_SKYBOX) && defined(HC_RENDER_PROBE_INTERACTIVE)
+    if (interactive.game.session.phase != HC_SESSION_MENU && hc_saturn_skybox_active()) {
+        uint16_t sky_yaws[HC_VIEWS] = {0, 0};
+        int16_t sky_pitches[HC_VIEWS] = {0, 0};
+        for (unsigned int v = 0; v < active_views && v < HC_VIEWS; ++v) {
+            jo_camera cam;
+            if (hc_saturn_match_driver_camera(&interactive, (uint8_t)v, &cam) == HC_OK)
+                hc_saturn_skybox_angles_from_camera(&cam, &sky_yaws[v], &sky_pitches[v]);
+            else {
+                sky_yaws[v] = interactive.game.match.actors[v].yaw;
+                sky_pitches[v] = interactive.game.match.actors[v].pitch;
+            }
+        }
+        hc_saturn_skybox_stage(active_views, sky_yaws, sky_pitches, metrics.completed);
+    }
+#endif
     hc_render_profile_publish(metrics.completed);
 #ifdef HC_RENDER_PROBE_VENT_SPANS
     volatile uint32_t *vent = hc_vent_paint[metrics.completed%4];
@@ -2822,6 +4436,11 @@ static HcStatus draw_scene(void)
         muzzle_tag[2+i*2] = hc_saturn_muzzle_pixels(i);
     }
     muzzle_tag[0] = metrics.completed;
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLES
+    volatile uint32_t *vehicle_tag = hc_live_vehicles[metrics.completed%4];
+    for (unsigned i = 0; i < HC_VIEWS; ++i) vehicle_tag[i+1] = staged_vehicles[i];
+    vehicle_tag[0] = metrics.completed;
 #endif
 #ifdef HC_RENDER_PROBE_AMMO
     volatile uint32_t *ammo_tag = hc_live_ammo+(metrics.completed%4)*AMMO_TAG_WORDS;
@@ -2918,7 +4537,7 @@ static void draw(void)
 #ifdef HC_RENDER_PROBE_COMBINED
 static HcSaturnFrontend front;
 static HcSaturnMatchMenu match_menu;
-static const HcCalibrationPolicy front_policy = {12,3,3600,6,2,2,24,32,512,64,128};
+static const HcCalibrationPolicy front_policy = {12,3,3600,6,2,2,24,32,512,28,52};
 static uint32_t front_started, front_intro_starts;
 static bool front_scene_enabled, front_match, front_music;
 volatile uint32_t hc_combined_export[8];
@@ -2926,7 +4545,7 @@ volatile uint32_t hc_combined_menu_scene[3];
 volatile uint32_t hc_combined_match_menu[2];
 volatile uint32_t hc_combined_recovery[3];
 
-static void open_frontend(void)
+static __attribute__((optimize("Os"), noinline)) void open_frontend(void)
 {
     HcSaturnGame *game = &interactive.game;
     require(hc_game_input_init(&game->controls, &game->session, &front_policy));
@@ -2938,20 +4557,44 @@ static void open_frontend(void)
     front_match = false;
 }
 
-static void recover_combined_match(HcStatus status);
+static __attribute__((optimize("Os"), noinline)) void recover_combined_match(HcStatus status);
 
-static void start_frontend_match(void)
+static __attribute__((optimize("Os"), noinline)) void start_frontend_match(void)
 {
     HcSaturnGame *game = &interactive.game;
     const HcSessionLaunch *launch = &game->session.launch;
     const HcMatchOptions *options = &launch->options;
-    bool supported_weapons =
-        (options->gun1 == HC_ASSAULT_RIFLE || options->gun1 == HC_PISTOL) &&
-        (options->gun2 < 0 || options->gun2 == HC_ASSAULT_RIFLE || options->gun2 == HC_PISTOL);
-#ifdef HC_RENDER_PROBE_COMBINED_SHOTGUN
-    supported_weapons |= options->gun1 == HC_SHOTGUN && options->gun2 < 0;
+    bool supported_weapons = false;
+    if (options->map < HC_MAPS && options->roster.humans && options->roster.humans <= HC_VIEWS &&
+        (unsigned)options->gun1 < HC_WEAPONS && (options->gun2 < 0 || options->gun2 < HC_WEAPONS)) {
+#ifdef HC_RENDER_PROBE_VIEWMODEL_BANDED
+        supported_weapons = true;
+#elif defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_VIEWMODEL_RESERVE)
+        const HcEdition map_ed = hc_maps[options->map].edition;
+        const unsigned map_layout = options->roster.humans - 1u;
+        supported_weapons = hc_viewmodel_texture_slots[weapon_edition(map_ed, options->gun1)][map_layout][options->gun1] > 0u &&
+            (options->gun2 < 0 || hc_viewmodel_texture_slots[weapon_edition(map_ed, (unsigned)options->gun2)][map_layout][options->gun2] > 0u);
+#ifdef HC_RENDER_PROBE_PLASMA
+        if (options->gun1 == HC_PLASMA_PISTOL || options->gun2 == HC_PLASMA_PISTOL)
+            supported_weapons = supported_weapons && hc_plasma_texture_slots[map_ed][map_layout] > 0u;
 #endif
-    bool supported_mode = options->mode == HC_GAME_SLAYER;
+#else
+        supported_weapons =
+            (options->gun1 == HC_ASSAULT_RIFLE || options->gun1 == HC_PISTOL) &&
+            (options->gun2 < 0 || options->gun2 == HC_ASSAULT_RIFLE || options->gun2 == HC_PISTOL);
+#ifdef HC_RENDER_PROBE_COMBINED_SHOTGUN
+        supported_weapons |= options->gun2 < 0 && (options->gun1 == HC_SHOTGUN ||
+            (options->gun1 == HC_ROCKET_LAUNCHER && options->roster.humans == 2));
+#endif
+#ifdef HC_RENDER_PROBE_COMBINED_SNIPER
+        supported_weapons |= options->gun2 < 0 && options->roster.humans == 2 && options->gun1 == HC_SNIPER_RIFLE;
+#endif
+#ifdef HC_RENDER_PROBE_PLASMA
+        supported_weapons |= options->gun2 < 0 && options->gun1 == HC_PLASMA_PISTOL;
+#endif
+#endif
+    }
+    bool supported_mode = options->mode == HC_GAME_SLAYER && launch->game_variant < HC_MENU_GAME_COUNT;
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
     supported_mode |= options->mode == HC_GAME_CTF && options->roster.humans + options->roster.bots >= 2;
 #endif
@@ -2981,6 +4624,9 @@ static void start_frontend_match(void)
     combined_map = options->map;
     active_views = options->roster.humans;
     hc_render_benchmark[2] = active_views;
+    hc_saturn_menu_set_diag(0u, 0u, 0u);
+    hc_render_boot_stage = 0u;
+    hc_render_frame_phase = 0u;
     status = open_streamed_patches((uint8_t *)(JO_WORK_RAM_LOW + arena_bytes));
     if (status == HC_OK) status = open_interactive_match();
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
@@ -2995,10 +4641,25 @@ static void start_frontend_match(void)
     hc_combined_export[2] = options->map;
 }
 
-static void return_to_frontend(void)
+static __attribute__((optimize("Os"), noinline)) void return_to_frontend(void)
 {
+#ifdef HC_SATURN_FEEDBACK_AUDIO
+    hc_saturn_feedback_audio_stop(&feedback_audio);
+#endif
+#ifdef HC_RENDER_PROBE_FP_ARM_MASK
+#ifdef HC_RENDER_PROBE_PLAYER_HUD
+    hc_saturn_player_hud_bind_fp_arm_mask(&player_hud, NULL);
+#endif
+    hc_saturn_fp_arm_mask_close(&fp_arm_mask);
+#endif
+#ifdef HC_SATURN_PLASMA_METER_DISC
+    hc_saturn_plasma_meter_close();
+#endif
 #ifdef HC_RENDER_PROBE_PLAYER_HUD
     hc_saturn_player_hud_hide();
+#endif
+#ifdef HC_RENDER_PROBE_SKYBOX
+    if (hc_saturn_skybox_active()) hc_saturn_skybox_close();
 #endif
 #ifdef HC_RENDER_PROBE_MUZZLE
     hc_saturn_muzzle_close();
@@ -3020,13 +4681,45 @@ static void return_to_frontend(void)
     ++hc_combined_export[3];
 }
 
-static void recover_combined_match(HcStatus status)
+static __attribute__((optimize("Os"), noinline)) void recover_combined_match(HcStatus status)
 {
+    extern volatile uint32_t hc_render_scene_fault[5];
+    extern volatile uint32_t hc_render_patch_fault[5];
+    uint8_t diag_sub = 0u;
+#if defined(HC_RENDER_PROBE_SELECTIVE_MAP) && !defined(JO_COMPILE_WITH_RAM_CARD_SUPPORT)
+    diag_sub |= (uint8_t)((map_expansion_state > 0 ? 1u : map_expansion_state < 0 ? 2u : 0u) << 6);
+#endif
+    if (hc_render_scene_fault[0]) diag_sub |= (uint8_t)(hc_render_scene_fault[0] & 0x3Fu);
+    else if (hc_render_patch_fault[0]) diag_sub |= (uint8_t)((0x10u + hc_render_patch_fault[0]) & 0x3Fu);
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+    else if (hc_stream_input_fault[0]) diag_sub |= (uint8_t)((0x20u + hc_stream_input_fault[0]) & 0x3Fu);
+    else if (hc_render_backing_fault[4]) diag_sub |= 0x3Eu;
+#endif
+    hc_saturn_menu_set_diag((uint8_t)hc_render_boot_stage, (uint8_t)hc_render_frame_phase, diag_sub);
     hc_combined_recovery[0] = status;
     hc_combined_recovery[1] = hc_render_frame_phase;
     require(hc_saturn_scene_recover());
 #ifdef HC_RENDER_PROBE_VIEWMODELS
     if (viewmodels.views) require(hc_saturn_viewmodels_close(&viewmodels));
+#endif
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+    if (shield_fx.ready) require(hc_saturn_shield_fx_close(&shield_fx));
+#endif
+#ifdef HC_RENDER_PROBE_PROJ_FX
+    if (proj_layer.ready) require(hc_saturn_projectiles_close(&proj_layer));
+#endif
+#ifdef HC_RENDER_PROBE_TELEPORTERS
+    if (teleporter_layer.ready) require(hc_saturn_teleporters_close(&teleporter_layer));
+#endif
+#ifdef HC_RENDER_PROBE_SKYBOX
+    if (hc_saturn_skybox_active()) hc_saturn_skybox_close();
+#endif
+#ifdef HC_RENDER_PROBE_VEHICLES
+    require(hc_saturn_vehicles_close());
+#ifdef HC_RENDER_PROBE_VEHICLE_HYBRID_DISC
+    vehicle_hybrid_geom = (HcBuffer){0};
+    vehicle_hybrid_geom_bytes = 0u;
+#endif
 #endif
 #ifdef HC_RENDER_PROBE_ACTORS
     if (actors.humans) require(hc_saturn_actors_close(&actors));
@@ -3034,7 +4727,8 @@ static void recover_combined_match(HcStatus status)
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
     if (ctf_flags.ready) require(hc_saturn_ctf_flags_close(&ctf_flags));
 #endif
-    require(hc_saturn_game_abort(&interactive.game, status));
+    const HcStatus abort_status = (status == HC_OK || status == HC_NOT_READY) ? HC_IO_ERROR : status;
+    require(hc_saturn_game_abort(&interactive.game, abort_status));
     return_to_frontend();
     ++hc_combined_recovery[2];
 }
@@ -3057,6 +4751,34 @@ static void combined_frame(void)
             require(hc_saturn_match_menu_update(&match_menu, &game->session, &game->match, &game->controls));
 #ifdef HC_RENDER_PROBE_PLAYER_HUD
             if (game->session.phase == HC_SESSION_PLAYING) {
+                for (unsigned eye = 0u; eye < active_views && eye < HC_HUMANS; ++eye) {
+                    const uint8_t port = game->session.launch.human_port[eye];
+                    const HcInputState *pad = (port < HC_HUMANS) ? &game->controls.pads[port] : NULL;
+                    const HcMatchActor *wactor = &game->match.actors[eye];
+                    uint8_t use_label = HC_HUD_USE_RELOAD;
+                    if (pad && pad->wheel_open) {
+#ifdef HC_MATCH_WARTHOGS
+                        if (hc_match_vehicle_occupant(&game->match, eye, NULL))
+                            use_label = HC_HUD_USE_EXIT;
+                        else if (hc_match_warthog_use(&game->match, eye))
+                            use_label = HC_HUD_USE_BOARD;
+                        else
+#endif
+                        if (hc_match_weapon_use(&game->match, (uint8_t)eye))
+                            use_label = HC_HUD_USE_PICKUP;
+                    }
+                    const HcSaturnHudWheel wheel = {
+                        .open = pad ? pad->wheel_open : 0u,
+                        .slot = pad ? pad->wheel_slot : 0u,
+                        .chord_flash = pad ? pad->wheel_chord_flash : 0u,
+                        .use_label = use_label,
+                        .crouched = wactor->stance ? 1u : 0u,
+                        .zoomed = wactor->zoom_level > 0u ? 1u : 0u,
+                        .next_plasma = (wactor->selected_grenade == HC_FRAG) ? 1u : 0u,
+                        .sandbox = game->session.launch.options.radial_weapon_cycle ? 1u : 0u
+                    };
+                    hc_saturn_player_hud_set_wheel(&player_hud, eye, &wheel);
+                }
                 status = hc_saturn_player_hud_present(&player_hud, &game->match, &game->session,
                     &match_menu.font, game->scoreboard_mask, hc_saturn_scene_metrics().completed);
                 if (status != HC_OK) recover_combined_match(status);
@@ -3105,7 +4827,7 @@ static void combined_frame(void)
 }
 #endif
 
-void jo_main(void)
+__attribute__((optimize("Os"))) void jo_main(void)
 {
 #ifndef HC_RENDER_PROBE_STREAM
     jo_color patch[48] __attribute__((aligned(4)));

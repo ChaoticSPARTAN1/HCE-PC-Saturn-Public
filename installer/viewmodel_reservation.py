@@ -95,7 +95,7 @@ def _initializer(values):
     return "{" + ", ".join(_initializer(value) if isinstance(value, list) else str(value) for value in values) + "}"
 
 
-def reservation_header(normal, packed=None):
+def reservation_header(normal, packed=None, *, resident_plasma=False):
     """Generate dimensions and index checks for the runtime's loadout preflight."""
     frames, normal_crc = _frames(normal)
     thermal_frames, thermal_crc = _frames(packed, packed=True) if packed is not None else ({}, 0)
@@ -116,7 +116,7 @@ def reservation_header(normal, packed=None):
                                          required=required, pool=weapon == SHOTGUN))
             normal_table[edition].append(measures)
             thermal_table[edition].append(_measure(thermal_frames, edition, layout, PLASMA, PLASMA_POSES,
-                                                   required=PLASMA_POSES, pool=True, upload=layout == 0))
+                                                   required=PLASMA_POSES, pool=True, upload=layout == 0 and not resident_plasma))
     result = ["#ifndef HC_VIEWMODEL_RESERVE_H", "#define HC_VIEWMODEL_RESERVE_H", '#include "hc/core.h"',
               f"#define HC_VIEWMODEL_INDEX_CRC UINT32_C(0x{normal_crc:08x})",
               f"#define HC_PLASMA_INDEX_CRC UINT32_C(0x{thermal_crc:08x})", ""]

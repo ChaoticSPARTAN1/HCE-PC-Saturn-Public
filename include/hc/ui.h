@@ -16,7 +16,7 @@ typedef struct { HcRoster roster; uint8_t map, difficulty, score_limit;
     HcGameMode mode;
     HcWeaponId gun1; int8_t gun2; uint8_t suicide, ladders, pistol_mode;
     uint8_t vehicles[2][HC_VEHICLE_COUNT]; uint16_t respawn_seconds;
-    uint8_t radial_solo_diagnostic; uint16_t time_limit_seconds;
+    uint8_t radial_weapon_cycle; uint16_t time_limit_seconds;
     uint8_t vehicle_set[2]; } HcMatchOptions;
 struct HcMenuState;
 struct HcMenuResult;

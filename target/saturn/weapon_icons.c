@@ -45,7 +45,8 @@ HcStatus hc_saturn_weapon_icon_find(const HcSaturnWeaponIcons *icons, HcEdition 
     if (!icons || !icons->data || icons->count != ICON_COUNT || !out ||
         (unsigned)edition > HC_PC || (unsigned)layout > HC_FP_SPLIT || (unsigned)weapon >= HC_WEAPONS)
         return HC_INVALID_ARGUMENT;
-    const uint32_t key = icon_key(edition,layout,weapon);
+    const HcEdition effective_edition = weapon >= HC_FUEL_ROD ? HC_PC : edition;
+    const uint32_t key = icon_key(effective_edition,layout,weapon);
     unsigned low = 0, high = icons->count;
     while (low < high) {
         const unsigned mid = low + (high - low) / 2;

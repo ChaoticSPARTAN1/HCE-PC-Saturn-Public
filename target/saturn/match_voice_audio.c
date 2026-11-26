@@ -1,10 +1,12 @@
 #include "match_voice_audio.h"
 #include "hc/audio_pcm.h"
+#include "hc/game_sfx.h"
 #include "sound_layout.h"
 #include <string.h>
 
 enum { ANNOUNCER_CHANNEL = 8, DEATH_CHANNEL = 12, RESPAWN_CHANNEL = 13,
-       STREAM_GUARD_FRAMES = 64 };
+       STREAM_GUARD_FRAMES = 64,
+       MAX_RESIDENT_VOICE_ROWS = HC_RESIDENT_MATCH_VOICE_COUNT + HC_DEATH_VOICE_VARIANTS - 1 };
 
 static const uint8_t cue_ids[] = {
     HC_VOICE_SLAYER, HC_VOICE_RESPAWN_COUNTDOWN, HC_VOICE_RESPAWN, HC_VOICE_DEATH_QUIET
@@ -12,11 +14,22 @@ static const uint8_t cue_ids[] = {
 static const uint8_t channels[] = {
     ANNOUNCER_CHANNEL, RESPAWN_CHANNEL, RESPAWN_CHANNEL, DEATH_CHANNEL
 };
-static const uint8_t streamed_cues[HC_MATCH_ANNOUNCER_COUNT] = {
-    HC_VOICE_GAME_OVER, HC_VOICE_BLUE_FLAG_TAKEN, HC_VOICE_BLUE_FLAG_RETURNED, HC_VOICE_BLUE_FLAG_CAPTURED,
-    HC_VOICE_RED_FLAG_TAKEN, HC_VOICE_RED_FLAG_RETURNED, HC_VOICE_RED_FLAG_CAPTURED, HC_VOICE_DOUBLE_KILL,
-    HC_VOICE_TRIPLE_KILL, HC_VOICE_KILLTACULAR, HC_VOICE_RUNNING_RIOT, HC_VOICE_KILLING_SPREE,
-    HC_VOICE_SLAYER, HC_VOICE_CAPTURE_THE_FLAG
+static const uint8_t valid_stream_cues[HC_MATCH_ANNOUNCER_COUNT] = {
+    HC_VOICE_PLAY_BALL, HC_VOICE_GAME_OVER,
+    HC_VOICE_ONE_MINUTE_TO_WIN, HC_VOICE_THIRTY_SECONDS_TO_WIN,
+    HC_VOICE_RED_ONE_MINUTE, HC_VOICE_RED_THIRTY_SECONDS,
+    HC_VOICE_BLUE_ONE_MINUTE, HC_VOICE_BLUE_THIRTY_SECONDS,
+    HC_VOICE_BLUE_FLAG_TAKEN, HC_VOICE_BLUE_FLAG_RETURNED, HC_VOICE_BLUE_FLAG_CAPTURED,
+    HC_VOICE_RED_FLAG_TAKEN, HC_VOICE_RED_FLAG_RETURNED, HC_VOICE_RED_FLAG_CAPTURED,
+    HC_VOICE_DOUBLE_KILL, HC_VOICE_TRIPLE_KILL, HC_VOICE_KILLTACULAR,
+    HC_VOICE_RUNNING_RIOT, HC_VOICE_KILLING_SPREE,
+    HC_VOICE_ODDBALL, HC_VOICE_RACE, HC_VOICE_SLAYER, HC_VOICE_CAPTURE_THE_FLAG,
+    HC_VOICE_WARTHOG, HC_VOICE_GHOST, HC_VOICE_SCORPION,
+    HC_VOICE_FLAG_DROPPED,
+    HC_VOICE_TEAM_KOTH, HC_VOICE_TEAM_ODDBALL, HC_VOICE_TEAM_RACE,
+    HC_VOICE_TEAM_SLAYER, HC_VOICE_KING_OF_THE_HILL,
+    HC_VOICE_BLUE_TEAM_CTF, HC_VOICE_RED_TEAM_CTF,
+    HC_VOICE_HILL_CONTESTED, HC_VOICE_HILL_CONTROLLED, HC_VOICE_HILL_OCCUPIED
 };
 static HcSaturnMatchVoice *clock_owner;
 
@@ -25,6 +38,13 @@ _Static_assert(RESPAWN_CHANNEL < JO_SOUND_MAX_CHANNEL &&
                ANNOUNCER_CHANNEL == HC_SATURN_WEAPON_CHANNEL+HC_SATURN_WEAPON_CHANNELS &&
                DEATH_CHANNEL == HC_SATURN_GRENADE_CHANNEL+HC_SATURN_GRENADE_CHANNELS,
                "Match voice uses the remaining logical channels");
+
+static bool is_valid_stream_cue(uint32_t cue)
+{
+    for (unsigned i = 0; i < HC_MATCH_ANNOUNCER_COUNT; ++i)
+        if (valid_stream_cues[i] == cue) return true;
+    return false;
+}
 
 static uint32_t read_be32(const uint8_t *p)
 {
@@ -41,13 +61,29 @@ static uint16_t stream_timer(void)
     return (uint16_t)(high << 8 | low);
 }
 
-static uint64_t stream_now(void)
+static uint32_t stream_played_frames(const HcSaturnMatchVoice *audio)
 {
     unsigned int saved = __jo_core_disable_interrupts();
-    uint64_t value = clock_owner->stream_clock +
+    uint64_t now = clock_owner->stream_clock +
         (uint64_t)(uint16_t)(stream_timer() - clock_owner->stream_previous_timer) * clock_owner->stream_clock_scale;
+    uint32_t vblanks = __jo_core_vblank_count - audio->stream_vblank_start;
     __jo_core_restore_interrupts(saved);
-    return value;
+    uint32_t frt_played = (uint32_t)((now - audio->stream_began) >> 32);
+    uint32_t refresh = (uint32_t)jo_core_get_refresh_rate();
+    uint32_t vblank_played = (uint32_t)(((uint64_t)vblanks * 22050u) / refresh);
+    return frt_played >= vblank_played ? frt_played : vblank_played;
+}
+
+static bool stop_active_stream(HcSaturnMatchVoice *audio)
+{
+    unsigned int saved = __jo_core_disable_interrupts();
+    bool was_active = audio->stream_active != 0;
+    if (was_active) {
+        jo_audio_stop_channel(ANNOUNCER_CHANNEL);
+        audio->stream_active = 0;
+    }
+    __jo_core_restore_interrupts(saved);
+    return was_active;
 }
 
 static void update_stream_clock(void)
@@ -57,6 +93,18 @@ static void update_stream_clock(void)
     clock_owner->stream_clock +=
         (uint64_t)(uint16_t)(now - clock_owner->stream_previous_timer) * clock_owner->stream_clock_scale;
     clock_owner->stream_previous_timer = now;
+    if (clock_owner->stream_active &&
+        (__jo_core_vblank_count - clock_owner->stream_vblank_start) >= clock_owner->stream_vblank_limit) {
+        jo_audio_stop_channel(ANNOUNCER_CHANNEL);
+        clock_owner->stream_active = 0;
+        const HcSaturnAnnouncerRow *row = &clock_owner->announcer[clock_owner->stream_cue];
+        if (clock_owner->stream_next_block * HC_MATCH_ANNOUNCER_BLOCK_FRAMES < row->frames) {
+            clock_owner->stream_last_fault = HC_CAPACITY;
+            ++clock_owner->stream_failures;
+        } else {
+            ++clock_owner->stream_finished;
+        }
+    }
 }
 
 static HcStatus load_stream_index(HcSaturnMatchVoice *audio, unsigned map, HcBuffer work)
@@ -65,23 +113,33 @@ static HcStatus load_stream_index(HcSaturnMatchVoice *audio, unsigned map, HcBuf
     HcStatus status = hc_saturn_disc_open(&file,"MATCHANN.HVA");
     if (status != HC_OK) return status;
     const uint8_t *p = work.data;
+    uint32_t count = 0;
     status = hc_saturn_disc_read(&file,0,HC_DISC_SECTOR_BYTES,&work);
-    if (status == HC_OK && (memcmp(p,"HCVA",4) || read_be32(p+4) != 1 ||
-        read_be32(p+8) != HC_MAPS || read_be32(p+12) != HC_MATCH_ANNOUNCER_COUNT))
-        status = HC_INTEGRITY;
+    if (status == HC_OK) {
+        count = read_be32(p+12);
+        if (memcmp(p,"HCVA",4) || read_be32(p+4) != 1 || read_be32(p+8) != HC_MAPS ||
+            !count || count > HC_MATCH_ANNOUNCER_COUNT || count * 20u > HC_DISC_SECTOR_BYTES)
+            status = HC_INTEGRITY;
+    }
     if (status == HC_OK) status = hc_saturn_disc_read(&file,(map+1)*HC_DISC_SECTOR_BYTES,HC_DISC_SECTOR_BYTES,&work);
-    for (unsigned i = 0; status == HC_OK && i < HC_MATCH_ANNOUNCER_COUNT; ++i) {
+    uint64_t seen_cues = 0;
+    for (unsigned i = 0; status == HC_OK && i < count; ++i) {
         uint32_t cue = read_be32(p), offset = read_be32(p+4), crc_at = read_be32(p+8);
         uint32_t frames = read_be32(p+12), crc = read_be32(p+16);
         p += 20;
-        if (cue != streamed_cues[i] || !frames || frames > UINT16_MAX ||
+        if (!is_valid_stream_cue(cue) || (seen_cues & (UINT64_C(1) << cue)) ||
+            !frames || frames > UINT16_MAX ||
             offset < (HC_MAPS+1)*HC_DISC_SECTOR_BYTES || offset % HC_DISC_SECTOR_BYTES ||
             crc_at > file.bytes || file.bytes-crc_at < HC_DISC_SECTOR_BYTES ||
             (uint64_t)offset + ((frames+HC_MATCH_ANNOUNCER_BLOCK_FRAMES-1)/HC_MATCH_ANNOUNCER_BLOCK_FRAMES)*
             HC_MATCH_ANNOUNCER_BLOCK_BYTES != crc_at)
             status = HC_INTEGRITY;
-        else audio->announcer[i] = (HcSaturnAnnouncerRow){offset,crc_at,frames,crc,(uint8_t)cue};
+        else {
+            seen_cues |= UINT64_C(1) << cue;
+            audio->announcer[i] = (HcSaturnAnnouncerRow){offset,crc_at,crc,(uint16_t)frames,(uint8_t)cue};
+        }
     }
+    if (status == HC_OK) audio->announcer_count = (uint8_t)count;
     hc_saturn_disc_close(&file);
     return status;
 }
@@ -101,7 +159,8 @@ static HcStatus fill_stream_block(HcSaturnMatchVoice *audio, HcSaturnDiscFile *f
             return HC_INTEGRITY;
     }
     if (playing) {
-        uint32_t upload_started = (uint32_t)((stream_now()-audio->stream_began) >> 32);
+        if (!audio->stream_active) return HC_OK;
+        uint32_t upload_started = stream_played_frames(audio);
         if (upload_started + STREAM_GUARD_FRAMES >= block * HC_MATCH_ANNOUNCER_BLOCK_FRAMES)
             return HC_CAPACITY;
     }
@@ -115,7 +174,7 @@ static HcStatus fill_stream_block(HcSaturnMatchVoice *audio, HcSaturnDiscFile *f
     return HC_OK;
 }
 
-static HcStatus start_stream(HcSaturnMatchVoice *audio, uint8_t index)
+static HcStatus start_stream(HcSaturnMatchVoice *audio, uint8_t index, uint8_t priority)
 {
     HcSaturnDiscFile file = {0};
     HcBuffer work = audio->stream_work;
@@ -133,32 +192,111 @@ static HcStatus start_stream(HcSaturnMatchVoice *audio, uint8_t index)
     }
     hc_saturn_disc_close(&file);
     if (status != HC_OK) return status;
+    const uint32_t refresh = (uint32_t)jo_core_get_refresh_rate();
+    const uint32_t vblank_limit = ((uint32_t)row->frames * refresh) / 22050u + 3u;
     jo_audio_play_sound_loop_on_channel(&audio->stream,ANNOUNCER_CHANNEL);
-    audio->stream_began = stream_now();
+    unsigned int saved = __jo_core_disable_interrupts();
+    audio->stream_began = audio->stream_clock +
+        (uint64_t)(uint16_t)(stream_timer() - audio->stream_previous_timer) * audio->stream_clock_scale;
+    audio->stream_vblank_start = __jo_core_vblank_count;
+    audio->stream_vblank_limit = vblank_limit;
     audio->stream_next_block = HC_MATCH_ANNOUNCER_RING_BLOCKS;
     audio->stream_last_service = 0;
+    audio->stream_priority = priority;
+    audio->stream_preempt = 0;
     audio->stream_active = 1;
+    __jo_core_restore_interrupts(saved);
     ++audio->stream_started;
+    return HC_OK;
+}
+
+static void write_voice_scsp_be16(volatile uint16_t *dest, const uint8_t *be16, uint32_t frames)
+{
+    for (uint32_t i = 0; i < frames; ++i)
+        dest[i] = (uint16_t)((uint16_t)be16[i*2u]<<8 | be16[i*2u+1u]);
+}
+
+static HcStatus upload_voice_half_rate(const HcAudioPcmView *clip, uint32_t *sound_offset,
+                                       uint32_t sound_end, bool optional, jo_sound *out, bool *loaded)
+{
+    const uint32_t half_frames = hc_game_sfx_half_rate_frames(clip->frames);
+    const uint32_t half_bytes = half_frames * 2u;
+    const uint32_t half_reserved = (half_bytes + 31u) & ~UINT32_C(31);
+    if (half_reserved > sound_end - *sound_offset) return optional ? HC_OK : HC_CAPACITY;
+    HcGameSfxHalfRate filter;
+    uint8_t chunk[512];
+    volatile uint16_t *dest = (volatile uint16_t *)(JO_SOUND_RAM + *sound_offset);
+    uint32_t pos = 0, written = 0;
+    HcStatus status = hc_game_sfx_half_rate_init(&filter, clip->frames);
+    if (status != HC_OK) return status;
+    while (pos < clip->frames) {
+        uint32_t step = clip->frames - pos < 256u ? clip->frames - pos : 256u;
+        status = hc_game_sfx_half_rate_step(&filter, clip->samples + pos * 2u, step,
+                                            chunk, sizeof(chunk) / 2u, &written);
+        if (status != HC_OK) return status;
+        write_voice_scsp_be16(dest, chunk, written);
+        dest += written;
+        pos += step;
+    }
+    status = hc_game_sfx_half_rate_finish(&filter, chunk, sizeof(chunk) / 2u, &written);
+    if (status != HC_OK) return status;
+    write_voice_scsp_be16(dest, chunk, written);
+    *out = (jo_sound){.resident = *sound_offset + 1u, .data_length = half_bytes,
+        .sample_rate = 11025, .volume = JO_MAX_AUDIO_VOLUME, .mode = JoSoundMono16Bit};
+    *sound_offset += half_reserved;
+    if (loaded) *loaded = true;
+    return HC_OK;
+}
+
+static HcStatus upload_voice_clip(const HcAudioPcmView *clip, uint32_t length, uint32_t read_bytes,
+                                  uint32_t *sound_offset, uint32_t sound_end, bool optional,
+                                  bool prefer_half_rate, jo_sound *out, bool *loaded)
+{
+    const uint32_t pcm_bytes = length - 32u;
+    const uint32_t reserved = (pcm_bytes + 31u) & ~UINT32_C(31);
+    const uint32_t dma_bytes = (pcm_bytes + 3u) & ~UINT32_C(3);
+    if (loaded) *loaded = false;
+    if (dma_bytes + 32u > read_bytes) return HC_INTEGRITY;
+    if (prefer_half_rate && clip->channels == 1 && clip->sample_rate == 22050)
+        return upload_voice_half_rate(clip, sound_offset, sound_end, optional, out, loaded);
+    if (reserved <= sound_end - *sound_offset) {
+        jo_dma_copy(clip->samples,(void *)(JO_SOUND_RAM + *sound_offset),dma_bytes);
+        *out = (jo_sound){.resident = *sound_offset + 1u, .data_length = pcm_bytes,
+            .sample_rate = (unsigned short)clip->sample_rate, .volume = JO_MAX_AUDIO_VOLUME,
+            .mode = clip->channels == 2 ? JoSoundStereo16Bit : JoSoundMono16Bit};
+        *sound_offset += reserved;
+        if (loaded) *loaded = true;
+        return HC_OK;
+    }
+    if (!optional) return HC_CAPACITY;
+    if (clip->channels == 1 && clip->sample_rate == 22050)
+        return upload_voice_half_rate(clip, sound_offset, sound_end, true, out, loaded);
     return HC_OK;
 }
 
 static HcStatus load_clips(HcSaturnMatchVoice *audio, HcSaturnDiscFile *file, unsigned map, HcBuffer work,
                            uint32_t sound_offset, uint32_t sound_end, unsigned first)
 {
-    uint32_t rows[HC_RESIDENT_MATCH_VOICE_COUNT][3];
+    uint32_t rows[MAX_RESIDENT_VOICE_ROWS][3];
     const uint8_t *header = work.data;
     HcStatus status = hc_saturn_disc_read(file,0,HC_DISC_SECTOR_BYTES,&work);
 
     if (status != HC_OK) return status;
+    const uint32_t row_count = read_be32(header+12);
     if (read_be32(header) != UINT32_C(0x48435631) || read_be32(header+4) != 1 ||
-        read_be32(header+8) != HC_MAPS || read_be32(header+12) != HC_RESIDENT_MATCH_VOICE_COUNT)
+        read_be32(header+8) != HC_MAPS ||
+        row_count < HC_RESIDENT_MATCH_VOICE_COUNT || row_count > MAX_RESIDENT_VOICE_ROWS ||
+        16u + (uint32_t)HC_MAPS * row_count * 12u > HC_DISC_SECTOR_BYTES)
         return HC_INTEGRITY;
-    const uint8_t *map_rows = header+16+map*HC_RESIDENT_MATCH_VOICE_COUNT*12;
-    for (unsigned i = 0; i < HC_RESIDENT_MATCH_VOICE_COUNT; ++i)
+    const uint8_t *map_rows = header+16+map*row_count*12;
+    for (unsigned i = 0; i < row_count; ++i)
         for (unsigned column = 0; column < 3; ++column)
             rows[i][column] = read_be32(map_rows+i*12+column*4);
 
-    for (unsigned i = first; i < HC_RESIDENT_MATCH_VOICE_COUNT; ++i) {
+    for (unsigned i = first; i < row_count; ++i) {
+        const bool optional = i >= HC_RESIDENT_MATCH_VOICE_COUNT;
+        const bool is_death = i >= HC_RESIDENT_MATCH_VOICE_COUNT - 1u;
+        const bool prefer_half = is_death && (first > 0 || optional);
         const uint32_t offset = rows[i][0], length = rows[i][1];
         if (offset < HC_DISC_SECTOR_BYTES || offset % HC_DISC_SECTOR_BYTES || length < 32 ||
             length > work.capacity || length > 32u + 65535u * 4u)
@@ -170,17 +308,22 @@ static HcStatus load_clips(HcSaturnMatchVoice *audio, HcSaturnDiscFile *file, un
         HcAudioPcmView clip;
         status = hc_audio_pcm_open(work.data,length,&clip);
         if (status != HC_OK) return status;
-        const uint32_t pcm_bytes = length-32;
-        const uint32_t reserved = (pcm_bytes+31) & ~UINT32_C(31);
-        const uint32_t dma_bytes = (pcm_bytes+3) & ~UINT32_C(3);
-        if (dma_bytes+32 > read_bytes) return HC_INTEGRITY;
-        if (reserved > sound_end-sound_offset)
-            return HC_CAPACITY;
-        jo_dma_copy(clip.samples,(void *)(JO_SOUND_RAM+sound_offset),dma_bytes);
-        audio->clips[i] = (jo_sound){.resident = sound_offset+1, .data_length = pcm_bytes,
-            .sample_rate = (unsigned short)clip.sample_rate, .volume = JO_MAX_AUDIO_VOLUME,
-            .mode = clip.channels == 2 ? JoSoundStereo16Bit : JoSoundMono16Bit};
-        sound_offset += reserved;
+        if (!optional) {
+            status = upload_voice_clip(&clip,length,read_bytes,&sound_offset,sound_end,false,
+                                       prefer_half,&audio->clips[i],NULL);
+            if (status != HC_OK) return status;
+            if (i == HC_RESIDENT_MATCH_VOICE_COUNT - 1u) {
+                audio->death_variants[0] = audio->clips[i];
+                audio->death_variant_count = 1;
+            }
+        } else if (audio->death_variant_count < HC_DEATH_VOICE_VARIANTS) {
+            jo_sound extra = {0};
+            bool loaded = false;
+            status = upload_voice_clip(&clip,length,read_bytes,&sound_offset,sound_end,true,
+                                       prefer_half,&extra,&loaded);
+            if (status != HC_OK) return status;
+            if (loaded) audio->death_variants[audio->death_variant_count++] = extra;
+        }
     }
     return HC_OK;
 }
@@ -247,26 +390,57 @@ HcStatus hc_saturn_match_voice_open_stream(HcSaturnMatchVoice *audio, unsigned m
     return HC_OK;
 }
 
+static void enqueue_stream_cue(HcSaturnMatchVoice *audio, uint8_t index, uint8_t prio)
+{
+    for (unsigned i = 0; i < audio->stream_count; ++i) {
+        if (audio->stream_queue[i] == index) return;
+    }
+    if (audio->stream_active && prio >= HC_VOICE_PRIO_OBJECTIVE && prio > audio->stream_priority)
+        audio->stream_preempt = 1;
+    unsigned insert = audio->stream_count;
+    while (insert && prio > audio->stream_queue_prio[insert - 1u]) --insert;
+    if (audio->stream_count == HC_MATCH_ANNOUNCER_QUEUE) {
+        ++audio->busy;
+        if (insert >= HC_MATCH_ANNOUNCER_QUEUE) return;
+        for (unsigned i = HC_MATCH_ANNOUNCER_QUEUE - 1u; i > insert; --i) {
+            audio->stream_queue[i] = audio->stream_queue[i - 1u];
+            audio->stream_queue_prio[i] = audio->stream_queue_prio[i - 1u];
+        }
+    } else {
+        for (unsigned i = audio->stream_count; i > insert; --i) {
+            audio->stream_queue[i] = audio->stream_queue[i - 1u];
+            audio->stream_queue_prio[i] = audio->stream_queue_prio[i - 1u];
+        }
+        ++audio->stream_count;
+    }
+    audio->stream_queue[insert] = index;
+    audio->stream_queue_prio[insert] = prio;
+}
+
 void hc_saturn_match_voice_emit(void *context, const HcMatchVoiceEvent *event)
 {
     HcSaturnMatchVoice *audio = context;
-    if (!audio || !audio->ready) return;
+    if (!audio || !audio->ready || !event) return;
     for (unsigned i = 0; i < HC_RESIDENT_MATCH_VOICE_COUNT; ++i) {
         if (cue_ids[i] != event->cue || !audio->clips[i].resident) continue;
         if (jo_audio_is_channel_playing(channels[i])) {
             ++audio->busy;
             return;
         }
-        jo_audio_play_sound_on_channel(&audio->clips[i],channels[i]);
+        jo_sound *clip = &audio->clips[i];
+        if (event->cue == HC_VOICE_DEATH_QUIET && audio->death_variant_count)
+            clip = &audio->death_variants[event->variant % audio->death_variant_count];
+        jo_audio_play_sound_on_channel(clip,channels[i]);
         audio->last_tick[i] = event->tick;
         ++audio->started[i];
         return;
     }
     if (audio->stream_callback) {
-        for (uint8_t i = 0; i < HC_MATCH_ANNOUNCER_COUNT; ++i) {
-            if (streamed_cues[i] != event->cue) continue;
-            if (audio->stream_count == HC_MATCH_ANNOUNCER_QUEUE) ++audio->busy;
-            else audio->stream_queue[audio->stream_count++] = i;
+        for (uint8_t i = 0; i < audio->announcer_count; ++i) {
+            if (audio->announcer[i].cue != event->cue) continue;
+            uint8_t prio = event->priority ? event->priority :
+                (uint8_t)hc_match_voice_priority((HcMatchVoice)event->cue);
+            enqueue_stream_cue(audio,i,prio);
             return;
         }
     }
@@ -276,20 +450,24 @@ void hc_saturn_match_voice_emit(void *context, const HcMatchVoiceEvent *event)
 void hc_saturn_match_voice_service(HcSaturnMatchVoice *audio)
 {
     if (!audio || !audio->stream_callback || !audio->ready) return;
+    if (audio->stream_active && audio->stream_preempt) {
+        audio->stream_preempt = 0;
+        if (stop_active_stream(audio)) ++audio->stream_preempted;
+    }
     if (audio->stream_active) {
         const HcSaturnAnnouncerRow *row = &audio->announcer[audio->stream_cue];
-        uint32_t played = (uint32_t)((stream_now() - audio->stream_began) >> 32);
-        uint32_t gap = played - audio->stream_last_service;
+        uint32_t played = stream_played_frames(audio);
+        uint32_t gap = played >= audio->stream_last_service ? played - audio->stream_last_service : 0u;
         audio->stream_last_service = played;
         if (gap > audio->stream_max_service_gap) audio->stream_max_service_gap = gap;
-        if (played >= row->frames + STREAM_GUARD_FRAMES) {
-            jo_audio_stop_channel(ANNOUNCER_CHANNEL);
-            audio->stream_active = 0;
-            if (audio->stream_next_block * HC_MATCH_ANNOUNCER_BLOCK_FRAMES < row->frames) {
-                audio->stream_last_fault = HC_CAPACITY;
-                ++audio->stream_failures;
-            } else {
-                ++audio->stream_finished;
+        if (played >= (uint32_t)row->frames + STREAM_GUARD_FRAMES) {
+            if (stop_active_stream(audio)) {
+                if (audio->stream_next_block * HC_MATCH_ANNOUNCER_BLOCK_FRAMES < row->frames) {
+                    audio->stream_last_fault = HC_CAPACITY;
+                    ++audio->stream_failures;
+                } else {
+                    ++audio->stream_finished;
+                }
             }
         }
         while (audio->stream_active) {
@@ -302,14 +480,15 @@ void hc_saturn_match_voice_service(HcSaturnMatchVoice *audio)
                 hc_saturn_disc_open(&file,"MATCHANN.HVA") : HC_CAPACITY;
             if (status == HC_OK) status = fill_stream_block(audio,&file,block,true);
             hc_saturn_disc_close(&file);
-            uint32_t after = (uint32_t)((stream_now() - audio->stream_began) >> 32);
-            uint32_t elapsed = after - played;
+            if (!audio->stream_active) break;
+            uint32_t after = stream_played_frames(audio);
+            uint32_t elapsed = after >= played ? after - played : 0u;
             if (elapsed > audio->stream_max_refill) audio->stream_max_refill = elapsed;
             if (status != HC_OK || after >= deadline) {
-                jo_audio_stop_channel(ANNOUNCER_CHANNEL);
-                audio->stream_active = 0;
-                audio->stream_last_fault = status != HC_OK ? status : HC_CAPACITY;
-                ++audio->stream_failures;
+                if (stop_active_stream(audio)) {
+                    audio->stream_last_fault = status != HC_OK ? status : HC_CAPACITY;
+                    ++audio->stream_failures;
+                }
             } else {
                 uint32_t headroom = deadline - after;
                 if (headroom < audio->stream_min_headroom) audio->stream_min_headroom = headroom;
@@ -321,9 +500,11 @@ void hc_saturn_match_voice_service(HcSaturnMatchVoice *audio)
     }
     if (!audio->stream_active && audio->stream_count && !jo_audio_is_channel_playing(ANNOUNCER_CHANNEL)) {
         uint8_t index = audio->stream_queue[0];
+        uint8_t prio = audio->stream_queue_prio[0];
         --audio->stream_count;
         memmove(audio->stream_queue,audio->stream_queue+1,audio->stream_count);
-        HcStatus status = start_stream(audio,index);
+        memmove(audio->stream_queue_prio,audio->stream_queue_prio+1,audio->stream_count);
+        HcStatus status = start_stream(audio,index,prio);
         if (status != HC_OK) {
             audio->stream_last_fault = status;
             ++audio->stream_failures;
@@ -339,7 +520,7 @@ void hc_saturn_match_voice_stop(HcSaturnMatchVoice *audio)
     if (audio->stream_callback) jo_core_remove_vblank_callback(audio->stream_callback);
     if (clock_owner == audio) clock_owner = NULL;
     audio->stream_callback = 0;
-    audio->stream_count = audio->stream_active = 0;
+    audio->stream_count = audio->stream_active = audio->stream_preempt = 0;
     __jo_core_restore_interrupts(sr);
     audio->ready = 0;
 }

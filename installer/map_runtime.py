@@ -16,6 +16,7 @@ from .collision_materials import encode_contact_materials
 from .map_runtime_ladders import cook_ladders
 from .map_runtime_placements import cook_placements
 from .pc_cache_reader import PcCacheReader
+from .quad_merge import plan_bsp_quads
 from .source_catalog import MAPS
 from .source_models import multiplayer_models
 from .source_pack import PackLimits, _validate_world, encode_mesh, fixed, inspect_pack
@@ -35,6 +36,7 @@ INDEX_ENTRY = struct.Struct(">8I6i2I")
 GEOMETRY_HEADER = struct.Struct(">4s7I")
 TRIANGLE = struct.Struct(">6I")
 RUNTIME_TRIANGLE = struct.Struct(">4H")
+RUNTIME_QUAD = struct.Struct(">6H")
 SPAWN = struct.Struct(">3iIH6hH")
 MATERIAL = struct.Struct(">10I")
 TEXTURE_HEADER = struct.Struct(">8s6I32s")
@@ -184,24 +186,53 @@ def _geometry(mesh, metadata, bsps, limits, budget):
     return pages, vertices, triangles, vertices - len(referenced)
 
 
-def _projection_pages(pages, budget):
-    """Mirror positions and topology for the renderer's pre-baked materials."""
+def _projection_pages(pages, bsps, visibility_tables, page_limit, budget):
+    """Emit HCGP v4 native Saturn quad-merged projection pages per geometry page."""
     result = []
-    for page in pages:
-        budget.check()
-        _, _, bsp, first, count, vertices, stride, _ = GEOMETRY_HEADER.unpack_from(page.payload)
-        first_vertex = GEOMETRY_HEADER.size
-        first_face = first_vertex + vertices * stride
-        positions = {}
-        remap = []
-        for at in range(first_vertex, first_face, stride):
-            position = page.payload[at:at + 12]
-            remap.append(positions.setdefault(position, len(positions)))
-        header = GEOMETRY_HEADER.pack(b"HCGP", 3, bsp, first, count, len(positions), 12, RUNTIME_TRIANGLE.size)
-        triangles = b"".join(RUNTIME_TRIANGLE.pack(remap[a], remap[b], remap[c], material)
-                             for a, b, c, material in RUNTIME_TRIANGLE.iter_unpack(page.payload[first_face:]))
-        result.append(Page(PROJECTION, bsp, first, count, header + b"".join(positions) + triangles, page.bounds))
-    return result
+    stats = {"primitives": 0, "merged_quads": 0, "standalone_triangles": 0, "pruned_slivers": 0}
+    for bsp, vis_table in zip(bsps, visibility_tables, strict=True):
+        bsp_id = bsp["index"]
+        bsp_pages = [page for page in pages if page.kind == GEOMETRY and page.bsp == bsp_id]
+        page_ranges = [(page.first, page.count) for page in bsp_pages]
+        plan = plan_bsp_quads(bsp, page_ranges, visibility=vis_table)
+        stats["primitives"] += plan.emitted_primitives
+        stats["merged_quads"] += plan.merged_quads
+        stats["standalone_triangles"] += plan.standalone_triangles
+        stats["pruned_slivers"] += plan.pruned_slivers
+        mat_pos_bytes = [
+            [struct.pack(">3i", fixed(v["position"][0], 16), fixed(-v["position"][2], 16), fixed(v["position"][1], 16))
+             for v in material["vertices"]]
+            for material in bsp["materials"]
+        ]
+        for page, prims in zip(bsp_pages, plan.primitives_by_page, strict=True):
+            budget.check()
+            positions = {}
+            records = []
+            prev_delta = -1
+            for prim in prims:
+                delta = prim.surface - page.first
+                if not 0 <= delta < page.count or delta <= prev_delta or delta > 65535:
+                    raise SourceError("INTEGRITY", "Projection primitive surface delta is invalid")
+                prev_delta = delta
+                pos_table = mat_pos_bytes[prim.material]
+                va = positions.setdefault(pos_table[prim.vertices[0]], len(positions))
+                vb = positions.setdefault(pos_table[prim.vertices[1]], len(positions))
+                vc = positions.setdefault(pos_table[prim.vertices[2]], len(positions))
+                vd = positions.setdefault(pos_table[prim.vertices[3]], len(positions)) if prim.is_quad else vc
+                if prim.is_quad and vd == vc:
+                    raise SourceError("INTEGRITY", "Merged quad collapsed onto degenerate triangle vertex")
+                if prim.material > 65535:
+                    raise SourceError("CAPACITY", "Projection material index exceeds runtime wire")
+                records.append(RUNTIME_QUAD.pack(va, vb, vc, vd, prim.material, delta))
+            if not records or len(positions) > 65536:
+                raise SourceError("CAPACITY", "Projection page exceeds native vertex or primitive bounds")
+            header = GEOMETRY_HEADER.pack(b"HCGP", 4, bsp_id, page.first, len(records), len(positions),
+                                          12, RUNTIME_QUAD.size)
+            payload = header + b"".join(positions) + b"".join(records)
+            if len(payload) > page_limit:
+                raise SourceError("CAPACITY", "Projection page exceeds its admission limit")
+            result.append(Page(PROJECTION, bsp_id, page.first, page.count, payload, page.bounds))
+    return result, stats
 
 
 def _scenario(reader, definitions, bsp_count, limits, budget):
@@ -455,8 +486,9 @@ def cook_maps(*, catalogue, source_build, output, layout_reader, definitions_roo
         page_limits = replace(limits, geometry_page_bytes=page_limit)
         pages, vertices, triangles, unreferenced = _geometry(source_chunks["mesh.bin"], metadata["mesh"], bsps,
                                                                page_limits, budget)
-        if triangles > 16384:
-            pages.extend(_projection_pages(pages, budget))
+        visibility = extract_visibility(reader, definitions, world, limits=VisibilityLimits(), cancel=stopped)
+        proj_pages, proj_stats = _projection_pages(pages, bsps, visibility.tables, page_limit, budget)
+        pages.extend(proj_pages)
         spawn, scenario, slayer, placements = _scenario(reader, definitions, len(bsps), limits, budget)
         pages.extend((spawn, scenario))
         placement_tables = cook_placements(reader, definitions, limits.scenario_records, budget)
@@ -465,7 +497,6 @@ def cook_maps(*, catalogue, source_build, output, layout_reader, definitions_roo
                 pages.append(Page(kind, NONE, 0, count, payload))
         materials, material_trace = _material_pages(reader, definitions, bsps, budget)
         pages.extend(materials)
-        visibility = extract_visibility(reader, definitions, world, limits=VisibilityLimits(), cancel=stopped)
         collision_info = []
         for bsp, table in zip(bsps, visibility.tables, strict=True):
             if len(bsp["collision"]) != 1:
@@ -518,6 +549,10 @@ def cook_maps(*, catalogue, source_build, output, layout_reader, definitions_roo
                      "unused_source_vertices_retained_in_source_pack": unreferenced,
                      "geometry_pages": sum(page.kind == GEOMETRY for page in pages), "geometry_page_bytes": page_limit,
                      "projection_pages": sum(page.kind == PROJECTION for page in pages),
+                     "projection_primitives": proj_stats["primitives"],
+                     "projection_merged_quads": proj_stats["merged_quads"],
+                     "projection_standalone_triangles": proj_stats["standalone_triangles"],
+                     "projection_pruned_slivers": proj_stats["pruned_slivers"],
                      "largest_geometry_page": max(len(page.payload) for page in pages if page.kind == GEOMETRY),
                      "bsps": collision_info, "spawn_records": spawn.count, "slayer_spawns": slayer,
                      "scenario_records": placements, "materials": material_trace,
@@ -532,6 +567,7 @@ def cook_maps(*, catalogue, source_build, output, layout_reader, definitions_roo
               "source_build_sha256": _digest(original), "cooker_sha256": _digest(Path(__file__).read_bytes()),
               "placement_cooker_sha256": _digest(Path(__file__).with_name("map_runtime_placements.py").read_bytes()),
               "ladder_cooker_sha256": _digest(Path(__file__).with_name("map_runtime_ladders.py").read_bytes()),
+              "quad_merge_cooker_sha256": _digest(Path(__file__).with_name("quad_merge.py").read_bytes()),
               "layout_manifest_sha256": definitions.source_manifest_sha256,
               "geometry_page_bytes": limits.geometry_page_bytes,
               "remaining": ["Native CD scheduling and CPU/VRAM residency", "Complete native shader, sky, and object rendering",

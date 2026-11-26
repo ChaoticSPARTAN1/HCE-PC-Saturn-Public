@@ -11,7 +11,10 @@ typedef struct {
     const HcMatchRules *rules;
     HcSweepScratch *scratch;
     uint32_t first_field;
+    uint32_t intent_tick;
     uint8_t field_ready;
+    uint8_t intent_valid;
+    uint8_t cached_intents[HC_HUMANS];
 } HcSaturnMatchDriver;
 
 HcStatus hc_saturn_match_driver_open(HcSaturnMatchDriver *, const HcSaturnRuntimeMap *,

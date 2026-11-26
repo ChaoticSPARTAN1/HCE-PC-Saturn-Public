@@ -22,6 +22,8 @@ enum {
 
 #ifdef HC_SCENE_TEST_LIST_LIMIT
 enum { LIST_LIMIT = HC_SCENE_TEST_LIST_LIMIT };
+#elif defined(HC_RENDER_PROBE_COMBINED)
+enum { LIST_LIMIT = 256 };
 #else
 enum { LIST_LIMIT = HC_SATURN_SCENE_LIST_LIMIT };
 #endif
@@ -43,11 +45,13 @@ typedef struct {
     HcSaturnViewCommands view_commands[HC_VIEWS];
     uint8_t windows_used[HC_VIEWS];
     uint8_t enabled, building, dma_pending, draw_pending, viewport_count, flushed_views, resolving;
-    uint32_t frame_commands;
+    uint32_t frame_commands, batch_limit;
+    uint32_t pending_draw_ends, pending_draw_field, pending_draw_start;
+    unsigned int pending_draw_used;
     HcStatus fault;
     HcSaturnBatchResolve resolve;
     void *resolve_context;
-    Paint paints[24];
+    Paint paints[64];
     unsigned int paint_count;
     HcSaturnSceneMetrics metrics;
 } Scene;
@@ -57,7 +61,7 @@ _Static_assert(sizeof(jo_vdp1_command) == 32, "VDP1 command ABI");
 _Static_assert(HC_SATURN_SCENE_LIST_LIMIT * sizeof(jo_vdp1_command) <= 0x8000, "Command list VRAM bound");
 
 static Scene scene;
-static jo_vdp1_command list[HC_SATURN_SCENE_LIST_LIMIT] __attribute__((aligned(4)));
+static jo_vdp1_command list[LIST_LIMIT] __attribute__((aligned(4)));
 static volatile uint32_t draw_ends, dma_ends, dma_faults, vertical_ends, ready_tag, flip_tag;
 static volatile uint32_t draw_end_field;
 static volatile uint16_t draw_end_status, draw_end_address;
@@ -146,7 +150,7 @@ size_t hc_saturn_scene_workspace(uint32_t command_capacity)
     return command_capacity * (sizeof(jo_vdp1_command) + 3u * sizeof(uint16_t) + sizeof(uint8_t));
 }
 
-HcStatus hc_saturn_scene_enable(void *arena, size_t bytes, uint32_t command_capacity)
+__attribute__((cold)) HcStatus hc_saturn_scene_enable(void *arena, size_t bytes, uint32_t command_capacity)
 {
     size_t needed = hc_saturn_scene_workspace(command_capacity);
     if (scene.enabled || !arena || ((uintptr_t)arena & 3u) || !needed || bytes < needed)
@@ -157,6 +161,7 @@ HcStatus hc_saturn_scene_enable(void *arena, size_t bytes, uint32_t command_capa
     scene.scratch = scene.order + command_capacity;
     scene.views = (uint8_t *)(scene.scratch + command_capacity);
     scene.capacity = command_capacity;
+    scene.batch_limit = LIST_LIMIT;
     scene.enabled = 1;
 
     JO_VDP1_PTMR = 0;
@@ -219,6 +224,18 @@ HcStatus hc_saturn_scene_set_batch_resolver(HcSaturnBatchResolve resolve, void *
     return HC_OK;
 }
 
+HcStatus hc_saturn_scene_set_batch_limit(uint32_t max_draws)
+{
+    if (!scene.enabled || scene.building)
+        return HC_NOT_READY;
+    if (scene.fault)
+        return scene.fault;
+    if (!max_draws || max_draws > LIST_LIMIT) max_draws = LIST_LIMIT;
+    else if (max_draws < 64u) max_draws = 64u;
+    scene.batch_limit = max_draws;
+    return HC_OK;
+}
+
 static int same_window(const jo_vdp1_window *a, const jo_vdp1_window *b)
 {
     return a->left == b->left && a->top == b->top && a->right == b->right &&
@@ -235,6 +252,35 @@ static HcStatus record_window(unsigned int view)
     return HC_OK;
 }
 
+typedef uint32_t __attribute__((may_alias)) SceneWord32;
+
+static inline __attribute__((always_inline)) void copy_vdp1_command(jo_vdp1_command *dst, const jo_vdp1_command *src)
+{
+    SceneWord32 *d = (SceneWord32 *)dst;
+    const SceneWord32 *s = (const SceneWord32 *)src;
+    d[0] = s[0];
+    d[1] = s[1];
+    d[2] = s[2];
+    d[3] = s[3];
+    d[4] = s[4];
+    d[5] = s[5];
+    d[6] = s[6];
+    d[7] = s[7];
+}
+
+static void zero_vdp1_command(jo_vdp1_command *dst)
+{
+    SceneWord32 *d = (SceneWord32 *)dst;
+    d[0] = 0u;
+    d[1] = 0u;
+    d[2] = 0u;
+    d[3] = 0u;
+    d[4] = 0u;
+    d[5] = 0u;
+    d[6] = 0u;
+    d[7] = 0u;
+}
+
 static void commit(unsigned int used)
 {
     int view = __jo_vdp1_current_window;
@@ -249,7 +295,10 @@ static void commit(unsigned int used)
         return;
     HcSaturnViewCommands *range = &scene.view_commands[view];
     if (!range->count) range->first = scene.count;
-    memset(scene.views + scene.count, view, used);
+    if (used == 1u)
+        scene.views[scene.count] = (uint8_t)view;
+    else
+        memset(scene.views + scene.count, view, used);
     scene.count += used;
     range->end = scene.count;
     range->count += used;
@@ -297,7 +346,7 @@ jo_vdp1_command *hc_saturn_scene_add(jo_fixed z)
         return NULL;
     }
     result = scene.commands + scene.count;
-    memset(result, 0, sizeof(*result));
+    zero_vdp1_command(result);
     depth = JO_FIXED_TO_INT(z) + __jo_vdp1_depth_bias;
     scene.keys[scene.count] = depth < 0 ? 0 : depth > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)depth;
     scene.reserved = 1;
@@ -319,7 +368,7 @@ HcStatus hc_saturn_scene_append(const jo_vdp1_command *command, uint16_t depth)
     if (scene.reserved)
         return fail(HC_INTEGRITY);
     at = scene.commands + scene.count;
-    *at = *command;
+    copy_vdp1_command(at, command);
     scene.keys[scene.count] = depth;
     scene.reserved = 1;
     commit(1);
@@ -378,10 +427,8 @@ HcStatus hc_saturn_scene_paint(HcSaturnScenePaint paint, void *context, uint16_t
     if (!paint) return HC_INVALID_ARGUMENT;
     if (!scene.enabled || !scene.building) return scene.fault ? scene.fault : HC_NOT_READY;
     if (scene.reserved || view < 0 || view >= HC_VIEWS) return fail(HC_INTEGRITY);
-    if (scene.paint_count == sizeof(scene.paints) / sizeof(*scene.paints)) {
-        record_fault(SCENE_PAINT, scene.paint_count);
-        return fail(HC_CAPACITY);
-    }
+    if (scene.paint_count == sizeof(scene.paints) / sizeof(*scene.paints))
+        return HC_CAPACITY;
     HcStatus status = record_window((unsigned int)view);
     if (status != HC_OK) return status;
     unsigned int at = scene.paint_count++;
@@ -394,14 +441,28 @@ HcStatus hc_saturn_scene_paint(HcSaturnScenePaint paint, void *context, uint16_t
     return HC_OK;
 }
 
-static int coordinate_pair(int x, int y)
+static inline __attribute__((always_inline)) int coordinate_pair(int x, int y)
 {
-    return (unsigned int)(x + 1024) < 2048u && (unsigned int)(y + 1024) < 2048u;
+    return (((uint32_t)(x + 1024) | (uint32_t)(y + 1024)) & ~2047u) == 0u;
 }
 
-static inline int valid_command(const jo_vdp1_command *command, int require_texture)
+static inline __attribute__((always_inline)) int valid_quad_coords(const jo_vdp1_command *c)
+{
+    return (((uint32_t)(c->xa + 1024) | (uint32_t)(c->ya + 1024) |
+             (uint32_t)(c->xb + 1024) | (uint32_t)(c->yb + 1024) |
+             (uint32_t)(c->xc + 1024) | (uint32_t)(c->yc + 1024) |
+             (uint32_t)(c->xd + 1024) | (uint32_t)(c->yd + 1024)) & ~2047u) == 0u;
+}
+
+static inline __attribute__((always_inline)) int valid_command(const jo_vdp1_command *command, int require_texture)
 {
     const unsigned kind = command->ctrl & 15u;
+    if (__builtin_expect(kind == JO_VDP1_CMD_DISTORTED_SPRITE, 1)) {
+        if ((command->ctrl & 0xf000u) || command->link ||
+            (require_texture && command->srca < JO_VDP1_TEXTURE_DEF_BASE_ADDRESS / 8u))
+            return 0;
+        return valid_quad_coords(command);
+    }
     if ((command->ctrl & 0xf000u) || command->link || !coordinate_pair(command->xa, command->ya) ||
         (require_texture && kind <= JO_VDP1_CMD_DISTORTED_SPRITE &&
          command->srca < JO_VDP1_TEXTURE_DEF_BASE_ADDRESS / 8u))
@@ -414,34 +475,68 @@ static inline int valid_command(const jo_vdp1_command *command, int require_text
                                          coordinate_pair(command->xc, command->yc);
     case JO_VDP1_CMD_LINE:
         return coordinate_pair(command->xb, command->yb);
-    case JO_VDP1_CMD_DISTORTED_SPRITE:
     case JO_VDP1_CMD_POLYGON:
     case JO_VDP1_CMD_POLYLINE:
-        return coordinate_pair(command->xb, command->yb) && coordinate_pair(command->xc, command->yc) &&
-               coordinate_pair(command->xd, command->yd);
+        return valid_quad_coords(command);
     default:
         return 0;
     }
 }
 
-static void system_clip(unsigned int *used, int right, int bottom)
+static __attribute__((optimize("O2"))) int validate_scene_commands(int require_texture, int require_window_in,
+                                                                   uint32_t *bad_index)
 {
-    list[(*used)++] = (jo_vdp1_command){.ctrl = JO_VDP1_CMD_SYSTEM_CLIP, .xc = right, .yc = bottom};
+    const jo_vdp1_command *cmd = scene.commands;
+    const uint32_t count = scene.count;
+    const uint16_t win_mask = require_window_in ? (uint16_t)(3u << 9) : 0u;
+    const uint16_t win_val = require_window_in ? (uint16_t)JO_VDP1_WINDOW_IN : 0u;
+    for (uint32_t i = 0; i < count; ++i, ++cmd) {
+        if (!valid_command(cmd, require_texture) || (cmd->pmod & win_mask) != win_val) {
+            if (bad_index) *bad_index = i;
+            return 0;
+        }
+    }
+    return 1;
 }
 
-static void clear_back(unsigned int *used, int right, int bottom)
+static inline __attribute__((always_inline)) void system_clip(unsigned int *used, int right, int bottom)
 {
-    list[(*used)++] = (jo_vdp1_command){.ctrl = JO_VDP1_CMD_LOCAL_COORD};
-    list[(*used)++] = (jo_vdp1_command){.ctrl = JO_VDP1_CMD_POLYGON, .pmod = 0x00c0,
-                                      .xb = right, .xc = right, .yc = bottom, .yd = bottom};
+    jo_vdp1_command *c = &list[(*used)++];
+    zero_vdp1_command(c);
+    c->ctrl = JO_VDP1_CMD_SYSTEM_CLIP;
+    c->xc = (short)right;
+    c->yc = (short)bottom;
 }
 
-static void view_header(unsigned int *used, const jo_vdp1_window *w)
+static inline __attribute__((always_inline)) void clear_back(unsigned int *used, int right, int bottom)
 {
-    list[(*used)++] = (jo_vdp1_command){.ctrl = JO_VDP1_CMD_USER_CLIP, .xa = w->left,
-                                      .ya = w->top, .xc = w->right, .yc = w->bottom};
-    list[(*used)++] = (jo_vdp1_command){.ctrl = JO_VDP1_CMD_LOCAL_COORD,
-                                      .xa = w->origin_x, .ya = w->origin_y};
+    jo_vdp1_command *c = &list[(*used)++];
+    zero_vdp1_command(c);
+    c->ctrl = JO_VDP1_CMD_LOCAL_COORD;
+    c = &list[(*used)++];
+    zero_vdp1_command(c);
+    c->ctrl = JO_VDP1_CMD_POLYGON;
+    c->pmod = 0x00c0;
+    c->xb = (short)right;
+    c->xc = (short)right;
+    c->yc = (short)bottom;
+    c->yd = (short)bottom;
+}
+
+static inline __attribute__((always_inline)) void view_header(unsigned int *used, const jo_vdp1_window *w)
+{
+    jo_vdp1_command *c = &list[(*used)++];
+    zero_vdp1_command(c);
+    c->ctrl = JO_VDP1_CMD_USER_CLIP;
+    c->xa = (short)w->left;
+    c->ya = (short)w->top;
+    c->xc = (short)w->right;
+    c->yc = (short)w->bottom;
+    c = &list[(*used)++];
+    zero_vdp1_command(c);
+    c->ctrl = JO_VDP1_CMD_LOCAL_COORD;
+    c->xa = (short)w->origin_x;
+    c->ya = (short)w->origin_y;
 }
 
 static int wait_dma(void)
@@ -454,10 +549,47 @@ static int wait_dma(void)
     return 1;
 }
 
-static HcStatus draw_batch(unsigned int used)
+static HcStatus finish_pending_draw(void)
 {
+    if (!scene.draw_pending)
+        return HC_OK;
+    const uint32_t ends = scene.pending_draw_ends;
+    const uint32_t field = scene.pending_draw_field;
+    const uint32_t start = scene.pending_draw_start;
+    const unsigned int used = scene.pending_draw_used;
+    if (!wait_change(&draw_ends, ends)) {
+        record_fault(SCENE_DRAW_END, JO_VDP1_EDSR);
+        return HC_IO_ERROR;
+    }
+    scene.draw_pending = 0;
+    const unsigned end_status = draw_end_status;
+    if (!(end_status & END_FETCHED)) {
+        record_fault(SCENE_DRAW_END, end_status);
+        return HC_IO_ERROR;
+    }
+    const unsigned end_address = draw_end_address;
+    const unsigned expected_end = (used - 1u) * (sizeof(*list) / 8u);
+    if (end_address != expected_end) {
+        /* The pinned emulator clears COPR on VBlank-in, even in manual
+           mode. A nonzero unexpected address still identifies an early end. */
+        const volatile jo_vdp1_command *uploaded = (const volatile jo_vdp1_command *)JO_VDP1_VRAM;
+        if (end_address || draw_end_field == field || uploaded[0].ctrl != JO_VDP1_CMD_SYSTEM_CLIP ||
+            uploaded[used - 1u].ctrl != JO_VDP1_CMD_END) {
+            record_fault(SCENE_END_ADDRESS, (expected_end << 16) | end_address);
+            return HC_INTEGRITY;
+        }
+    }
+    scene.metrics.draw_wait_fields += __jo_core_vblank_count - field;
+    hc_render_profile_add(HC_PROFILE_VDP1, start);
+    return HC_OK;
+}
+
+static HcStatus start_batch(unsigned int used)
+{
+    HcStatus status = finish_pending_draw();
+    if (status != HC_OK)
+        return status;
     uint32_t field = __jo_core_vblank_count;
-    uint32_t ends;
     uint32_t start = hc_render_profile_time();
     if (!wait_dma()) {
         record_fault(SCENE_COMMAND_DMA, JO_SCU_DMA_STATUS);
@@ -485,48 +617,27 @@ static HcStatus draw_batch(unsigned int used)
     }
     scene.dma_pending = 0;
     scene.metrics.dma_wait_fields += __jo_core_vblank_count - field;
-    hc_render_profile_add(HC_PROFILE_DMA,start);
+    hc_render_profile_add(HC_PROFILE_DMA, start);
 
-    start = hc_render_profile_time();
-    field = __jo_core_vblank_count;
-    ends = draw_ends;
+    scene.pending_draw_start = hc_render_profile_time();
+    scene.pending_draw_field = __jo_core_vblank_count;
+    scene.pending_draw_ends = draw_ends;
+    scene.pending_draw_used = used;
     scene.draw_pending = 1;
     JO_VDP1_PTMR = DRAW_BY_REQUEST;
-    if (!wait_change(&draw_ends, ends)) {
-        record_fault(SCENE_DRAW_END, JO_VDP1_EDSR);
-        return HC_IO_ERROR;
-    }
-    scene.draw_pending = 0;
-    const unsigned end_status = draw_end_status;
-    if (!(end_status & END_FETCHED)) {
-        record_fault(SCENE_DRAW_END, end_status);
-        return HC_IO_ERROR;
-    }
-    const unsigned end_address = draw_end_address;
-    const unsigned expected_end = (used - 1u) * (sizeof(*list) / 8u);
-    if (end_address != expected_end) {
-        /* The pinned emulator clears COPR on VBlank-in, even in manual
-           mode. A nonzero unexpected address still identifies an early end. */
-        const volatile jo_vdp1_command *uploaded = (const volatile jo_vdp1_command *)JO_VDP1_VRAM;
-        if (end_address || draw_end_field == field || uploaded[0].ctrl != JO_VDP1_CMD_SYSTEM_CLIP ||
-            uploaded[used - 1u].ctrl != JO_VDP1_CMD_END) {
-            record_fault(SCENE_END_ADDRESS, (expected_end << 16) | end_address);
-            return HC_INTEGRITY;
-        }
-    }
-    scene.metrics.draw_wait_fields += __jo_core_vblank_count - field;
-    hc_render_profile_add(HC_PROFILE_VDP1,start);
     ++scene.metrics.batches;
     if (used > scene.metrics.maximum_list)
         scene.metrics.maximum_list = used;
     return HC_OK;
 }
 
-static HcStatus draw_range(unsigned int view, const uint16_t *order, uint32_t start, uint32_t end,
+static __attribute__((optimize("O2"))) HcStatus draw_range(unsigned int view, const uint16_t *order, uint32_t start, uint32_t end,
                            int right, int bottom, int *first)
 {
     while (start < end || *first) {
         unsigned int used = 0;
+        /* Gather next batch into High WRAM list[] while VDP1 finishes rasterizing
+           the previous batch from VDP1 VRAM. */
         system_clip(&used, right, bottom);
         if (*first) {
             clear_back(&used, right, bottom);
@@ -535,18 +646,23 @@ static HcStatus draw_range(unsigned int view, const uint16_t *order, uint32_t st
         if (start < end) {
             view_header(&used, &scene.windows[view]);
             unsigned int draw_start = used;
+            const unsigned int max_draws = scene.batch_limit ? scene.batch_limit : LIST_LIMIT;
 #ifdef HC_RENDER_WORLD_CLIP
             unsigned clipped = 0;
-            while (start < end && used < LIST_LIMIT - 1 && clipped < HC_SATURN_PATCHES_PER_CLIP_BATCH) {
+            while (start < end && used < LIST_LIMIT - 1 && (used - draw_start) < max_draws &&
+                   clipped < HC_SATURN_PATCHES_PER_CLIP_BATCH) {
                 const jo_vdp1_command *command = &scene.commands[order[start++]];
                 clipped += command->reserved != 0;
-                list[used++] = *command;
+                copy_vdp1_command(&list[used++], command);
             }
 #else
-            while (start < end && used < LIST_LIMIT - 1)
-                list[used++] = scene.commands[order[start++]];
+            while (start < end && used < LIST_LIMIT - 1 && (used - draw_start) < max_draws)
+                copy_vdp1_command(&list[used++], &scene.commands[order[start++]]);
 #endif
             if (scene.resolve) {
+                /* VDP1 must finish reading texture VRAM before resolve can upload/evict. */
+                HcStatus wait_status = finish_pending_draw();
+                if (wait_status != HC_OK) return wait_status;
                 scene.resolving = 1;
                 HcStatus status = scene.resolve(scene.resolve_context, list + draw_start, used - draw_start);
                 scene.resolving = 0;
@@ -557,8 +673,10 @@ static HcStatus draw_range(unsigned int view, const uint16_t *order, uint32_t st
                         return HC_INTEGRITY;
             }
         }
-        list[used++] = (jo_vdp1_command){.ctrl = JO_VDP1_CMD_END};
-        HcStatus status = draw_batch(used);
+        jo_vdp1_command *end_cmd = &list[used++];
+        zero_vdp1_command(end_cmd);
+        end_cmd->ctrl = JO_VDP1_CMD_END;
+        HcStatus status = start_batch(used);
         if (status != HC_OK) return status;
     }
     return HC_OK;
@@ -567,7 +685,7 @@ static HcStatus draw_range(unsigned int view, const uint16_t *order, uint32_t st
 static uint32_t depth_boundary(const uint16_t *order, uint32_t first, uint32_t end, uint16_t depth)
 {
     while (first < end) {
-        uint32_t mid = first + (end - first) / 2;
+        uint32_t mid = first + ((end - first) >> 1);
         if (scene.keys[order[mid]] >= depth) first = mid + 1;
         else end = mid;
     }
@@ -585,6 +703,8 @@ static HcStatus draw_view(unsigned view, unsigned *paint_index, int right, int b
         const Paint *paint = &scene.paints[(*paint_index)++];
         const uint32_t end = depth_boundary(order, start, range.count, paint->depth);
         HcStatus status = draw_range(view, order, start, end, right, bottom, first);
+        if (status == HC_OK)
+            status = finish_pending_draw();
         if (status == HC_OK) {
             const uint32_t paint_start = hc_render_profile_time();
             status = paint->paint(paint->context, &scene.windows[view]);
@@ -595,6 +715,9 @@ static HcStatus draw_view(unsigned view, unsigned *paint_index, int right, int b
     }
     return draw_range(view, order, start, range.count, right, bottom, first);
 }
+
+static const uint8_t view_mask_lut[HC_VIEWS + 1u] = {0u, 1u, 3u};
+static const uint8_t view_bit_lut[HC_VIEWS] = {1u, 2u};
 
 HcStatus hc_saturn_scene_submit(void)
 {
@@ -608,10 +731,12 @@ HcStatus hc_saturn_scene_submit(void)
         return HC_NOT_READY;
     if (scene.viewport_count) {
         if (scene.count || scene.paint_count || scene.reserved ||
-            scene.flushed_views != (1u << scene.viewport_count) - 1u) {
+            scene.flushed_views != view_mask_lut[scene.viewport_count]) {
             record_fault(SCENE_VIEW_SEQUENCE, scene.flushed_views);
             return fail(HC_INTEGRITY);
         }
+        status = finish_pending_draw();
+        if (status != HC_OK) return fail(status);
         scene.building = 0;
         scene.metrics.commands = scene.frame_commands;
         ++scene.metrics.completed;
@@ -625,10 +750,8 @@ HcStatus hc_saturn_scene_submit(void)
         return fail(HC_CAPACITY);
     }
     const int split = scene.windows_used[0] && scene.windows_used[1];
-    for (uint32_t i = 0; i < scene.count; ++i)
-        if (!valid_command(scene.commands + i, !scene.resolve) ||
-            (split && (scene.commands[i].pmod & (3u << 9)) != JO_VDP1_WINDOW_IN))
-            return fail(HC_INTEGRITY);
+    if (!validate_scene_commands(!scene.resolve, split, NULL))
+        return fail(HC_INTEGRITY);
     for (unsigned int v = 0; v < HC_VIEWS; ++v) {
         const jo_vdp1_window *w = &scene.windows[v];
         if (scene.windows_used[v] && (w->left < 0 || w->top < 0 || w->right < w->left ||
@@ -659,6 +782,8 @@ HcStatus hc_saturn_scene_submit(void)
         status = draw_range(0, NULL, 0, 0, right, bottom, &first);
         if (status != HC_OK) return fail(status);
     }
+    status = finish_pending_draw();
+    if (status != HC_OK) return fail(status);
     ++scene.metrics.completed;
     ready_tag = scene.metrics.completed;
     return HC_OK;
@@ -670,7 +795,7 @@ HcStatus hc_saturn_scene_flush_view(unsigned view)
         return scene.fault;
     if (!scene.building)
         return HC_NOT_READY;
-    if (view >= scene.viewport_count || scene.reserved || scene.flushed_views != (1u << view) - 1u ||
+    if (view >= scene.viewport_count || scene.reserved || scene.flushed_views != view_mask_lut[view] ||
         __jo_vdp1_current_window != (int)view) {
         record_fault(SCENE_VIEW_SEQUENCE, view);
         return fail(HC_INTEGRITY);
@@ -690,12 +815,10 @@ HcStatus hc_saturn_scene_flush_view(unsigned view)
         record_fault(SCENE_VIEW_WINDOW, view);
         return fail(HC_INTEGRITY);
     }
-    for (uint32_t i = 0; i < scene.count; ++i) {
-        if (!valid_command(scene.commands + i, !scene.resolve) ||
-            (scene.commands[i].pmod & (3u << 9)) != JO_VDP1_WINDOW_IN) {
-            record_fault(SCENE_VIEW_COMMAND, i);
-            return fail(HC_INTEGRITY);
-        }
+    uint32_t bad_cmd = 0u;
+    if (!validate_scene_commands(!scene.resolve, 1, &bad_cmd)) {
+        record_fault(SCENE_VIEW_COMMAND, bad_cmd);
+        return fail(HC_INTEGRITY);
     }
     for (unsigned i = 0; i < scene.paint_count; ++i) {
         if (scene.paints[i].view != view) {
@@ -718,13 +841,20 @@ HcStatus hc_saturn_scene_flush_view(unsigned view)
         scene.metrics.maximum_list = 0;
     }
     unsigned paint_index = 0;
-    const HcStatus status = draw_view(view, &paint_index, right, bottom, &first);
+    HcStatus status = draw_view(view, &paint_index, right, bottom, &first);
+    if (status != HC_OK)
+        return fail(status);
+    /* Wait for VDP1 to finish before returning to callers that may upload to VDP1 VRAM. */
+    status = finish_pending_draw();
     if (status != HC_OK)
         return fail(status);
     scene.frame_commands += scene.count;
-    scene.flushed_views |= 1u << view;
+    scene.flushed_views |= view_bit_lut[view];
     scene.count = 0;
     scene.paint_count = 0;
+#ifdef HC_RENDER_WORLD_CLIP
+    hc_saturn_patch_clip_reset();
+#endif
     memset(scene.view_commands, 0, sizeof(scene.view_commands));
     return HC_OK;
 }
@@ -742,7 +872,7 @@ HcStatus hc_saturn_scene_wait_published(void)
     return HC_OK;
 }
 
-HcStatus hc_saturn_scene_recover(void)
+__attribute__((cold)) HcStatus hc_saturn_scene_recover(void)
 {
     if (!scene.enabled)
         return HC_NOT_READY;
@@ -759,6 +889,7 @@ HcStatus hc_saturn_scene_recover(void)
     hc_saturn_scene_abort();
     scene.resolve = NULL;
     scene.resolve_context = NULL;
+    scene.batch_limit = LIST_LIMIT;
     scene.fault = HC_OK;
     HcStatus status = hc_saturn_scene_begin();
     if (status == HC_OK) status = hc_saturn_scene_submit();
@@ -779,6 +910,9 @@ void hc_saturn_scene_abort(void)
     scene.paint_count = 0;
     scene.viewport_count = 0;
     scene.flushed_views = 0;
+#ifdef HC_RENDER_WORLD_CLIP
+    hc_saturn_patch_clip_reset();
+#endif
 }
 
 HcSaturnSceneMetrics hc_saturn_scene_metrics(void)

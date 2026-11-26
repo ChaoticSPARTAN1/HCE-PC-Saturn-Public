@@ -15,7 +15,7 @@ HcStatus hc_audio_pcm_header_open(const void *data,size_t header_bytes,size_t by
     view.sample_rate=read_be32(p+8);
     view.frames=read_be32(p+12);
     view.channels=read_be32(p+16);
-    if((view.sample_rate!=22050 && view.sample_rate!=44100) ||
+    if((view.sample_rate!=11025 && view.sample_rate!=22050 && view.sample_rate!=44100) ||
        (view.channels!=1 && view.channels!=2) || !view.frames ||
        read_be32(p+20)!=32 || read_be32(p+24)!=16 || read_be32(p+28)) return HC_INTEGRITY;
     if(view.frames>65535) return HC_CAPACITY;

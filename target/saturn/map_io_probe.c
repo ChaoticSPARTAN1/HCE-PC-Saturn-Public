@@ -493,7 +493,7 @@ static HcStatus check_charge_audio_map(const HcSaturnSfxPlayer *source, unsigned
     if (grenade_begin < HC_SATURN_MATCH_GRENADE_PCM_BEGIN) grenade_begin = HC_SATURN_MATCH_GRENADE_PCM_BEGIN;
     if (status == HC_OK) status = hc_saturn_grenade_audio_prepare_at(&grenades,source,0,grenade_begin);
     if (status == HC_OK) status = hc_saturn_portal_audio_prepare(&portal,source);
-    if (status == HC_OK) status = hc_saturn_charge_audio_open(&charge,source,&weapons,charge_begin,(HcBuffer){0});
+    if (status == HC_OK) status = hc_saturn_charge_audio_open(&charge,source,&weapons,charge_begin,(HcBuffer){0},NULL);
     if (status == HC_OK) status = hc_saturn_charge_audio_update(&charge,&held,true);
     if (status == HC_OK && (charge.started != HC_ACTORS || weapons.protected_channels != 0xc0)) status = HC_INTEGRITY;
     bool thermal = charge.clips[2].frames != 0;
@@ -1281,7 +1281,7 @@ static HcStatus check_grenade_flight(const HcMatch *live) {
 
 static HcStatus match_flow(const HcSaturnRuntimeMap *map, unsigned index) {
     const HcCalibrationPolicy policy = {12, 3, 3600, 6, 2, 2, 24, 32, 512, 64, 128};
-    HcSweepScratch trace = {intervals, 256, 32768};
+    HcSweepScratch trace = {.intervals=intervals,.interval_capacity=256,.visit_limit=32768};
     HcProfile profiles[HC_HUMANS] = {{.name = "PLAYER"}, {.name = "PLAYER"}};
     HcStatus status;
 

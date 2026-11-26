@@ -37,5 +37,6 @@ typedef struct {
 HcStatus hc_saturn_match_menu_open(HcSaturnMatchMenu *, const HcSaturnMenuAssets *);
 HcStatus hc_saturn_match_menu_update(HcSaturnMatchMenu *, const HcSession *, const HcMatch *, const HcGameInput *);
 void hc_saturn_match_menu_close(HcSaturnMatchMenu *);
+void hc_saturn_menu_set_diag(uint8_t boot_stage, uint8_t frame_phase, uint8_t subcode);
 
 #endif

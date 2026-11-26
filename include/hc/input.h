@@ -11,6 +11,9 @@ typedef enum { HC_MOVE_FORWARD, HC_MOVE_BACK, HC_STRAFE_LEFT, HC_STRAFE_RIGHT,
     HC_ZOOM, HC_CROUCH, HC_FLASHLIGHT, HC_SCOREBOARD, HC_PAUSE, HC_ACTION_COUNT } HcAction;
 typedef enum { HC_MENU_UP, HC_MENU_DOWN, HC_MENU_LEFT, HC_MENU_RIGHT,
     HC_MENU_CONFIRM, HC_MENU_BACK, HC_MENU_START } HcMenuAction;
+typedef enum { HC_WHEEL_NONE = 0, HC_WHEEL_RELOAD_USE = 1, HC_WHEEL_SWITCH_WEAPON = 2,
+    HC_WHEEL_SWITCH_GRENADE = 3, HC_WHEEL_ZOOM = 4, HC_WHEEL_CROUCH = 5,
+    HC_WHEEL_FLASHLIGHT = 6, HC_WHEEL_SCOREBOARD = 7, HC_WHEEL_PAUSE = 8 } HcWheelSlot;
 /* Active-high protocol masks; ports are physical 0/1, not peripheral-array indices. */
 enum { HC_BUTTON_RIGHT=1u<<15, HC_BUTTON_LEFT=1u<<14, HC_BUTTON_DOWN=1u<<13,
     HC_BUTTON_UP=1u<<12, HC_BUTTON_START=1u<<11, HC_BUTTON_A=1u<<10,
@@ -18,7 +21,7 @@ enum { HC_BUTTON_RIGHT=1u<<15, HC_BUTTON_LEFT=1u<<14, HC_BUTTON_DOWN=1u<<13,
     HC_BUTTON_X=1u<<6, HC_BUTTON_Y=1u<<5, HC_BUTTON_Z=1u<<4,
     HC_BUTTON_L=1u<<3, HC_BUTTON_MASK=0xfff8u,
     HC_INPUT_QUEUE=32, HC_INPUT_BINDINGS=32, HC_INPUT_BATCH=64,
-    HC_AXIS_ONE=32767 };
+    HC_AXIS_ONE=32767, HC_WHEEL_OPEN_SAMPLES=12 };
 #define HC_ACTION_BIT(action) (UINT32_C(1) << (action))
 typedef enum { HC_INPUT_GAMEPLAY, HC_INPUT_MENU, HC_INPUT_DISABLED } HcInputContext;
 typedef enum { HC_INTENT_RELOAD, HC_INTENT_USE } HcUseIntent;
@@ -56,6 +59,7 @@ typedef struct {
     uint64_t last_sequence, last_tick;
     uint32_t previous_buttons, blocked_buttons, chord_buttons, previous_mapped;
     uint8_t start_active, start_used, crouched, trigger_l, trigger_r;
+    uint8_t start_hold_samples, wheel_open, wheel_slot, wheel_grace, wheel_diag_hold, wheel_chord_flash;
     HcActions transitions[HC_INPUT_QUEUE];
     HcMenuEvent menu[HC_INPUT_QUEUE];
     uint8_t transition_head, transition_count, menu_head, menu_count;

@@ -5,7 +5,7 @@ from .cache_reader import SourceError
 
 
 def encode_scsp_pcm(pcm_s16le, *, rate, channels):
-    if not isinstance(pcm_s16le,bytes) or not isinstance(rate,int) or isinstance(rate,bool) or rate not in (22050,44100) or not isinstance(channels,int) or isinstance(channels,bool) or channels not in (1,2):
+    if not isinstance(pcm_s16le,bytes) or not isinstance(rate,int) or isinstance(rate,bool) or rate not in (11025,22050,44100) or not isinstance(channels,int) or isinstance(channels,bool) or channels not in (1,2):
         raise SourceError("INVALID_ARGUMENT", "Invalid original PCM data or shape")
     if not pcm_s16le or len(pcm_s16le)%(2*channels):
         raise SourceError("INTEGRITY", "Incomplete original PCM frame")

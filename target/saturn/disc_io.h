@@ -27,5 +27,8 @@ HcStatus hc_saturn_disc_read(void *file, uint32_t offset, uint32_t bytes, HcBuff
    read. It must leave the file, destination and current render snapshot alive. */
 HcStatus hc_saturn_disc_stream_read(void *stream, uint32_t offset, uint32_t bytes, HcBuffer *);
 void hc_saturn_disc_close(HcSaturnDiscFile *);
+/* Returns non-zero if a Saturn physical address lies outside Low/High Work RAM
+   (e.g. A-Bus Cart RAM 0x02xxxxxx/0x22xxxxxx) and must bounce through WRAM. */
+int hc_saturn_disc_addr_needs_bounce(uintptr_t addr);
 
 #endif

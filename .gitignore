@@ -150,6 +150,9 @@ secrets/
 .DS_Store
 Thumbs.db
 desktop.ini
+# Local scratch scripts and temporary harness files.
+scratch/
+
 # Local evidence can contain machine paths, source identities and private review context.
 # Core plans, policy docs and blank templates remain trackable.
 local-audit/
