@@ -12,8 +12,8 @@
     "sha256": "748bfd2c246fcf742e9eb8be5dcc54ad993dc30128925cff7bf3c95de295de01"
   },
   "INSTALLER-README.md": {
-    "bytes": 3010,
-    "sha256": "ce67996b3a1f3ada38f51f35b7341179e9b2154638b85c5261a943fe0b3fcb2b"
+    "bytes": 3516,
+    "sha256": "76ca07a6aba4669d6d60f441bc45e8e4e7c7d6a46dd7d9a075ea826db524e97c"
   },
   "INSTALLER-SETUP.md": {
     "bytes": 4240,
@@ -28,8 +28,8 @@
     "sha256": "cdd399aa41aa1d8ca1deb7e3174d73bcfcc61b3b5428582779be4c255429f835"
   },
   "README.md": {
-    "bytes": 3010,
-    "sha256": "ce67996b3a1f3ada38f51f35b7341179e9b2154638b85c5261a943fe0b3fcb2b"
+    "bytes": 3516,
+    "sha256": "76ca07a6aba4669d6d60f441bc45e8e4e7c7d6a46dd7d9a075ea826db524e97c"
   },
   "STUB-COVERAGE.md": {
     "bytes": 8715,
@@ -38,6 +38,14 @@
   "WINDOWS-TESTING.md": {
     "bytes": 9772,
     "sha256": "4fd3d57ee8996a550106b236b034e835b58f1078e17357c93cc4d2bfb8fd3f8b"
+  },
+  "assets/ui/controller-mk80116-standard-pad.png": {
+    "bytes": 420228,
+    "sha256": "f53ee33af4392dd64b4081b37ec35973e6ebda4d123efaf398b2fb34ba4cb2de"
+  },
+  "assets/ui/controller-mk80117-3d-pad.png": {
+    "bytes": 483384,
+    "sha256": "fe931fb6f8a9a4c78cb0bc89bf4d33b1319b9a19ce0ef1406906f52cd1dabf1e"
   },
   "assets/ui/saturn-monogram.png": {
     "bytes": 889117,
@@ -1424,7 +1432,11 @@
     "sha256": "c0734f0651033b00e34b0162f60e9ae9027c7adc6a9b296c391b8d5635badb00"
   },
   "tools/package_installer_source.py": {
-    "bytes": 6054,
-    "sha256": "bcd65ed0cd71a283871011ef296c7df2fd6ffc600fa0e1862215c810016645e1"
+    "bytes": 6197,
+    "sha256": "11ace17364d27636cd14883966caa50a3a7314801d593e959dad4735a10ffb1d"
+  },
+  "tools/render_controller_diagrams.py": {
+    "bytes": 36782,
+    "sha256": "b280d7b70b31c02ebdda829c36e555b599d1a8a6904036231770453ee916fa24"
   }
 }

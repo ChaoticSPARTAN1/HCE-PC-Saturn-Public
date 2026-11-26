@@ -37,8 +37,11 @@ EXACT_FILES = (
     "tools/deploy_sd.py",
     "tools/measure_source_residency.py",
     "tools/package_installer_source.py",
+    "tools/render_controller_diagrams.py",
 )
 BINARY_FILES = (
+    "assets/ui/controller-mk80116-standard-pad.png",
+    "assets/ui/controller-mk80117-3d-pad.png",
     "assets/ui/saturn-monogram.png",
 )
 SOURCE_FOLDERS = (
