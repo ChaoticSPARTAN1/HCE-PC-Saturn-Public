@@ -1,6 +1,7 @@
 """Cook private sector-addressed Saturn map resources from verified retail data."""
 
 from dataclasses import dataclass, replace
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -30,10 +31,14 @@ from .xiso import _private_output
 SECTOR = 2048
 NONE = 0xFFFFFFFF
 GEOMETRY, SPAWNS, COLLISION, VISIBILITY, MATERIALS, SCENARIO, PICKUPS, NETGAME_FLAGS, OBJECTS, CONTACT, LADDERS = range(1, 12)
-PROJECTION = 12
+PROJECTION, PORTALS = 12, 13
 INDEX_HEADER = struct.Struct(">8s14I32s")
 INDEX_ENTRY = struct.Struct(">8I6i2I")
 GEOMETRY_HEADER = struct.Struct(">4s7I")
+PORTALS_HEADER = struct.Struct(">4s6I")
+PORTAL_CLUSTER = struct.Struct(">2H")
+PORTAL_RECORD = struct.Struct(">4H")
+PORTAL_VERTEX = struct.Struct(">3h")
 TRIANGLE = struct.Struct(">6I")
 RUNTIME_TRIANGLE = struct.Struct(">4H")
 RUNTIME_QUAD = struct.Struct(">6H")
@@ -233,6 +238,62 @@ def _projection_pages(pages, bsps, visibility_tables, page_limit, budget):
                 raise SourceError("CAPACITY", "Projection page exceeds its admission limit")
             result.append(Page(PROJECTION, bsp_id, page.first, page.count, payload, page.bounds))
     return result, stats
+
+
+def _jo_i16(value):
+    if not isinstance(value, (int, float, Fraction)) or not math.isfinite(value):
+        raise SourceError("INTEGRITY", "Nonfinite portal vertex coordinate")
+    number = Fraction(value) * 16
+    sign = -1 if number < 0 else 1
+    number = abs(number)
+    rounded = sign * ((number.numerator * 2 + number.denominator) // (2 * number.denominator))
+    if not -32768 <= rounded <= 32767:
+        raise SourceError("CAPACITY", "Portal vertex exceeds signed 16-bit Jo range")
+    return rounded
+
+
+def _encode_portals(vis_record):
+    """Encode validated sbsp cluster portals into a compact HCPT v1 section (Jo units)."""
+    bsp_id = vis_record["bsp"]
+    clusters = vis_record["clusters"]
+    portals = vis_record["portals"]
+    if not portals:
+        return None
+    if len(clusters) > 65535 or len(portals) > 65535:
+        raise SourceError("CAPACITY", "Portal or cluster count exceeds HCPT u16 wire")
+    cluster_rows = bytearray()
+    portal_indices = bytearray()
+    index_cursor = 0
+    for cid, cluster in enumerate(clusters):
+        pids = cluster["portal_indices"]
+        if index_cursor + len(pids) > 65535:
+            raise SourceError("CAPACITY", "Cluster portal index table exceeds HCPT u16 wire")
+        cluster_rows.extend(PORTAL_CLUSTER.pack(index_cursor, len(pids)))
+        for pid in pids:
+            if not 0 <= pid < len(portals):
+                raise SourceError("INTEGRITY", "Cluster portal index out of range")
+            portal = portals[pid]
+            if cid not in (portal["front"], portal["back"]):
+                raise SourceError("INTEGRITY", "Cluster portal index is not incident to cluster")
+            portal_indices.extend(struct.pack(">H", pid))
+        index_cursor += len(pids)
+    portal_rows = bytearray()
+    vertex_rows = bytearray()
+    vert_cursor = 0
+    for portal in portals:
+        front, back = portal["front"], portal["back"]
+        verts = portal["vertices"]
+        if (front != 65535 and not 0 <= front < len(clusters)) or (back != 65535 and not 0 <= back < len(clusters)):
+            raise SourceError("INTEGRITY", "Portal cluster endpoint out of range")
+        if len(verts) > 128 or vert_cursor + len(verts) > 65535:
+            raise SourceError("CAPACITY", "Portal vertex table exceeds HCPT u16 wire")
+        portal_rows.extend(PORTAL_RECORD.pack(front, back, vert_cursor, len(verts)))
+        for x, y, z in verts:
+            vertex_rows.extend(PORTAL_VERTEX.pack(_jo_i16(x), _jo_i16(-z), _jo_i16(y)))
+        vert_cursor += len(verts)
+    header = PORTALS_HEADER.pack(b"HCPT", 1, bsp_id, len(clusters), len(portals), vert_cursor, index_cursor)
+    payload = header + bytes(cluster_rows) + bytes(portal_rows) + bytes(portal_indices) + bytes(vertex_rows)
+    return Page(PORTALS, bsp_id, 0, len(portals), payload)
 
 
 def _scenario(reader, definitions, bsp_count, limits, budget):
@@ -498,7 +559,7 @@ def cook_maps(*, catalogue, source_build, output, layout_reader, definitions_roo
         materials, material_trace = _material_pages(reader, definitions, bsps, budget)
         pages.extend(materials)
         collision_info = []
-        for bsp, table in zip(bsps, visibility.tables, strict=True):
+        for bsp, table, vis_record in zip(bsps, visibility.tables, visibility.metadata["bsps"], strict=True):
             if len(bsp["collision"]) != 1:
                 raise SourceError("UNSUPPORTED_FORMAT", "Runtime BSP requires one source collision tree")
             collision, info = encode_collision_locator(bsp["collision"][0], compact=True, cancel=stopped)
@@ -512,17 +573,23 @@ def cook_maps(*, catalogue, source_build, output, layout_reader, definitions_roo
             if (decoded.bsp != bsp["index"] or decoded.surface_count != len(bsp["surfaces"])
                     or len(decoded.leaf_clusters) != info["leaves"]):
                 raise SourceError("INTEGRITY", "Static visibility does not match the source collision BSP")
+            portal_page = _encode_portals(vis_record)
             pages.append(Page(COLLISION, bsp["index"], 0, info["nodes"], collision))
             pages.append(Page(VISIBILITY, bsp["index"], 0, table.surface_count, encoded))
             pages.append(Page(CONTACT, bsp["index"], 0, info["leaves"], contact))
             if ladder_count:
                 pages.append(Page(LADDERS, bsp["index"], 0, ladder_count, ladders))
+            if portal_page is not None:
+                pages.append(portal_page)
             collision_info.append({"bsp": bsp["index"], "bytes": len(collision), "pvs_bytes": len(encoded),
                                    "leaves": info["leaves"], "collision_sha256": _digest(collision),
                                    "visibility_sha256": _digest(encoded),
                                    "contact_sha256": _digest(contact), "contact_bytes": len(contact),
                                    "contact": contact_info, "ladder_faces": ladder_count,
-                                   "ladders_sha256": _digest(ladders) if ladder_count else None})
+                                   "ladders_sha256": _digest(ladders) if ladder_count else None,
+                                   "portal_count": portal_page.count if portal_page is not None else 0,
+                                   "portals_bytes": len(portal_page.payload) if portal_page is not None else 0,
+                                   "portals_sha256": _digest(portal_page.payload) if portal_page is not None else None})
         bank = _map_bank(reader.sha256, map_index, edition, len(bsps), vertices, triangles, pages, page_limit)
         for index, page in enumerate(pages):
             if page.kind == CONTACT:

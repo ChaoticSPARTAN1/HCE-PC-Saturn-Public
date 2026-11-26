@@ -12,10 +12,13 @@ from installer.map_runtime import (
     GEOMETRY_HEADER,
     INDEX_ENTRY,
     INDEX_HEADER,
+    PORTALS,
+    PORTALS_HEADER,
     PROJECTION,
     RUNTIME_QUAD,
     RUNTIME_TRIANGLE,
     Page,
+    _encode_portals,
     _map_bank,
     _projection_pages,
 )
@@ -227,11 +230,68 @@ class QuadMergeTests(unittest.TestCase):
             ]
 
         # Shared edge (0, 2): tri0=(0,1,2), tri1=(0,2,3)
-        gentle = plan_bsp_quads(_make_bsp(hinged(2.0), [(0, 1, 2), (0, 2, 3)]), [(0, 2)])
+        # DEFAULT_MIN_NORMAL_DOT = 0.9999 (~0.81 deg): 0.5 deg merges, 2.0 deg & 5.0 deg reject!
+        gentle = plan_bsp_quads(_make_bsp(hinged(0.5), [(0, 1, 2), (0, 2, 3)]), [(0, 2)])
         self.assertEqual(gentle.merged_quads, 1)
+
+        grazing = plan_bsp_quads(_make_bsp(hinged(2.0), [(0, 1, 2), (0, 2, 3)]), [(0, 2)])
+        self.assertEqual(grazing.merged_quads, 0)
 
         sharp = plan_bsp_quads(_make_bsp(hinged(5.0), [(0, 1, 2), (0, 2, 3)]), [(0, 2)])
         self.assertEqual(sharp.merged_quads, 0)
+
+    def test_max_edge_length_caps_large_architectural_quads(self):
+        # 6x2 wu vertical wall (|nz| < 0.5): exceeds default 4.0 wu cap -> stays 2 triangles
+        big_wall = [
+            ((0.0, 0.0, 0.0), (0.0, 0.0)),
+            ((6.0, 0.0, 0.0), (6.0, 0.0)),
+            ((6.0, 0.0, 2.0), (6.0, 2.0)),
+            ((0.0, 0.0, 2.0), (0.0, 2.0)),
+        ]
+        big_bsp = _make_bsp(big_wall, [(0, 1, 2), (0, 2, 3)])
+        self.assertEqual(plan_bsp_quads(big_bsp, [(0, 2)]).merged_quads, 0)
+        self.assertEqual(plan_bsp_quads(big_bsp, [(0, 2)], max_edge_length=8.0).merged_quads, 1)
+
+        # 6x2 wu flat floor/terrain (|nz| >= 0.5): stays merged to preserve outdoor quad budget
+        flat_floor = [
+            ((0.0, 0.0, 0.0), (0.0, 0.0)),
+            ((6.0, 0.0, 0.0), (6.0, 0.0)),
+            ((6.0, 2.0, 0.0), (6.0, 2.0)),
+            ((0.0, 2.0, 0.0), (0.0, 2.0)),
+        ]
+        self.assertEqual(plan_bsp_quads(_make_bsp(flat_floor, [(0, 1, 2), (0, 2, 3)]), [(0, 2)]).merged_quads, 1)
+
+        # 3.5x2 wu vertical wall: within default 4.0 wu cap -> merges cleanly
+        ok_wall = [
+            ((0.0, 0.0, 0.0), (0.0, 0.0)),
+            ((3.5, 0.0, 0.0), (3.5, 0.0)),
+            ((3.5, 0.0, 2.0), (3.5, 2.0)),
+            ((0.0, 0.0, 2.0), (0.0, 2.0)),
+        ]
+        self.assertEqual(plan_bsp_quads(_make_bsp(ok_wall, [(0, 1, 2), (0, 2, 3)]), [(0, 2)]).merged_quads, 1)
+
+    def test_hcpt_portal_section_encoding_and_empty_omission(self):
+        empty_rec = {"bsp": 0, "clusters": [{"portal_indices": []}], "portals": []}
+        self.assertIsNone(_encode_portals(empty_rec))
+
+        rec = {
+            "bsp": 0,
+            "clusters": [{"portal_indices": [0]}, {"portal_indices": [0]}],
+            "portals": [{
+                "front": 0,
+                "back": 1,
+                "vertices": [(1.0, 2.0, -3.0), (2.5, 2.0, -3.0), (2.5, 2.0, -1.0)],
+            }],
+        }
+        page = _encode_portals(rec)
+        self.assertIsNotNone(page)
+        self.assertEqual((page.kind, page.bsp, page.first, page.count), (PORTALS, 0, 0, 1))
+        magic, ver, bsp_id, ccnt, pcnt, vcnt, icnt = PORTALS_HEADER.unpack_from(page.payload, 0)
+        self.assertEqual((magic, ver, bsp_id, ccnt, pcnt, vcnt, icnt), (b"HCPT", 1, 0, 2, 1, 3, 2))
+        self.assertEqual(len(page.payload), 28 + ccnt * 4 + pcnt * 8 + icnt * 2 + vcnt * 6)
+        # First vertex (x=1, y=2, z=-3) -> Saturn native Jo (x*16=16, -z*16=48, y*16=32)
+        v0 = struct.unpack_from(">3h", page.payload, 28 + ccnt * 4 + pcnt * 8 + icnt * 2)
+        self.assertEqual(v0, (16, 48, 32))
 
     def test_pvs_cluster_and_page_boundary_isolation(self):
         verts = [

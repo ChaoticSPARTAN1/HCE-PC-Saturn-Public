@@ -1,5 +1,6 @@
 """Build the combined Saturn playtest from the local owned-input cook."""
 
+import inspect
 from pathlib import Path
 from uuid import uuid4
 
@@ -184,6 +185,10 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
     if "shield-fx/MANIFEST.json" in reports:
         shield_fx_pack, shield_fx_sha = bank(
             "shield-fx", component("shield-fx", ("saturn-shield-blood-fx-v2", "saturn-shield-fx-v1")), "SHIELDFX.HCS")
+    pickups_pack = pickups_sha = None
+    if "pickups/MANIFEST.json" in reports:
+        pickups_pack, pickups_sha = bank(
+            "pickups", component("pickups", "saturn-pickups-v1"), "PICKUPS.HCP")
     vehicle_hybrid_disc = vehicle_hybrid_sha = None
     if vehicle_preview and "vehicle-hybrid/MANIFEST.json" in reports:
         vh = component("vehicle-hybrid", "saturn-vehicle-hybrid-v1")
@@ -196,6 +201,9 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
         sound_hash in (SHOTGUN_SOUND_SHA256, SNIPER_SOUND_SHA256) or sound_v7)
     sniper_ok = (viewmodel_hash in QUALIFIED_VIEWMODELS_SHA256 or vm_v3) and (
         sound_hash == SNIPER_SOUND_SHA256 or sound_v7)
+    optional_packs = {}
+    if pickups_pack is not None and "pickups_pack" in inspect.signature(build).parameters:
+        optional_packs.update(pickups_pack=pickups_pack, pickups_sha=pickups_sha)
     report("build-compile", 3)
     result = build(
         2, stream=True, map_geometry=True, interactive=True, effect_live=True,
@@ -221,7 +229,7 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
         reticle_pack=reticle, reticle_sha=reticle_hash, ammo_pack=ammo, ammo_sha=ammo_hash,
         rifle_pack=rifle, rifle_sha=rifle_hash, player_hud_pack=player_hud, player_hud_sha=player_hud_hash,
         output_dir=staging, cancel=cancel, vehicle_assets=vehicle_assets, profile=profile,
-        vehicle_drive_report=vehicle_drive_report, **weapon_effects,
+        vehicle_drive_report=vehicle_drive_report, **optional_packs, **weapon_effects,
     )
     if cancel and cancel():
         raise Cancelled()
@@ -251,5 +259,6 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
             "shield_fx": bool(shield_fx_pack),
             "ctf_flags": bool(ctf_flags),
             "all_weapons": bool(sniper_ok),
+            **({"pickups": True} if pickups_pack else {}),
         },
     }

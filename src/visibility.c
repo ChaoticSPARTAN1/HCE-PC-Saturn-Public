@@ -42,8 +42,8 @@ static inline int marked(const uint8_t *bits, uint32_t id) {
 }
 
 /* Hoisted stride surface-marking helper: avoids per-surface stride branch and multiply. */
-static inline void mark_surface_span(uint8_t *out, const uint8_t *base, uint32_t first,
-                                     uint32_t count, int compact_u16) {
+static void mark_surface_span(uint8_t *out, const uint8_t *base, uint32_t first,
+                              uint32_t count, int compact_u16) {
     if (compact_u16) {
         const uint8_t *p = base + (size_t)first * 2u;
         const uint8_t *const end = p + (size_t)count * 2u;
@@ -162,6 +162,43 @@ HcStatus hc_visibility_cluster_mask(const HcVisibilityView *v, uint32_t cluster,
             if (count) mark_surface_span(out, members, first, count, compact_u16);
             word >>= 1;
             ++base;
+        }
+    }
+    if (v->always_count)
+        mark_surface_span(out, v->data + v->always_offset, 0u, v->always_count, compact_u16);
+    return HC_OK;
+}
+
+HcStatus hc_visibility_clusters_mask(const HcVisibilityView *v, const uint8_t *cluster_bits,
+                                     size_t cluster_bytes, uint8_t *out, size_t bytes) {
+    size_t need, need_clusters;
+    const uint8_t *csr, *members;
+    int compact_u16;
+    if (!v || !v->data || !cluster_bits || !out) return HC_INVALID_ARGUMENT;
+    need = (size_t)(v->surfaces >> 3) + ((v->surfaces & 7u) != 0u);
+    need_clusters = (size_t)(v->clusters >> 3) + ((v->clusters & 7u) != 0u);
+    if (bytes < need || cluster_bytes < need_clusters) return HC_CAPACITY;
+    if (overlap(out, need, v, sizeof(*v)) || overlap(out, need, v->data, v->bytes) ||
+        overlap(out, need, cluster_bits, need_clusters))
+        return HC_INVALID_ARGUMENT;
+    csr = v->data + v->csr_offset;
+    members = v->data + v->member_offset;
+    compact_u16 = v->data[3] == '2';
+    memset(out, 0, need);
+    for (size_t b = 0; b < need_clusters; ++b) {
+        uint8_t mask = cluster_bits[b];
+        if (!mask) continue;
+        uint32_t cid = (uint32_t)(b << 3);
+        while (mask) {
+            if (mask & 1u) {
+                if (cid >= v->clusters) break;
+                const uint8_t *entry = csr + (size_t)cid * 8u;
+                const uint32_t first = be32(entry);
+                const uint32_t count = be32(entry + 4u);
+                if (count) mark_surface_span(out, members, first, count, compact_u16);
+            }
+            mask >>= 1;
+            ++cid;
         }
     }
     if (v->always_count)

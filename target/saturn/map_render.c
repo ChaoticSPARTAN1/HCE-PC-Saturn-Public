@@ -60,8 +60,19 @@ enum {
     SUBDIV_CLOSE_ZMIN = 28 * 65536,
     SUBDIV_CLOSE_ZSPAN = 14 * 65536,
     SUBDIV_CLOSE_AREA2 = 1024,
-    CLIP_SUBDIV_MIN_ZSPAN = 18 * 65536
+    CLIP_SUBDIV_MIN_ZSPAN = 18 * 65536,
+    MIN_CAMERA_PVS_RADIUS_Q16 = 7864u,
+    PORTAL_QUANT_MARGIN = 65536,
+    PORTAL_MAX_CLUSTERS = 256u,
+    PORTAL_MAX_PORTALS = 512u,
+    PORTAL_MAX_STEPS = 96u
 };
+
+#define MASK_CACHE_PORTAL_BIT UINT32_C(0x80000000)
+
+typedef struct {
+    int16_t x0, y0, x1, y1;
+} PortalRect;
 
 enum {
     PROJ_CODE_LEFT = 1u << 0,
@@ -305,6 +316,11 @@ static uint64_t map_i64_abs(int64_t value)
     return value < 0 ? (uint64_t)(-(value + 1)) + 1u : (uint64_t)value;
 }
 
+static HC_COLD_OS bool portal_frustum_cull(const HcVisibilityView *vis, const HcMapPortals *portals,
+                                           const ProjTransform *pt, const uint32_t *seeds, unsigned seed_count,
+                                           uint8_t *scratch, size_t scratch_cap,
+                                           uint8_t reachable[PORTAL_MAX_CLUSTERS / 8u]);
+
 /* Conservatively gather every PVS cluster whose BSP leaf overlaps the camera
    error box when source_camera_locate_box stops on a splitting plane. */
 static HC_SETUP_OS bool locate_boundary_clusters(const HcCollisionWireView *view,
@@ -312,7 +328,7 @@ static HC_SETUP_OS bool locate_boundary_clusters(const HcCollisionWireView *view
                                                  HcCollisionPoint point, uint32_t radius,
                                                  uint32_t clusters[8], unsigned *count_out)
 {
-    uint32_t stack[32];
+    uint32_t stack[48];
     unsigned top = 0u, count = 0u, leaves = 0u, visits = 0u;
     if (!view || !view->data || !view->node_count || !view->plane_count || radius > INT32_MAX)
         return false;
@@ -324,10 +340,12 @@ static HC_SETUP_OS bool locate_boundary_clusters(const HcCollisionWireView *view
         if (next & UINT32_C(0x80000000)) {
             const uint32_t leaf = next & UINT32_C(0x7fffffff);
             uint32_t c;
-            if (leaf >= view->leaf_count || ++leaves > 16u)
+            if (leaf >= view->leaf_count || ++leaves > 32u)
                 return false;
-            if (hc_visibility_leaf_cluster(visibility, leaf, &c) != HC_OK || c == 65535u)
+            if (hc_visibility_leaf_cluster(visibility, leaf, &c) != HC_OK)
                 return false;
+            if (c == 65535u)
+                continue;
             unsigned k = 0u;
             while (k < count && clusters[k] != c) ++k;
             if (k == count) {
@@ -336,7 +354,7 @@ static HC_SETUP_OS bool locate_boundary_clusters(const HcCollisionWireView *view
             }
             continue;
         }
-        if (next >= view->node_count || ++visits > 128u)
+        if (next >= view->node_count || ++visits > 256u)
             return false;
         HcCollisionNode node;
         HcCollisionPlane plane;
@@ -356,11 +374,11 @@ static HC_SETUP_OS bool locate_boundary_clusters(const HcCollisionWireView *view
                               (int64_t)plane.normal[2] * point.z -
                               (int64_t)plane.distance * INT64_C(1073741824);
         if (map_i64_abs(value) <= error) {
-            if (top + 2u > 32u) return false;
+            if (top + 2u > 48u) return false;
             stack[top++] = node.front;
             stack[top++] = node.back;
         } else {
-            if (top >= 32u) return false;
+            if (top >= 48u) return false;
             stack[top++] = value > 0 ? node.front : node.back;
         }
     }
@@ -370,13 +388,43 @@ static HC_SETUP_OS bool locate_boundary_clusters(const HcCollisionWireView *view
     return true;
 }
 
+static HC_SETUP_OS HcStatus fallback_cached_mask(const HcSaturnMapRenderRequest *r,
+                                                 uint8_t **mask, size_t bytes,
+                                                 HcSaturnMapRenderStats *stats)
+{
+    HcSaturnMapMaskCache *cache = r->mask_cache;
+    if (!cache || cache->visibility != r->visibility || cache->vis_data != r->visibility->data ||
+        cache->cluster == UINT32_MAX)
+        return HC_OK;
+    const uint32_t saved = cache->cluster & ~MASK_CACHE_PORTAL_BIT;
+    if (saved >= r->visibility->clusters)
+        return HC_OK;
+    if (!cache->storage.data || cache->storage.capacity < bytes)
+        return HC_CAPACITY;
+    *mask = cache->storage.data;
+    if (cache->cluster == saved && !cache->portal_valid) {
+        stats->pvs_reused = 1;
+    } else {
+        HcStatus status = hc_visibility_cluster_mask(r->visibility, saved, *mask, bytes);
+        if (status != HC_OK)
+            return status;
+        cache->cluster = saved;
+        cache->portal_valid = 0u;
+    }
+    stats->cluster = saved;
+    stats->pvs_applied = 1;
+    return HC_OK;
+}
+
 static HC_SETUP_OS HcStatus make_mask(const HcSaturnMapRenderRequest *r, const int32_t matrix[12],
-                          uint8_t **mask, size_t bytes, uint8_t *or_scratch, size_t or_cap,
-                          HcSaturnMapRenderStats *stats)
+                          const ProjTransform *pt, uint8_t **mask, size_t bytes,
+                          uint8_t *or_scratch, size_t or_cap, HcSaturnMapRenderStats *stats)
 {
     HcCollisionPoint point;
     HcCollisionLocation location;
-    uint32_t cluster, radius;
+    uint32_t clusters[8];
+    unsigned cluster_count = 0u;
+    uint32_t radius;
     uint64_t residual;
     HcStatus status;
     stats->cluster = UINT32_MAX;
@@ -384,70 +432,120 @@ static HC_SETUP_OS HcStatus make_mask(const HcSaturnMapRenderRequest *r, const i
         return HC_OK;
     status = source_camera_radius(matrix, r->eye, &radius, &residual);
     if (status == HC_NOT_READY || status == HC_CAPACITY)
-        return HC_OK;
+        return fallback_cached_mask(r, mask, bytes, stats);
     if (status != HC_OK)
         return status;
+    if (radius < MIN_CAMERA_PVS_RADIUS_Q16)
+        radius = MIN_CAMERA_PVS_RADIUS_Q16;
     point.x = source_component(r->eye[0]);
     point.y = source_component(r->eye[2]);
     point.z = source_component(-(int64_t)r->eye[1]);
     status = source_camera_locate_box(r->collision, point, radius, &location);
     if (status == HC_CAPACITY)
-        return HC_OK;
+        return fallback_cached_mask(r, mask, bytes, stats);
     if (status != HC_OK)
         return status;
     if (location.kind == HC_COLLISION_BOUNDARY) {
-        uint32_t clusters[8];
-        unsigned cluster_count = 0u;
         if (!locate_boundary_clusters(r->collision, r->visibility, point, radius,
                                       clusters, &cluster_count))
-            return HC_OK;
-        if (cluster_count == 1u) {
-            cluster = clusters[0];
-        } else {
-            if (!or_scratch || or_cap < bytes)
-                return HC_OK;
-            if (r->mask_cache && r->mask_cache->storage.data == *mask) {
-                r->mask_cache->visibility = NULL;
-                r->mask_cache->cluster = UINT32_MAX;
-            }
-            status = hc_visibility_cluster_mask(r->visibility, clusters[0], *mask, bytes);
-            if (status != HC_OK)
-                return status;
-            for (unsigned k = 1u; k < cluster_count; ++k) {
-                status = hc_visibility_cluster_mask(r->visibility, clusters[k], or_scratch, bytes);
-                if (status != HC_OK)
-                    return status;
-                for (size_t b = 0u; b < bytes; ++b)
-                    (*mask)[b] |= or_scratch[b];
-            }
-            stats->cluster = clusters[0];
-            stats->pvs_applied = 1;
-            return HC_OK;
-        }
+            return fallback_cached_mask(r, mask, bytes, stats);
     } else if (location.kind == HC_COLLISION_LEAF) {
+        uint32_t cluster;
         status = hc_visibility_leaf_cluster(r->visibility, location.index, &cluster);
-        if (status != HC_OK || cluster == 65535)
+        if (status != HC_OK)
             return status;
+        if (cluster == 65535u)
+            return fallback_cached_mask(r, mask, bytes, stats);
+        clusters[0] = cluster;
+        cluster_count = 1u;
     } else {
-        return HC_OK;
+        return fallback_cached_mask(r, mask, bytes, stats);
     }
+
     HcSaturnMapMaskCache *cache = r->mask_cache;
     if (cache) {
         if (!cache->storage.data || cache->storage.capacity < bytes)
             return HC_CAPACITY;
         *mask = cache->storage.data;
-        if (cache->visibility == r->visibility && cache->cluster == cluster)
-            stats->pvs_reused = 1;
     }
-    if (!stats->pvs_reused) {
-        status = hc_visibility_cluster_mask(r->visibility, cluster, *mask, bytes);
-        if (status != HC_OK) return status;
-        if (cache) {
-            cache->visibility = r->visibility;
-            cache->cluster = cluster;
+
+    const HcMapPortals *portals = (r->portals && r->portals->data) ? r->portals :
+        (r->prepared && r->prepared->portals.data ? &r->prepared->portals : NULL);
+    if (portals && portals->bsp == r->bsp &&
+        portals->cluster_count == r->visibility->clusters &&
+        portals->cluster_count > 2u && portals->portal_count > 0u && pt) {
+        uint8_t reachable[PORTAL_MAX_CLUSTERS / 8u];
+        if (portal_frustum_cull(r->visibility, portals, pt, clusters, cluster_count,
+                                or_scratch, or_cap, reachable)) {
+            const size_t cbytes = ((size_t)r->visibility->clusters + 7u) >> 3;
+            if (cache && cache->portal_valid && cache->visibility == r->visibility &&
+                cache->vis_data == r->visibility->data &&
+                cbytes <= sizeof(cache->portal_reachable) && cache->portal_cbytes == cbytes &&
+                memcmp(cache->portal_reachable, reachable, cbytes) == 0) {
+                stats->pvs_reused = 1;
+                stats->cluster = clusters[0];
+                stats->pvs_applied = 1;
+                return HC_OK;
+            }
+            status = hc_visibility_clusters_mask(r->visibility, reachable, cbytes, *mask, bytes);
+            if (status != HC_OK)
+                return status;
+            if (cache) {
+                cache->visibility = r->visibility;
+                cache->vis_data = r->visibility->data;
+                cache->cluster = clusters[0] | MASK_CACHE_PORTAL_BIT;
+                if (cbytes <= sizeof(cache->portal_reachable)) {
+                    memcpy(cache->portal_reachable, reachable, cbytes);
+                    cache->portal_cbytes = (uint8_t)cbytes;
+                    cache->portal_valid = 1u;
+                } else {
+                    cache->portal_valid = 0u;
+                }
+            }
+            stats->cluster = clusters[0];
+            stats->pvs_applied = 1;
+            return HC_OK;
         }
     }
-    stats->cluster = cluster;
+
+    if (cluster_count == 1u) {
+        const uint32_t cluster = clusters[0];
+        if (cache && !cache->portal_valid && cache->visibility == r->visibility &&
+            cache->vis_data == r->visibility->data && cache->cluster == cluster)
+            stats->pvs_reused = 1;
+        if (!stats->pvs_reused) {
+            status = hc_visibility_cluster_mask(r->visibility, cluster, *mask, bytes);
+            if (status != HC_OK)
+                return status;
+            if (cache) {
+                cache->visibility = r->visibility;
+                cache->vis_data = r->visibility->data;
+                cache->cluster = cluster;
+                cache->portal_valid = 0u;
+            }
+        }
+        stats->cluster = cluster;
+        stats->pvs_applied = 1;
+        return HC_OK;
+    }
+
+    if (!or_scratch || or_cap < bytes)
+        return fallback_cached_mask(r, mask, bytes, stats);
+    status = hc_visibility_cluster_mask(r->visibility, clusters[0], *mask, bytes);
+    if (status != HC_OK)
+        return status;
+    for (unsigned k = 1u; k < cluster_count; ++k) {
+        status = hc_visibility_cluster_mask(r->visibility, clusters[k], or_scratch, bytes);
+        if (status != HC_OK)
+            return status;
+        for (size_t b = 0u; b < bytes; ++b)
+            (*mask)[b] |= or_scratch[b];
+    }
+    if (cache) {
+        cache->visibility = r->visibility;
+        cache->cluster = clusters[0] | MASK_CACHE_PORTAL_BIT;
+    }
+    stats->cluster = clusters[0];
     stats->pvs_applied = 1;
     return HC_OK;
 }
@@ -816,7 +914,8 @@ static HC_COLD_OS void prepare_spill_bounds(HcSaturnPreparedMapPage *page, const
                 const int32_t value = xyz[axis];
                 const int32_t floor = value < 0 ? -1 - ((-1-value) >> 16) : value >> 16;
                 const int32_t ceil = floor + ((value & 65535) != 0);
-                if (floor < boxes[span].axes[axis*2]) boxes[span].axes[axis*2] = (int16_t)floor;
+                if (floor < boxes[span].axes[axis*2])
+                    boxes[span].axes[axis*2] = (int16_t)(floor < INT16_MIN ? INT16_MIN : floor);
                 if (ceil > boxes[span].axes[axis*2+1])
                     boxes[span].axes[axis*2+1] = (int16_t)(ceil > INT16_MAX ? INT16_MAX : ceil);
             }
@@ -838,7 +937,8 @@ static void reject_spill_spans(const HcSaturnPreparedMapPage *page, uint8_t *mas
         int32_t bounds[6];
         for (unsigned i = 0; i < 6; ++i) {
             const int32_t value = box->axes[i];
-            bounds[i] = (i & 1u) && value == INT16_MAX ? INT32_MAX : value * 65536;
+            bounds[i] = (i & 1u) && value == INT16_MAX ? INT32_MAX :
+                        !(i & 1u) && value == INT16_MIN ? INT32_MIN : value * 65536;
         }
         if (frustum_box_outside(fr, bounds))
             for (uint32_t i = first; i < last; ++i) mask[i >> 3] &= (uint8_t)~(1u << (i & 7u));
@@ -1080,6 +1180,23 @@ HC_COLD_OS HcStatus hc_saturn_map_prepare(const HcSaturnMapRenderRequest *r, HcB
         !((uintptr_t)r->spill_bounds.data & 3u))
         high_spills = r->spill_bounds;
     HcSaturnPreparedMap prepared = {.bank = r->bank, .pages = pages, .bsp = r->bsp, .count = count};
+    if (r->portals && r->portals->data) {
+        prepared.portals = *r->portals;
+    } else {
+        HcMapEntry portal_entry;
+        if (hc_map_find(r->bank, HC_MAP_PORTALS, r->bsp, 0, &portal_entry) == HC_OK) {
+            HcBuffer portal_stage = staged;
+            void *portal_data = reserve(&portal_stage, portal_entry.bytes);
+            if (portal_data) {
+                HcBuffer pbuf = {portal_data, portal_entry.bytes, 0};
+                HcStatus pstatus = r->read(r->read_context, portal_entry.offset, portal_entry.bytes, &pbuf);
+                if (pstatus == HC_OK && pbuf.data == portal_data && pbuf.used == portal_entry.bytes &&
+                    hc_map_portals_open(&portal_entry, portal_data, portal_entry.bytes, &prepared.portals) == HC_OK) {
+                    staged = portal_stage;
+                }
+            }
+        }
+    }
     make_workspace(&layout, r->work.data, &buffer, &mesh, &mask);
     for (uint32_t i = 0; i < r->bank->entries; ++i) {
         HcMapEntry entry;
@@ -1572,6 +1689,292 @@ static inline __attribute__((always_inline)) int32_t fast_recip_proj(int32_t pd,
 #endif
 }
 
+static inline uint16_t portal_u16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static inline int16_t portal_i16(const uint8_t *p)
+{
+    return (int16_t)portal_u16(p);
+}
+
+static inline uint32_t portal_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static HC_COLD_OS int32_t portal_div_q30(int64_t num, int64_t denom)
+{
+    if (num <= 0 || denom <= 0) return 0;
+    if (num >= denom) return INT32_C(1) << 30;
+    while (denom > INT32_MAX) {
+        num >>= 1;
+        denom >>= 1;
+    }
+    if (denom <= 0) return INT32_C(1) << 30;
+    const uint32_t u = (uint32_t)num;
+    const int32_t d = (int32_t)denom;
+#ifdef __sh__
+    JO_SH2_DVSR = d;
+    JO_SH2_DVDNTH = (int32_t)(u >> 2);
+    JO_SH2_DVDNTL = (int32_t)(u << 30);
+    return (int32_t)JO_SH2_DVDNTL;
+#else
+    return (int32_t)(((int64_t)u << 30) / d);
+#endif
+}
+
+static HC_COLD_OS int32_t lerp_q30(int32_t start, int32_t end, int32_t q30)
+{
+    const int64_t delta = (int64_t)end - (int64_t)start;
+    if (delta >= -INT32_MAX && delta <= INT32_MAX) {
+        const int64_t prod = (int64_t)(int32_t)delta * (int64_t)q30;
+        if (prod < 0)
+            return start - (int32_t)((uint64_t)(-prod) >> 30);
+        return start + (int32_t)((uint64_t)prod >> 30);
+    }
+    const int64_t prod = (int64_t)(int32_t)(delta >> 1) * (int64_t)q30;
+    if (prod < 0)
+        return start - (int32_t)((uint64_t)(-prod) >> 29);
+    return start + (int32_t)((uint64_t)prod >> 29);
+}
+
+static inline int16_t clamp_portal_px(int32_t v)
+{
+    if (v < -2048) return -2048;
+    if (v > 2048) return 2048;
+    return (int16_t)v;
+}
+
+static HC_COLD_OS int32_t portal_recip(int32_t pd, int32_t vz)
+{
+    return fast_recip_proj(pd, vz);
+}
+
+static HC_COLD_OS void portal_expand_point(const ProjTransform *pt, int32_t vx, int32_t vy,
+                                           int32_t vz_lo, int32_t vz_hi, PortalRect *r)
+{
+    const int32_t q_max = portal_recip(pt->pd, vz_lo);
+    const int32_t q_min = (vz_hi == vz_lo) ? q_max : portal_recip(pt->pd, vz_hi);
+    const int32_t xlo_v = vx - PORTAL_QUANT_MARGIN;
+    const int32_t xhi_v = vx + PORTAL_QUANT_MARGIN;
+    const int32_t ylo_v = vy - PORTAL_QUANT_MARGIN;
+    const int32_t yhi_v = vy + PORTAL_QUANT_MARGIN;
+    const int16_t sx0 = clamp_portal_px(fixed_mulhi32(xlo_v, xlo_v <= 0 ? q_max : q_min) + pt->cx - 2);
+    const int16_t sx1 = clamp_portal_px(fixed_mulhi32(xhi_v, xhi_v >= 0 ? q_max : q_min) + pt->cx + 2);
+    const int16_t sy0 = clamp_portal_px(fixed_mulhi32(ylo_v, ylo_v <= 0 ? q_max : q_min) + pt->cy - 2);
+    const int16_t sy1 = clamp_portal_px(fixed_mulhi32(yhi_v, yhi_v >= 0 ? q_max : q_min) + pt->cy + 2);
+    if (sx0 < r->x0) r->x0 = sx0;
+    if (sx1 > r->x1) r->x1 = sx1;
+    if (sy0 < r->y0) r->y0 = sy0;
+    if (sy1 > r->y1) r->y1 = sy1;
+}
+
+static HC_COLD_OS void portal_clip_near_edge(const ProjTransform *pt, const int32_t a[3], const int32_t b[3],
+                                             int32_t near_clamp, PortalRect *r)
+{
+    const int32_t *hi = a, *lo = b;
+    if (hi[2] < lo[2]) {
+        hi = b;
+        lo = a;
+    }
+    if (hi[2] + PORTAL_QUANT_MARGIN <= near_clamp || lo[2] >= near_clamp - PORTAL_QUANT_MARGIN)
+        return;
+    const int64_t denom = (int64_t)hi[2] - (int64_t)lo[2];
+    if (denom <= 0) return;
+    const int32_t q_lo = portal_div_q30((int64_t)hi[2] - (int64_t)(near_clamp + PORTAL_QUANT_MARGIN), denom);
+    const int32_t q_hi = portal_div_q30((int64_t)hi[2] - (int64_t)(near_clamp - PORTAL_QUANT_MARGIN), denom);
+    const int32_t vz_hi = near_clamp + 2 * PORTAL_QUANT_MARGIN;
+    portal_expand_point(pt, lerp_q30(hi[0], lo[0], q_lo), lerp_q30(hi[1], lo[1], q_lo), near_clamp, vz_hi, r);
+    if (q_hi != q_lo)
+        portal_expand_point(pt, lerp_q30(hi[0], lo[0], q_hi), lerp_q30(hi[1], lo[1], q_hi), near_clamp, vz_hi, r);
+}
+
+static HC_COLD_OS bool portal_project_rect(const ProjTransform *pt, const uint8_t *verts_base,
+                                           uint32_t first_vert, uint32_t vert_count,
+                                           PortalRect full, PortalRect *out)
+{
+    if (vert_count < 3u) {
+        *out = full;
+        return true;
+    }
+    const int32_t near_clamp = pt->near_z > PORTAL_QUANT_MARGIN ? pt->near_z : PORTAL_QUANT_MARGIN;
+    PortalRect r = {INT16_MAX, INT16_MAX, INT16_MIN, INT16_MIN};
+    int32_t first_v[3] = {0, 0, 0}, prev_v[3] = {0, 0, 0};
+    bool any_in_front = false, any_near = false;
+    const uint8_t *vp = verts_base + (size_t)first_vert * 6u;
+    for (uint32_t k = 0u; k < vert_count; ++k, vp += 6u) {
+        const jo_fixed wp[3] = {
+            (int32_t)portal_i16(vp) << 16,
+            (int32_t)portal_i16(vp + 2u) << 16,
+            (int32_t)portal_i16(vp + 4u) << 16
+        };
+        const int32_t cur[3] = {
+            jo_fixed_dot(wp, pt->cols[0]) + pt->tx,
+            jo_fixed_dot(wp, pt->cols[1]) + pt->ty,
+            jo_fixed_dot(wp, pt->cols[2]) + pt->tz
+        };
+        if (cur[2] - PORTAL_QUANT_MARGIN <= near_clamp)
+            any_near = true;
+        if (cur[2] + PORTAL_QUANT_MARGIN > 0) {
+            any_in_front = true;
+            const int32_t vz_lo = (cur[2] - PORTAL_QUANT_MARGIN > near_clamp)
+                ? (cur[2] - PORTAL_QUANT_MARGIN) : near_clamp;
+            const int32_t vz_hi = (cur[2] + PORTAL_QUANT_MARGIN > near_clamp)
+                ? (cur[2] + PORTAL_QUANT_MARGIN) : near_clamp;
+            portal_expand_point(pt, cur[0], cur[1], vz_lo, vz_hi, &r);
+        }
+        if (k == 0u) {
+            first_v[0] = cur[0]; first_v[1] = cur[1]; first_v[2] = cur[2];
+        } else if (any_near) {
+            portal_clip_near_edge(pt, prev_v, cur, near_clamp, &r);
+        }
+        prev_v[0] = cur[0]; prev_v[1] = cur[1]; prev_v[2] = cur[2];
+    }
+    if (!any_in_front)
+        return false;
+    if (any_near)
+        portal_clip_near_edge(pt, prev_v, first_v, near_clamp, &r);
+    if (r.x0 < full.x0) r.x0 = full.x0;
+    if (r.y0 < full.y0) r.y0 = full.y0;
+    if (r.x1 > full.x1) r.x1 = full.x1;
+    if (r.y1 > full.y1) r.y1 = full.y1;
+    if (r.x0 > r.x1 || r.y0 > r.y1)
+        return false;
+    *out = r;
+    return true;
+}
+
+static HC_COLD_OS bool portal_frustum_cull(const HcVisibilityView *vis, const HcMapPortals *portals,
+                                           const ProjTransform *pt, const uint32_t *seeds, unsigned seed_count,
+                                           uint8_t *scratch, size_t scratch_cap,
+                                           uint8_t reachable[PORTAL_MAX_CLUSTERS / 8u])
+{
+    const uint32_t C = portals->cluster_count;
+    const uint32_t P = portals->portal_count;
+    if (!C || C > PORTAL_MAX_CLUSTERS || !P || P > PORTAL_MAX_PORTALS || !seed_count ||
+        pt->pd <= 0 || pt->win_left > pt->win_right || pt->win_top > pt->win_bottom || !scratch)
+        return false;
+    const size_t crect_bytes = (size_t)C * sizeof(PortalRect);
+    const size_t prect_bytes = (size_t)P * sizeof(PortalRect);
+    const size_t queue_bytes = (size_t)C * sizeof(uint16_t);
+    if (crect_bytes + prect_bytes + queue_bytes > scratch_cap)
+        return false;
+
+    PortalRect *const cluster_rect = (PortalRect *)scratch;
+    PortalRect *const portal_rect = (PortalRect *)(scratch + crect_bytes);
+    uint16_t *const queue = (uint16_t *)(scratch + crect_bytes + prect_bytes);
+
+    uint32_t allowed_pvs[PORTAL_MAX_CLUSTERS / 32u] = {0};
+    uint8_t queued[PORTAL_MAX_CLUSTERS / 8u] = {0};
+    uint8_t portal_done[PORTAL_MAX_PORTALS / 8u] = {0};
+    const size_t cbytes = ((size_t)C + 7u) >> 3;
+    memset(reachable, 0, cbytes);
+
+    for (unsigned s = 0u; s < seed_count; ++s) {
+        const uint32_t cid = seeds[s];
+        if (cid >= C) return false;
+        const uint8_t *row = vis->data + vis->pvs_offset + (size_t)cid * vis->words * 4u;
+        for (uint32_t w = 0u; w < vis->words; ++w)
+            allowed_pvs[w] |= portal_be32(row + (size_t)w * 4u);
+    }
+
+    const PortalRect full = {pt->win_left, pt->win_top, pt->win_right, pt->win_bottom};
+    uint32_t head = 0u, tail = 0u, qcount = 0u;
+    for (unsigned s = 0u; s < seed_count; ++s) {
+        const uint32_t cid = seeds[s];
+        if (reachable[cid >> 3] & bit8_lut[cid & 7u]) continue;
+        reachable[cid >> 3] |= bit8_lut[cid & 7u];
+        queued[cid >> 3] |= bit8_lut[cid & 7u];
+        cluster_rect[cid] = full;
+        queue[tail++] = (uint16_t)cid;
+        if (tail == C) tail = 0u;
+        ++qcount;
+    }
+
+    const uint8_t *const clusters_ptr = portals->data + HC_MAP_PORTALS_HEADER_BYTES;
+    const uint8_t *const portals_ptr = clusters_ptr + (size_t)C * 4u;
+    const uint8_t *const indices_ptr = portals_ptr + (size_t)P * 8u;
+    const uint8_t *const verts_ptr = indices_ptr + (size_t)portals->portal_indices_count * 2u;
+
+    uint32_t steps = 0u, evals = 0u;
+    while (qcount) {
+        const uint32_t cur = queue[head++];
+        if (head == C) head = 0u;
+        --qcount;
+        queued[cur >> 3] &= (uint8_t)~bit8_lut[cur & 7u];
+
+        const uint8_t *crec = clusters_ptr + (size_t)cur * 4u;
+        const uint32_t first_idx = portal_u16(crec);
+        const uint32_t pcount = portal_u16(crec + 2u);
+        const PortalRect cur_rect = cluster_rect[cur];
+
+        for (uint32_t j = 0u; j < pcount; ++j) {
+            const uint32_t pid = portal_u16(indices_ptr + (size_t)(first_idx + j) * 2u);
+            const uint8_t *prec = portals_ptr + (size_t)pid * 8u;
+            const uint32_t front = portal_u16(prec);
+            const uint32_t back = portal_u16(prec + 2u);
+            const uint32_t dst = (front == cur) ? back : front;
+            if (dst >= C)
+                continue;
+            if (!(allowed_pvs[dst >> 5] & bit32_lut[dst & 31u]))
+                continue;
+            const bool dst_seen = (reachable[dst >> 3] & bit8_lut[dst & 7u]) != 0u;
+            if (dst_seen &&
+                cluster_rect[dst].x0 == full.x0 && cluster_rect[dst].y0 == full.y0 &&
+                cluster_rect[dst].x1 == full.x1 && cluster_rect[dst].y1 == full.y1)
+                continue;
+            if (++evals > 384u)
+                return false;
+
+            if (!(portal_done[pid >> 3] & bit8_lut[pid & 7u])) {
+                portal_done[pid >> 3] |= bit8_lut[pid & 7u];
+                const uint32_t fvert = portal_u16(prec + 4u);
+                const uint32_t vcnt = portal_u16(prec + 6u);
+                if (!portal_project_rect(pt, verts_ptr, fvert, vcnt, full, &portal_rect[pid]))
+                    portal_rect[pid] = (PortalRect){1, 1, 0, 0};
+            }
+            const PortalRect prect = portal_rect[pid];
+            if (prect.x0 > prect.x1 || prect.y0 > prect.y1)
+                continue;
+
+            PortalRect ap;
+            ap.x0 = cur_rect.x0 > prect.x0 ? cur_rect.x0 : prect.x0;
+            ap.y0 = cur_rect.y0 > prect.y0 ? cur_rect.y0 : prect.y0;
+            ap.x1 = cur_rect.x1 < prect.x1 ? cur_rect.x1 : prect.x1;
+            ap.y1 = cur_rect.y1 < prect.y1 ? cur_rect.y1 : prect.y1;
+            if (ap.x0 > ap.x1 || ap.y0 > ap.y1)
+                continue;
+
+            if (dst_seen) {
+                PortalRect old = cluster_rect[dst];
+                if (ap.x0 < old.x0) old.x0 = ap.x0;
+                if (ap.y0 < old.y0) old.y0 = ap.y0;
+                if (ap.x1 > old.x1) old.x1 = ap.x1;
+                if (ap.y1 > old.y1) old.y1 = ap.y1;
+                if (old.x0 == cluster_rect[dst].x0 && old.y0 == cluster_rect[dst].y0 &&
+                    old.x1 == cluster_rect[dst].x1 && old.y1 == cluster_rect[dst].y1)
+                    continue;
+                cluster_rect[dst] = old;
+            } else {
+                reachable[dst >> 3] |= bit8_lut[dst & 7u];
+                cluster_rect[dst] = ap;
+            }
+            if (++steps > PORTAL_MAX_STEPS)
+                return false;
+            if (!(queued[dst >> 3] & bit8_lut[dst & 7u])) {
+                if (qcount >= C) return false;
+                queued[dst >> 3] |= bit8_lut[dst & 7u];
+                queue[tail++] = (uint16_t)dst;
+                if (tail == C) tail = 0u;
+                ++qcount;
+            }
+        }
+    }
+    return true;
+}
+
 static inline __attribute__((always_inline)) void finish_projected_vertex(const ProjTransform *pt, int32_t vx, int32_t vy,
                                            int32_t vz, int32_t q, volatile ProjectedVertex *dst)
 {
@@ -1996,21 +2399,6 @@ static HC_HOT_O2 void dual_emit_worker(void)
 #endif
 
 #ifdef HC_RENDER_WORLD_CLIP
-static HC_SETUP_OS int32_t lerp_guard_q30(int32_t start, int32_t end, int32_t q30)
-{
-    const int64_t delta = (int64_t)end - (int64_t)start;
-    if (delta >= -INT32_MAX && delta <= INT32_MAX) {
-        const int64_t prod = (int64_t)(int32_t)delta * (int64_t)q30;
-        if (prod < 0)
-            return start - (int32_t)((uint64_t)(-prod) >> 30);
-        return start + (int32_t)((uint64_t)prod >> 30);
-    }
-    const int64_t prod = (int64_t)(int32_t)(delta >> 1) * (int64_t)q30;
-    if (prod < 0)
-        return start - (int32_t)((uint64_t)(-prod) >> 29);
-    return start + (int32_t)((uint64_t)prod >> 29);
-}
-
 static HC_SETUP_OS HcSaturnClipVertex clip_guard_edge(HcSaturnClipVertex inside, HcSaturnClipVertex outside,
                                           int64_t da, int64_t db)
 {
@@ -2043,9 +2431,9 @@ static HC_SETUP_OS HcSaturnClipVertex clip_guard_edge(HcSaturnClipVertex inside,
     const uint32_t comp = (uint32_t)HC_SATURN_PATCH_COORDINATE_ONE - frac;
     return (HcSaturnClipVertex){
         {
-            lerp_guard_q30(inside.point.x, outside.point.x, q30_coord),
-            lerp_guard_q30(inside.point.y, outside.point.y, q30_coord),
-            lerp_guard_q30(inside.point.z, outside.point.z, q30_coord)
+            lerp_q30(inside.point.x, outside.point.x, q30_coord),
+            lerp_q30(inside.point.y, outside.point.y, q30_coord),
+            lerp_q30(inside.point.z, outside.point.z, q30_coord)
         },
         {
             (uint16_t)((comp * inside.texture.b + frac * outside.texture.b) >> 15),
@@ -2247,8 +2635,24 @@ static HC_SETUP_OS bool emit_projected_strip(
             ? hc_saturn_patch_clip_mark_quad(cmd, corners)
             : hc_saturn_patch_clip_mark_bc(cmd, corners);
         if (!marked && !is_quad_source && piece_is_quad) {
+            /* Split unresampled clipped quad into 2 triangles (0,1,2) + (0,2,3)
+               rather than collapsing xd=xc and dropping half the polygon. */
             cmd->xd = (int16_t)(xy[2] >> 16);
             cmd->yd = (int16_t)xy[2];
+            const int16_t ax = (int16_t)(xy[0] >> 16), ay = (int16_t)xy[0];
+            const int16_t cx = (int16_t)(xy[2] >> 16), cy = (int16_t)xy[2];
+            const int16_t dx = (int16_t)(xy[3] >> 16), dy = (int16_t)xy[3];
+            const int32_t tri2_cross = (int32_t)(cx - ax) * (int32_t)(dy - ay) -
+                                       (int32_t)(dx - ax) * (int32_t)(cy - ay);
+            if (tri2_cross > 1) {
+                if (out_idx + 1u >= reserved)
+                    return false;
+                const uint32_t tri2_xy[4] = {xy[0], xy[2], xy[3], xy[3]};
+                keys[out_idx + 1u] = keys[out_idx];
+                write_slow_quad_cmd(&commands[out_idx + 1u], st, color, tri2_xy);
+                *used = out_idx + 2u;
+                return true;
+            }
         }
     }
     *used = out_idx + 1u;
@@ -3212,7 +3616,7 @@ static HC_SETUP_OS HcStatus flush_spill_misses(const HcSaturnMapRenderRequest *r
 }
 
 static HC_SETUP_OS __attribute__((noinline)) HcStatus draw_prepared(const HcSaturnMapRenderRequest *r, const uint8_t *mask, uint8_t *scratch_mask,
-                              const int32_t matrix[12], HcBuffer buffer, const WorkspaceLayout *layout,
+                              const int32_t matrix[12], const ViewTransform *vt, HcBuffer buffer, const WorkspaceLayout *layout,
                               const jo_3d_mesh *scratch, HcSaturnMapRenderStats *stats)
 {
     const HcSaturnPreparedMap *prepared = r->prepared;
@@ -3223,11 +3627,9 @@ static HC_SETUP_OS __attribute__((noinline)) HcStatus draw_prepared(const HcSatu
                              window->center_y - window->top, window->bottom - window->center_y};
     const int32_t projection = __jo_vdp1_projection_distance, near = __jo_vdp1_near_z;
     const bool clip = window->clip_mode == JO_VDP1_WINDOW_IN;
-    ViewTransform vt;
-    init_view_transform(&vt, matrix, window);
 
     ViewFrustum frustum;
-    init_view_frustum(&frustum, &vt.proj, edges, clip);
+    init_view_frustum(&frustum, &vt->proj, edges, clip);
 
     const size_t resident_proj_cap = (layout->vertex_capacity * sizeof(*scratch->data.points)) / sizeof(ProjectedVertex);
     const size_t spill_proj_cap = buffer.capacity / sizeof(ProjectedVertex);
@@ -3255,7 +3657,7 @@ static HC_SETUP_OS __attribute__((noinline)) HcStatus draw_prepared(const HcSatu
             continue;
         }
         if (page->mesh.data.points) {
-            HcStatus status = stage_resident_page(&vt, &frustum, page, i, mask, clip, ranges, scratch,
+            HcStatus status = stage_resident_page(vt, &frustum, page, i, mask, clip, ranges, scratch,
                                                   resident_proj_cap, stats);
             if (status != HC_OK)
                 return status;
@@ -3264,7 +3666,7 @@ static HC_SETUP_OS __attribute__((noinline)) HcStatus draw_prepared(const HcSatu
         SpillCacheSlot *hit = spill_cache_find(spill_cache, i);
         if (hit) {
             hit->lru_stamp = spill_cache_tick(spill_cache);
-            HcStatus status = stage_resident_page(&vt, &frustum, &hit->page, i, mask, clip, ranges, scratch,
+            HcStatus status = stage_resident_page(vt, &frustum, &hit->page, i, mask, clip, ranges, scratch,
                                                   resident_proj_cap, stats);
             if (status != HC_OK)
                 return status;
@@ -3272,7 +3674,7 @@ static HC_SETUP_OS __attribute__((noinline)) HcStatus draw_prepared(const HcSatu
         }
         spill_misses[spill_miss_count++] = (uint16_t)i;
         if (spill_miss_count == MAX_SORTED_PAGES) {
-            HcStatus status = flush_spill_misses(r, &vt, &frustum, prepared, spill_misses, spill_miss_count,
+            HcStatus status = flush_spill_misses(r, vt, &frustum, prepared, spill_misses, spill_miss_count,
                                                  mask, scratch_mask, clip, buffer, layout, scratch,
                                                  resident_proj_cap, spill_proj_cap, spill_cache, stats);
             if (status != HC_OK)
@@ -3281,7 +3683,7 @@ static HC_SETUP_OS __attribute__((noinline)) HcStatus draw_prepared(const HcSatu
         }
     }
     if (spill_miss_count > 0u) {
-        HcStatus status = flush_spill_misses(r, &vt, &frustum, prepared, spill_misses, spill_miss_count,
+        HcStatus status = flush_spill_misses(r, vt, &frustum, prepared, spill_misses, spill_miss_count,
                                              mask, scratch_mask, clip, buffer, layout, scratch,
                                              resident_proj_cap, spill_proj_cap, spill_cache, stats);
         if (status != HC_OK)
@@ -3342,10 +3744,12 @@ static HC_SETUP_OS HcStatus stage_view(const HcSaturnMapRenderRequest *r, HcSatu
     jo_3d_get_matrix(matrix);
     for (unsigned int i = 0; i < 12; ++i)
         checked[i] = matrix[i];
+    ViewTransform vt;
+    init_view_transform(&vt, checked, &__jo_vdp1_windows[__jo_vdp1_current_window]);
     uint8_t *scratch_mask = mask;
     if (r->hidden_surface_count && r->mask_cache && r->mask_cache->storage.data == scratch_mask)
         return HC_INVALID_ARGUMENT;
-    status = make_mask(r, checked, &mask, layout.mask_bytes, (uint8_t *)page.data, page.capacity, &stats);
+    status = make_mask(r, checked, &vt.proj, &mask, layout.mask_bytes, (uint8_t *)page.data, page.capacity, &stats);
     if (status != HC_OK)
         return map_fault(status, MAP_FAULT_VISIBILITY, 0, stats.cluster, layout.mask_bytes);
     if (!stats.pvs_applied)
@@ -3359,7 +3763,7 @@ static HC_SETUP_OS HcStatus stage_view(const HcSaturnMapRenderRequest *r, HcSatu
         mask = scratch_mask;
     }
     if (r->prepared) {
-        status = draw_prepared(r, mask, scratch_mask, checked, page, &layout, &mesh, &stats);
+        status = draw_prepared(r, mask, scratch_mask, checked, &vt, page, &layout, &mesh, &stats);
         if (status == HC_OK)
             *out = stats;
         return status;
@@ -3367,8 +3771,6 @@ static HC_SETUP_OS HcStatus stage_view(const HcSaturnMapRenderRequest *r, HcSatu
     HcMapSection geometry_kind;
     status = render_geometry_kind(r, &geometry_kind);
     if (status != HC_OK) return status;
-    ViewTransform vt;
-    init_view_transform(&vt, checked, &__jo_vdp1_windows[__jo_vdp1_current_window]);
     const size_t stream_proj_cap = page.capacity / sizeof(ProjectedVertex);
     for (uint32_t i = 0; i < r->bank->entries; ++i) {
         status = hc_map_entry_at(r->bank, i, &entry);

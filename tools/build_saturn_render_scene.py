@@ -608,6 +608,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
           meter_pack=None, meter_sha=None, meter_control=False, compact_rifle_display=False, vehicle_assets=None,
           vehicle_drive_report=None, teleporter_pack=None, teleporter_sha=None,
           proj_fx_pack=None, proj_fx_sha=None, shield_fx_pack=None, shield_fx_sha=None,
+          pickups_pack=None, pickups_sha=None,
           fp_arm_mask_pack=None, fp_arm_mask_sha=None,
           feedback_audio_pack=None, feedback_audio_sha=None,
           powerup_audio_pack=None, powerup_audio_sha=None,
@@ -814,6 +815,8 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         allowed.add("PROJFX.HCP")
     if shield_fx_pack:
         allowed.add("SHIELDFX.HCS")
+    if pickups_pack:
+        allowed.add("PICKUPS.HCP")
     if fp_arm_mask_pack:
         allowed.add("FPARMS.HCM")
     if feedback_audio_pack:
@@ -1239,6 +1242,15 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         stage_disc_file("SHIELDFX.HCS", data)
         flags.append("-DHC_RENDER_PROBE_SHIELD_FX")
         sources.append(target / "shield_fx_layer.c")
+    if pickups_pack:
+        if bool(pickups_pack) != bool(pickups_sha) or pickups_pack.stat().st_size > 32 << 10:
+            raise SourceError("INTEGRITY", "Pickup sprite pack is invalid")
+        data = pickups_pack.read_bytes()
+        if hashlib.sha256(data).hexdigest() != pickups_sha:
+            raise SourceError("INTEGRITY", "Pickup sprite pack differs from the verified cook")
+        stage_disc_file("PICKUPS.HCP", data)
+        flags.append("-DHC_RENDER_PROBE_PICKUPS")
+        sources.append(target / "pickup_layer.c")
     if fp_arm_mask_pack:
         if bool(fp_arm_mask_pack) != bool(fp_arm_mask_sha) or fp_arm_mask_pack.stat().st_size > 32 << 10:
             raise SourceError("INTEGRITY", "First-person arm mask bank is invalid")
@@ -1291,7 +1303,8 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         objects.append(obj)
     run(cc, "-m2", "-mb", "-c", engine / "start.S", "-o", out / "start.o")
     elf = out / "scene.elf"
-    run(cc, "-m2", "-mb", "-flto", "-nostartfiles",
+    link_opt = ["-Os", "-fno-inline-small-functions"] if combined_menu else []
+    run(cc, "-m2", "-mb", "-flto", *link_opt, "-nostartfiles",
         "-Wl,-T," + str(dep / "Compiler/COMMON/jo.linker"),
         "-Wl,-Map," + str(out / "scene.map"), "-Wl,-e,___Start", out / "start.o", *objects, "-o", elf)
     if sha(renderer) != renderer_hash or any(sha(path) != expected for path, expected in source_hashes.items()):

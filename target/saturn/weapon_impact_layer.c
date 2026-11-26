@@ -6,15 +6,17 @@
 #include "weapon_impact_layer.h"
 
 enum {
-    IMPACT_LAYERS = 16,
+    IMPACT_LAYERS = 10,
     IMPACT_FRAMES = 30,
-    DECAL_LAYERS = 16,
-    MAX_VISIBLE_DECALS = 6,
+    DECAL_LAYERS = 10,
+    MAX_VISIBLE_DECALS = 3,
+    MAX_VISIBLE_DECALS_SPLIT = 2,
+    MAX_VISIBLE_IMPACTS = 6,
     DECAL_MIN_PX = 2,
     DECAL_MAX_PX = 40,
     IMPACT_MAX_PX = 44,
     EXPLOSIVE_MAX_PX = 56,
-    DECAL_LIFE_TICKS = 300,
+    DECAL_LIFE_TICKS = 120,
     DECAL_GLOW_TICKS = 45,
     IMPACT_FLAG_EXPLOSIVE = 1u,
     DECAL_KIND_DEFAULT = 0u,
@@ -65,20 +67,29 @@ typedef struct {
     uint8_t view, opacity, additive, glow_opacity;
 } DecalPaint;
 
+typedef struct {
+    DecalPaint decals[MAX_VISIBLE_DECALS];
+    ImpactPaint impacts[MAX_VISIBLE_IMPACTS];
+    uint8_t view;
+    uint8_t decal_count;
+    uint8_t impact_count;
+} ViewImpactBatch;
+
 static Impact impacts[IMPACT_LAYERS];
 static SurfaceDecal decals[DECAL_LAYERS];
-static ImpactPaint paints[HC_VIEWS][IMPACT_LAYERS];
-static DecalPaint decal_paints[HC_VIEWS][MAX_VISIBLE_DECALS];
-static uint32_t serial, decal_serial;
+static ViewImpactBatch view_batches[HC_VIEWS];
+static uint32_t serial, decal_serial, last_record_tick;
 volatile uint32_t hc_live_weapon_impacts[1+4*HC_VIEWS];
 
 void hc_saturn_weapon_impacts_reset(void)
 {
     memset(impacts,0,sizeof(impacts));
     memset(decals,0,sizeof(decals));
+    memset(view_batches,0,sizeof(view_batches));
     memset((void *)hc_live_weapon_impacts,0,sizeof(hc_live_weapon_impacts));
     serial = 0;
     decal_serial = 0;
+    last_record_tick = 0;
 }
 
 static bool is_explosive_event(const HcMatchEvent *event)
@@ -167,6 +178,9 @@ static void spawn_explosive_decal(unsigned map, uint32_t tick, HcCollisionPoint 
 void hc_saturn_weapon_impacts_record(unsigned map, uint32_t tick, const HcMatchEvents *events)
 {
     if (map >= HC_MAPS || !events) return;
+    if (tick < last_record_tick)
+        hc_saturn_weapon_impacts_reset();
+    last_record_tick = tick;
     enum { MAX_TICK_CRATERS = 8 };
     HcCollisionPoint world_craters[MAX_TICK_CRATERS];
     uint8_t world_crater_used[MAX_TICK_CRATERS] = {0};
@@ -272,41 +286,49 @@ void hc_saturn_weapon_impacts_record(unsigned map, uint32_t tick, const HcMatchE
     hc_live_weapon_impacts[0] = serial + decal_serial;
 }
 
-static HcStatus paint_impact(void *context, const jo_vdp1_window *window)
+static __attribute__((optimize("Os"), noinline)) HcStatus paint_decal_batch(void *context, const jo_vdp1_window *window)
 {
-    const ImpactPaint *paint = context;
+    const ViewImpactBatch *batch = context;
     const HcEffectRect clip = {window->left,window->top,window->right-window->left+1,
                               window->bottom-window->top+1};
-    HcEffectBlendStats stats;
-    HcStatus status = paint->additive
-        ? hc_effect_blit_add_faded((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,
-                                   paint->opacity,&stats)
-        : hc_effect_blit((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,&stats);
-    if (status == HC_OK) hc_live_weapon_impacts[1+paint->view] += stats.changed;
-    return status;
+    /* Draw collected decals far-to-near so closer scorch marks layer cleanly. */
+    for (unsigned i = batch->decal_count; i > 0u; --i) {
+        const DecalPaint *paint = &batch->decals[i - 1u];
+        HcEffectBlendStats stats;
+        HcStatus status = paint->additive
+            ? hc_effect_blit_add_faded((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,
+                                       paint->opacity,&stats)
+            : hc_effect_blit((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,&stats);
+        if (status != HC_OK) return status;
+        hc_live_weapon_impacts[1+batch->view] += stats.changed;
+        if (paint->glow_image) {
+            HcEffectBlendStats glow_stats;
+            status = paint->glow_image->blend == HC_EFFECT_ADD
+                ? hc_effect_blit_add_faded((void *)JO_VDP1_FB,512,256,clip,paint->glow_rect,
+                                           paint->glow_image,paint->glow_opacity,&glow_stats)
+                : hc_effect_blit((void *)JO_VDP1_FB,512,256,clip,paint->glow_rect,
+                                 paint->glow_image,&glow_stats);
+            if (status != HC_OK) return status;
+            hc_live_weapon_impacts[1+batch->view] += glow_stats.changed;
+        }
+    }
+    return HC_OK;
 }
 
-static HcStatus paint_decal(void *context, const jo_vdp1_window *window)
+static __attribute__((optimize("Os"), noinline)) HcStatus paint_impact_batch(void *context, const jo_vdp1_window *window)
 {
-    const DecalPaint *paint = context;
+    const ViewImpactBatch *batch = context;
     const HcEffectRect clip = {window->left,window->top,window->right-window->left+1,
                               window->bottom-window->top+1};
-    HcEffectBlendStats stats;
-    HcStatus status = paint->additive
-        ? hc_effect_blit_add_faded((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,
-                                   paint->opacity,&stats)
-        : hc_effect_blit((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,&stats);
-    if (status != HC_OK) return status;
-    hc_live_weapon_impacts[1+paint->view] += stats.changed;
-    if (paint->glow_image) {
-        HcEffectBlendStats glow_stats;
-        status = paint->glow_image->blend == HC_EFFECT_ADD
-            ? hc_effect_blit_add_faded((void *)JO_VDP1_FB,512,256,clip,paint->glow_rect,
-                                       paint->glow_image,paint->glow_opacity,&glow_stats)
-            : hc_effect_blit((void *)JO_VDP1_FB,512,256,clip,paint->glow_rect,
-                             paint->glow_image,&glow_stats);
+    for (unsigned i = 0u; i < batch->impact_count; ++i) {
+        const ImpactPaint *paint = &batch->impacts[i];
+        HcEffectBlendStats stats;
+        HcStatus status = paint->additive
+            ? hc_effect_blit_add_faded((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,
+                                       paint->opacity,&stats)
+            : hc_effect_blit((void *)JO_VDP1_FB,512,256,clip,paint->rect,paint->image,&stats);
         if (status != HC_OK) return status;
-        hc_live_weapon_impacts[1+paint->view] += glow_stats.changed;
+        hc_live_weapon_impacts[1+batch->view] += stats.changed;
     }
     return HC_OK;
 }
@@ -370,8 +392,9 @@ HcStatus hc_saturn_weapon_impacts_stage(unsigned view, uint32_t tick)
     jo_3d_get_matrix(native);
     for (unsigned i = 0; i < 12; ++i) matrix[i] = native[i];
 
-    /* 1. Select up to MAX_VISIBLE_DECALS nearest/newest visible decals and combine base+glow
-          into a single VDP1 paint callback per decal to avoid VDP1 flush stalls. */
+    /* 1. Select up to max_decals (3 solo / 2 split) nearest/newest visible decals. */
+    const unsigned max_decals = (window->bottom - window->top + 1 <= 160)
+        ? MAX_VISIBLE_DECALS_SPLIT : MAX_VISIBLE_DECALS;
     typedef struct {
         DecalPaint paint;
         uint32_t age;
@@ -382,7 +405,7 @@ HcStatus hc_saturn_weapon_impacts_stage(unsigned view, uint32_t tick)
 
     for (unsigned i = 0; i < DECAL_LAYERS; ++i) {
         const SurfaceDecal *d = &decals[i];
-        if (!d->spec) continue;
+        if (!d->spec || tick < d->tick) continue;
         const uint32_t age = tick - d->tick;
         if (age >= DECAL_LIFE_TICKS) continue;
         const ImpactDecalSpec *spec = &decal_specs[d->spec - 1];
@@ -440,12 +463,12 @@ HcStatus hc_saturn_weapon_impacts_stage(unsigned view, uint32_t tick)
                 return err;
             }
         }
-        if (visible_count == MAX_VISIBLE_DECALS) {
+        if (visible_count == max_decals) {
             const DecalCandidate *worst = &visible[visible_count - 1u];
             if (cand.depth > worst->depth || (cand.depth == worst->depth && cand.age >= worst->age))
                 continue;
         }
-        unsigned pos = (visible_count < MAX_VISIBLE_DECALS) ? visible_count++ : (MAX_VISIBLE_DECALS - 1u);
+        unsigned pos = (visible_count < max_decals) ? visible_count++ : (max_decals - 1u);
         while (pos && (cand.depth < visible[pos - 1u].depth ||
                        (cand.depth == visible[pos - 1u].depth && cand.age < visible[pos - 1u].age))) {
             visible[pos] = visible[pos - 1u];
@@ -454,14 +477,20 @@ HcStatus hc_saturn_weapon_impacts_stage(unsigned view, uint32_t tick)
         visible[pos] = cand;
     }
 
-    unsigned queued_decals = 0u;
+    ViewImpactBatch *batch = &view_batches[view];
+    batch->view = (uint8_t)view;
+    batch->decal_count = 0u;
+    batch->impact_count = 0u;
+    uint16_t decal_key = 1u;
+    uint16_t impact_key = 1u;
+
     int16_t queued_cx[MAX_VISIBLE_DECALS], queued_cy[MAX_VISIBLE_DECALS];
     for (unsigned i = 0; i < visible_count; ++i) {
         const HcEffectRect *r = &visible[i].paint.rect;
         const int16_t cx = (int16_t)(r->x + (r->width >> 1));
         const int16_t cy = (int16_t)(r->y + (r->height >> 1));
         bool dup = false;
-        for (unsigned j = 0u; j < queued_decals; ++j) {
+        for (unsigned j = 0u; j < batch->decal_count; ++j) {
             int dx = cx - queued_cx[j];
             int dy = cy - queued_cy[j];
             if (dx >= -8 && dx <= 8 && dy >= -8 && dy <= 8) {
@@ -470,22 +499,18 @@ HcStatus hc_saturn_weapon_impacts_stage(unsigned view, uint32_t tick)
             }
         }
         if (dup) continue;
-        queued_cx[queued_decals] = cx;
-        queued_cy[queued_decals] = cy;
-        decal_paints[view][queued_decals] = visible[i].paint;
+        queued_cx[batch->decal_count] = cx;
+        queued_cy[batch->decal_count] = cy;
+        batch->decals[batch->decal_count++] = visible[i].paint;
         const int bias = visible[i].paint.glow_image ? 2 : 1;
-        const int key = (int)visible[i].depth + __jo_vdp1_depth_bias - bias;
-        HcStatus status = hc_saturn_scene_paint(paint_decal, &decal_paints[view][queued_decals],
-            key < 0 ? 0 : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
-        /* Degrade gracefully if the view's paint queue is already full with explosions/tracers. */
-        if (status == HC_CAPACITY) break;
-        if (status != HC_OK) return status;
-        ++queued_decals;
+        const int raw_key = (int)visible[i].depth + __jo_vdp1_depth_bias - bias;
+        const uint16_t key = raw_key < 1 ? 1u : raw_key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)raw_key;
+        if (key > decal_key) decal_key = key;
         ++hc_live_weapon_impacts[1+3*HC_VIEWS+view];
     }
 
-    /* 2. Stage transient additive impact spark flashes & explosive fireballs. */
-    for (unsigned i = 0; i < IMPACT_LAYERS; ++i) {
+    /* 2. Collect transient additive impact spark flashes & explosive fireballs into the same batch. */
+    for (unsigned i = 0; i < IMPACT_LAYERS && batch->impact_count < MAX_VISIBLE_IMPACTS; ++i) {
         const Impact *impact = &impacts[i];
         if (!impact->program || tick < impact->tick) continue;
         const ImpactProgram *program = &impact_programs[impact->program-1];
@@ -495,44 +520,55 @@ HcStatus hc_saturn_weapon_impacts_stage(unsigned view, uint32_t tick)
         if (age >= total_ticks) continue;
         const uint32_t frame_idx = age / hold;
         const ImpactFrame *frame = &impact_frames[program->frames[frame_idx]];
-        ImpactPaint *paint = &paints[view][i];
+        ImpactPaint paint = {0};
         uint16_t depth;
         const HcBillboardExtent extent = scale_extent(frame->extent,impact->radius);
         HcStatus status = hc_grenade_billboard(matrix,__jo_vdp1_projection_distance,__jo_vdp1_near_z,
-            window->center_x,window->center_y,impact->position,extent,&paint->rect,&depth);
+            window->center_x,window->center_y,impact->position,extent,&paint.rect,&depth);
         if (status == HC_NOT_READY) {
             ++hc_live_weapon_impacts[1+HC_VIEWS+view];
             continue;
         }
         if (status != HC_OK) return status;
         const bool is_exp = (impact->flags & IMPACT_FLAG_EXPLOSIVE) != 0u;
-        clamp_effect_rect(&paint->rect, DECAL_MIN_PX, is_exp ? EXPLOSIVE_MAX_PX : IMPACT_MAX_PX);
-        const uint32_t extent_pixels = paint->rect.width > paint->rect.height ? paint->rect.width : paint->rect.height;
+        clamp_effect_rect(&paint.rect, DECAL_MIN_PX, is_exp ? EXPLOSIVE_MAX_PX : IMPACT_MAX_PX);
+        const uint32_t extent_pixels = paint.rect.width > paint.rect.height ? paint.rect.width : paint.rect.height;
         if (extent_pixels > hc_live_weapon_impacts[1+2*HC_VIEWS+view])
             hc_live_weapon_impacts[1+2*HC_VIEWS+view] = extent_pixels;
         const uint32_t size = extent_pixels << 16;
         if (!is_exp && size <= frame->fade[0]) continue;
         if (is_exp && extent_pixels < 2u) continue;
-        if (paint->rect.x > window->right || paint->rect.x+paint->rect.width <= window->left ||
-            paint->rect.y > window->bottom || paint->rect.y+paint->rect.height <= window->top) continue;
-        paint->image = &frame->image;
-        paint->view = (uint8_t)view;
-        paint->additive = 1u;
+        if (paint.rect.x > window->right || paint.rect.x+paint.rect.width <= window->left ||
+            paint.rect.y > window->bottom || paint.rect.y+paint.rect.height <= window->top) continue;
+        paint.image = &frame->image;
+        paint.view = (uint8_t)view;
+        paint.additive = 1u;
         if (is_exp) {
             /* Bright full-strength fireball early, tapering smoothly over the second half of bloom. */
             const uint32_t half = total_ticks / 2u;
-            paint->opacity = (age <= half || total_ticks <= half) ? 255u :
+            paint.opacity = (age <= half || total_ticks <= half) ? 255u :
                 (uint8_t)(255u * (total_ticks - age) / (total_ticks - half));
         } else {
-            paint->opacity = size >= frame->fade[1] ? 255 :
+            paint.opacity = size >= frame->fade[1] ? 255 :
                 (uint8_t)(255u*(size-frame->fade[0])/(frame->fade[1]-frame->fade[0]));
         }
-        /* Make the effect coplanar with the original impact and sort it just ahead of the wall. */
-        int key = (int)depth + __jo_vdp1_depth_bias - 2;
-        status = hc_saturn_scene_paint(paint_impact,paint,key < 0 ? 0 : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
-        if (status == HC_CAPACITY) continue;
-        if (status != HC_OK) return status;
+        batch->impacts[batch->impact_count++] = paint;
+        const int raw_key = (int)depth + __jo_vdp1_depth_bias - 2;
+        const uint16_t key = raw_key < 1 ? 1u : raw_key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)raw_key;
+        if (key > impact_key) impact_key = key;
         ++hc_live_weapon_impacts[1+3*HC_VIEWS+view];
+    }
+
+    /* Register separate decal & impact paint callbacks (<= 2 per view) to prevent close sparks
+       from pulling distant wall decals in front of intervening geometry. */
+    if (batch->decal_count) {
+        HcStatus status = hc_saturn_scene_paint(paint_decal_batch, batch, decal_key);
+        if (status != HC_OK && status != HC_CAPACITY) return status;
+    }
+    if (batch->impact_count) {
+        HcStatus status = hc_saturn_scene_paint(paint_impact_batch, batch, impact_key);
+        if (status == HC_CAPACITY) return HC_OK;
+        return status;
     }
     return HC_OK;
 }

@@ -686,6 +686,8 @@ void hc_saturn_shield_fx_observe(HcSaturnShieldFxLayer *layer, const HcMatch *ma
                                  const HcMatchEvents *events)
 {
     if (!layer || !match) return;
+    if (match->tick < layer->last_tick)
+        hc_saturn_shield_fx_reset(layer);
     const bool tick_advanced = match->tick != layer->last_tick;
     layer->last_tick = match->tick;
     const int32_t body_height = match->config.rules ? match->config.rules->biped.height[0]
@@ -906,16 +908,6 @@ HcStatus hc_saturn_shield_fx_stage_first_person(const HcSaturnShieldFxLayer *lay
     return HC_OK;
 }
 
-static bool viewer_camera_eye(const HcMatch *match, uint8_t viewer, HcCollisionPoint *eye_out)
-{
-#ifdef HC_MATCH_WARTHOGS
-    HcCollisionPoint fwd;
-    if (hc_match_warthog_camera(match, viewer, eye_out, &fwd) == HC_OK)
-        return true;
-#endif
-    return hc_match_camera(match, viewer, eye_out) == HC_OK;
-}
-
 HcStatus hc_saturn_shield_fx_stage_world(const HcSaturnShieldFxLayer *layer, const HcMatch *match,
                                          uint8_t viewer, unsigned *staged_count)
 {
@@ -936,16 +928,10 @@ HcStatus hc_saturn_shield_fx_stage_world(const HcSaturnShieldFxLayer *layer, con
     jo_3d_get_matrix(native);
     for (unsigned i = 0; i < 12; ++i) matrix[i] = native[i];
 
-    const bool can_los = match->config.collision != NULL &&
-                         match->config.collision_scratch != NULL;
-    bool have_eye = false;
-    bool eye_valid = false;
-    HcCollisionPoint eye_pt = {0};
-    int8_t owner_los[HC_ACTORS] = {0};
-    HcCollisionPoint owner_los_pos[HC_ACTORS];
-
+    const unsigned max_emit = match->config.roster.humans > 1u
+        ? HC_SATURN_FX_MAX_PARTICLES_SPLIT : HC_SATURN_FX_MAX_PARTICLES;
     unsigned emitted = 0u;
-    for (unsigned i = 0u; i < HC_SATURN_FX_MAX_PARTICLES; ++i) {
+    for (unsigned i = 0u; i < HC_SATURN_FX_MAX_PARTICLES && emitted < max_emit; ++i) {
         const HcSaturnFxParticle *pt = &layer->particles[i];
         if (!pt->active || pt->kind >= HC_SHIELD_FX_COUNT) continue;
         const uint8_t owner = (uint8_t)(pt->gravity >> 4);
@@ -991,38 +977,7 @@ HcStatus hc_saturn_shield_fx_stage_world(const HcSaturnShieldFxLayer *layer, con
         if (x1 < wl || x0 > wr || y1 < wt || y0 > wb) continue;
         if (x0 < -1024 || x1 > 1023 || y0 < -1024 || y1 > 1023) continue;
 
-        if (can_los) {
-            bool reuse_los = false;
-            if (owner < HC_ACTORS && owner_los[owner] != 0) {
-                const int32_t dx = pt->pos.x - owner_los_pos[owner].x;
-                const int32_t dy = pt->pos.y - owner_los_pos[owner].y;
-                const int32_t dz = pt->pos.z - owner_los_pos[owner].z;
-                if (dx >= -32768 && dx <= 32768 && dy >= -32768 && dy <= 32768 &&
-                    dz >= -32768 && dz <= 32768)
-                    reuse_los = true;
-            }
-            if (reuse_los) {
-                if (owner_los[owner] < 0) continue;
-            } else {
-                if (!have_eye) {
-                    have_eye = true;
-                    eye_valid = viewer_camera_eye(match, viewer, &eye_pt);
-                }
-                if (eye_valid) {
-                    HcSweepHit hit = {0};
-                    const bool occluded =
-                        hc_collision_sweep(match->config.collision, eye_pt, pt->pos,
-                                           (HcSweepBody){0, 0}, match->config.collision_scratch, &hit) == HC_OK &&
-                        hit.hit;
-                    if (owner < HC_ACTORS) {
-                        owner_los[owner] = occluded ? -1 : 1;
-                        owner_los_pos[owner] = pt->pos;
-                    }
-                    if (occluded) continue;
-                }
-            }
-        }
-
+        /* VDP1 depth sorting handles world occlusion without per-particle BSP sweeps. */
         const unsigned step = slot->frame_ticks ? (pt->age / slot->frame_ticks) : pt->age;
         const unsigned rel_frame = (step + pt->frame_seed) % slot->frame_count;
         const HcSaturnShieldSprite *spr = &layer->frames[slot->first_frame + rel_frame];

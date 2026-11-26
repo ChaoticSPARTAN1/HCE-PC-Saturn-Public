@@ -72,17 +72,20 @@ static void nominal_mixed_pads(void) {
             }
             frame.pads[port].stick_x = 220;
             uint32_t buttons[2] = {HC_BUTTON_UP,HC_BUTTON_UP};
-            if (preset == HC_PRESET_3D_MOVE) buttons[port] = 0;
+            if (preset == HC_PRESET_3D_MOVE) buttons[port] = HC_BUTTON_DOWN;
+            if (preset == HC_PRESET_3D_PRECISION) buttons[port] = HC_BUTTON_Y | HC_BUTTON_UP;
             if (preset == HC_PRESET_DIGITAL_CLASSIC) buttons[port] |= HC_BUTTON_X;
             observe(buttons[0],buttons[1]);
             assert(hc_game_input_tick(&input,&runtime,&session,2,&actions)==HC_OK);
             assert(actions.actors[1-port].move_y==HC_AXIS_ONE && !actions.actors[1-port].look_x);
-            if (preset == HC_PRESET_3D_MOVE) assert(actions.actors[port].move_x>0 && !actions.actors[port].look_x);
+            if (preset == HC_PRESET_3D_MOVE)
+                assert(actions.actors[port].move_x>0 && !actions.actors[port].look_x &&
+                       (actions.actors[port].held & HC_ACTION_BIT(HC_SWITCH_WEAPON)));
             else if (preset == HC_PRESET_DIGITAL_CLASSIC)
                 assert(actions.actors[port].move_y==HC_AXIS_ONE && actions.actors[port].look_x==-HC_AXIS_ONE);
             else assert(actions.actors[port].look_x>0 && !actions.actors[port].move_x &&
                         actions.actors[port].move_y==HC_AXIS_ONE &&
-                        !(actions.actors[port].held & HC_ACTION_BIT(HC_RELOAD)));
+                        (actions.actors[port].held & HC_ACTION_BIT(HC_RELOAD)));
             assert(!session.menu.profiles[port].controls.calibrated);
             /* Hair-trigger uncalibrated L/R + C melee work on nominal 3D pad alongside regular pad. */
             frame.pads[port].trigger_r = 44;

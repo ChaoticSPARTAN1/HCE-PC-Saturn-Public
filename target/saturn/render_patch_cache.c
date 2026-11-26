@@ -27,14 +27,13 @@ static void record_fault(unsigned operation, unsigned slots, unsigned patches,
 enum {
     CLIP_PATCH_BYTES = HC_RENDER_PATCH_WIDTH * HC_RENDER_PATCH_HEIGHT / 2,
     CLIP_SPRITE_ROWS = (HC_SATURN_PATCHES_PER_CLIP_BATCH * CLIP_PATCH_BYTES + POOL_WIDTH * 2 - 1) / (POOL_WIDTH * 2),
-    CLIP_PRIMITIVES = 128, CLIP_CACHE_COUNT = 8,
+    CLIP_PRIMITIVES = 192, CLIP_CACHE_COUNT = 8,
     CLIP_QUAD_FLAG = 0x8000u
 };
 _Static_assert(CLIP_SPRITE_ROWS * POOL_WIDTH * 2 >= HC_SATURN_PATCHES_PER_CLIP_BATCH * CLIP_PATCH_BYTES,
                "Clip sprite reservation must fit its last patch");
-/* Q7 (0..128) stores 1/8-texel barycentrics/UVs for a 16x16 patch in 2 bytes,
-   halving clip_coordinates and boosting cross-frame cache hit rate while
-   saving High WRAM .bss after removing the static clip_batch staging array. */
+/* Q7 (0..128) stores 1/8-texel barycentrics/UVs for a 16x16 patch in 2 bytes.
+   clip_coordinates lives in the Low WRAM patch-cache workspace (0 B High WRAM .bss). */
 typedef struct {
     uint8_t b, c;
 } PackedPatchCoord;
@@ -44,10 +43,10 @@ typedef struct {
     uint16_t source_patch;
     uint8_t valid; /* 0 = empty, 1 = triangle, 2 = quad */
 } ClipCacheEntry;
-static PackedPatchCoord clip_coordinates[CLIP_PRIMITIVES][4];
-static ClipCacheEntry clip_cache[CLIP_CACHE_COUNT];
+static PackedPatchCoord (*clip_coordinates)[4];
+static ClipCacheEntry *clip_cache;
 static unsigned clip_count;
-_Static_assert(sizeof(clip_coordinates) + sizeof(clip_cache) + sizeof(clip_count) <= 1636u,
+_Static_assert(sizeof(clip_coordinates) + sizeof(clip_cache) + sizeof(clip_count) <= 16u,
                "Clip cache static .bss must stay bounded in High WRAM");
 
 static void pack_corners(const HcSaturnPatchCoordinate in[4], PackedPatchCoord out[4], bool is_quad)
@@ -74,17 +73,17 @@ void hc_saturn_patch_clip_reset(void)
 
 bool hc_saturn_patch_clip_has_slot(void)
 {
-    return clip_count < CLIP_PRIMITIVES;
+    return clip_coordinates != NULL && clip_count < CLIP_PRIMITIVES;
 }
 
 bool hc_saturn_patch_clip_has_slots(unsigned need)
 {
-    return need <= CLIP_PRIMITIVES && clip_count <= CLIP_PRIMITIVES - need;
+    return clip_coordinates != NULL && need <= CLIP_PRIMITIVES && clip_count <= CLIP_PRIMITIVES - need;
 }
 
 bool hc_saturn_patch_clip_mark_bc(jo_vdp1_command *command, const HcSaturnPatchCoordinate corners[4])
 {
-    if (clip_count == CLIP_PRIMITIVES) return false;
+    if (!clip_coordinates || clip_count == CLIP_PRIMITIVES) return false;
     pack_corners(corners, clip_coordinates[clip_count], false);
     command->reserved = (uint16_t)++clip_count;
     return true;
@@ -92,7 +91,7 @@ bool hc_saturn_patch_clip_mark_bc(jo_vdp1_command *command, const HcSaturnPatchC
 
 bool hc_saturn_patch_clip_mark_quad(jo_vdp1_command *command, const HcSaturnPatchCoordinate corners[4])
 {
-    if (clip_count == CLIP_PRIMITIVES) return false;
+    if (!clip_coordinates || clip_count == CLIP_PRIMITIVES) return false;
     pack_corners(corners, clip_coordinates[clip_count], true);
     command->reserved = (uint16_t)(CLIP_QUAD_FLAG | ++clip_count);
     return true;
@@ -118,7 +117,12 @@ HC_PATCH_COLD size_t hc_saturn_patch_cache_workspace(const HcRenderPatchBank *ba
 {
     if (!bank || !bank->index || !slots || slots > 4700u || slots > bank->patches)
         return 0;
-    return HC_MAP_SECTOR_BYTES + 2u * (slots + bank->patches) + (bank->patches + 7u) / 8u;
+    size_t bytes = HC_MAP_SECTOR_BYTES + 2u * (slots + bank->patches) + (bank->patches + 7u) / 8u;
+#ifdef HC_RENDER_WORLD_CLIP
+    bytes = ((bytes + 3u) & ~(size_t)3u) + CLIP_PRIMITIVES * 4u * sizeof(PackedPatchCoord) +
+            CLIP_CACHE_COUNT * sizeof(ClipCacheEntry);
+#endif
+    return bytes;
 }
 
 HC_PATCH_COLD uint32_t hc_saturn_patch_cache_fit(uint32_t patches, size_t later_bytes, unsigned later_sprites)
@@ -193,7 +197,6 @@ HC_PATCH_COLD HcStatus hc_saturn_patch_cache_open(HcSaturnPatchCache *out, const
     }
 #ifdef HC_RENDER_WORLD_CLIP
     clip_count = 0;
-    memset(clip_cache, 0, sizeof(clip_cache));
     jo_img clip = {.width = POOL_WIDTH, .height = CLIP_SPRITE_ROWS, .data = NULL};
     const int clip_sprite = jo_sprite_add(&clip);
     if (clip_sprite < 0)
@@ -205,6 +208,13 @@ HC_PATCH_COLD HcStatus hc_saturn_patch_cache_open(HcSaturnPatchCache *out, const
         goto allocation_failed;
     memset(cache.patch_slot, 255, bank->patches * sizeof(*cache.patch_slot));
     memset(cache.slot_patch, 255, slots * sizeof(*cache.slot_patch));
+#ifdef HC_RENDER_WORLD_CLIP
+    const size_t clip_offset = ((HC_MAP_SECTOR_BYTES + 2u * (slots + bank->patches) +
+                                (bank->patches + 7u) / 8u) + 3u) & ~(size_t)3u;
+    clip_coordinates = (PackedPatchCoord (*)[4])((uint8_t *)arena.data + clip_offset);
+    clip_cache = (ClipCacheEntry *)((uint8_t *)clip_coordinates + CLIP_PRIMITIVES * 4u * sizeof(PackedPatchCoord));
+    memset(clip_cache, 0, CLIP_CACHE_COUNT * sizeof(*clip_cache));
+#endif
     *out = cache;
     active_patch_cache = out;
     return HC_OK;
@@ -225,6 +235,10 @@ HC_PATCH_COLD HcStatus hc_saturn_patch_cache_close(HcSaturnPatchCache *cache)
     jo_sprite_free_from(cache->first_sprite);
 #ifdef HC_RENDER_WORLD_CLIP
     clip_count = 0;
+    if (active_patch_cache == cache) {
+        clip_coordinates = NULL;
+        clip_cache = NULL;
+    }
 #endif
     if (active_patch_cache == cache)
         active_patch_cache = NULL;
@@ -382,7 +396,7 @@ static __attribute__((noinline, optimize("Os"))) HcStatus bind_clipped_patch(con
     const uint16_t tag = command->reserved;
     const bool is_quad = (tag & CLIP_QUAD_FLAG) != 0u;
     const unsigned slot_index = (unsigned)(tag & ~CLIP_QUAD_FLAG);
-    if (!slot_index || slot_index > clip_count)
+    if (!clip_coordinates || !clip_cache || !slot_index || slot_index > clip_count)
         return HC_INTEGRITY;
     if (*clip_slot >= HC_SATURN_PATCHES_PER_CLIP_BATCH) {
         command->reserved = 0;

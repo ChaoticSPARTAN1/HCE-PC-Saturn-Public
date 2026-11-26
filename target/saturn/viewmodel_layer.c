@@ -885,6 +885,7 @@ static __attribute__((optimize("Os"), noinline)) HcStatus fetch_payload_ram(HcSa
             const uint32_t pool_off_sec = (uint32_t)(e->pool_sector & 0x7FFFu) +
                                           (uint32_t)(sp_sec - e->disc_sector);
             e->lru_stamp = clock;
+            set->active_pool = (uint8_t)p;
             *out_ptr = set->cache_pools[p].data + (pool_off_sec << 11);
             *from_cache_hit = true;
             return HC_OK;
@@ -910,15 +911,25 @@ static __attribute__((optimize("Os"), noinline)) HcStatus fetch_payload_ram(HcSa
         const uint32_t max_whole = set->views == 1u ? 64u : 48u;
         if (wep_sec_off <= UINT16_MAX && wep_sec_len <= max_whole &&
             sp_sec >= wep_sec_off && (uint32_t)(sp_sec - wep_sec_off) + sp_len <= wep_sec_len) {
-            for (unsigned p = 0u; p < HC_VIEWMODEL_CACHE_POOLS; ++p) {
-                if (set->cache_pools[p].data && set->cache_pools[p].capacity_sectors >= wep_sec_len &&
-                    (pool_idx == HC_VIEWMODEL_CACHE_POOLS ||
-                     set->cache_pools[p].capacity_sectors < set->cache_pools[pool_idx].capacity_sectors))
-                    pool_idx = p;
+            /* Prefer the pool that does NOT hold the most recently used weapon so
+               2-weapon swapping keeps both equipped weapons resident simultaneously. */
+            const unsigned preferred = (set->active_pool < HC_VIEWMODEL_CACHE_POOLS)
+                ? (set->active_pool ^ 1u) : 0u;
+            if (set->cache_pools[preferred].data &&
+                set->cache_pools[preferred].capacity_sectors >= wep_sec_len) {
+                pool_idx = preferred;
+            } else {
+                for (unsigned p = 0u; p < HC_VIEWMODEL_CACHE_POOLS; ++p) {
+                    if (set->cache_pools[p].data && set->cache_pools[p].capacity_sectors >= wep_sec_len) {
+                        pool_idx = p;
+                        break;
+                    }
+                }
             }
             if (pool_idx < HC_VIEWMODEL_CACHE_POOLS) {
                 read_sec_off = (uint16_t)wep_sec_off;
                 read_sec_len = (uint16_t)wep_sec_len;
+                set->active_pool = (uint8_t)pool_idx;
             }
         }
     }
@@ -933,10 +944,10 @@ static __attribute__((optimize("Os"), noinline)) HcStatus fetch_payload_ram(HcSa
             const unsigned other = p ^ 1u;
             if (set->cache_pools[other].data && set->cache_pools[other].capacity_sectors >= read_sec_len) {
                 p = other;
-                set->active_pool = (uint8_t)p;
             }
         }
         pool_idx = p;
+        set->active_pool = (uint8_t)pool_idx;
     }
 
     HcSaturnVmCachePool *pool = &set->cache_pools[pool_idx];

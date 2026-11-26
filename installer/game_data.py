@@ -11,6 +11,7 @@ from .gameplay_ammo_hud import build_ammo_hud_bundle
 from .gameplay_ctf_flags import build_ctf_flag_bundle
 from .gameplay_effects import build_grenade_effects, build_weapon_effects
 from .gameplay_muzzle import build_muzzle_pack
+from .gameplay_pickups import build_pickup_sprite_bundle
 from .gameplay_proj_shield_fx import build_projectile_fx_pack
 from .shield_blood_fx_cook import cook_shield_blood_fx_hcs
 from .gameplay_teleporter_fx import build_teleporter_fx_pack
@@ -140,6 +141,9 @@ def prepare_game_data(*, catalogue, xbox_image, output, dependencies, decoder_to
     flags = build_ctf_flag_bundle(catalogue=catalogue, definitions=definitions,
                                  output=staging / "ctf-flags", palette=dependencies["palette"],
                                  cancel=cancel, progress=progress)
+    pickups = build_pickup_sprite_bundle(catalogue=catalogue, definitions=definitions,
+                                        output=staging / "pickups", palette=dependencies["palette"],
+                                        cancel=cancel, progress=progress)
     reticles = build_reticle_bundle(catalogue=catalogue, definitions=definitions,
                                     output=staging / "reticles", palette=dependencies["palette"],
                                     cancel=cancel, progress=progress)
@@ -167,6 +171,7 @@ def prepare_game_data(*, catalogue, xbox_image, output, dependencies, decoder_to
                "rifle-display/MANIFEST.json", "weapon-effects/MANIFEST.json", "muzzle/MANIFEST.json", "menu/MENU-RUNTIME.json",
                "menu-cards/MENU-CARDS.json", "plasma-vent/MANIFEST.json", "multiplayer-audio/MANIFEST.json",
                "render/MATERIAL_INPUTS.json", "player-hud/MANIFEST.json", "ctf-flags/MANIFEST.json",
+               "pickups/MANIFEST.json",
                "vehicles/WARTHOG-SOURCES.json", "vehicles/VEHICLE-SITES.json", "vehicle-sprites/MANIFEST.json",
                "proj-fx/MANIFEST.json", "shield-fx/MANIFEST.json", "teleporter-fx/MANIFEST.json",
                "skyboxes/MANIFEST.json"]
@@ -195,6 +200,8 @@ def prepare_game_data(*, catalogue, xbox_image, output, dependencies, decoder_to
               "weapon_effect_sprites": weapon_effects["unique_sprite_payloads"],
               "actor_color_variants": len(actors["colors"]),
               "ctf_flag_sprites": len(flags["rows"]),
+              "pickup_sprites_bytes": pickups["bytes"],
+              "pickup_slots": pickups["slot_count"],
               "reticle_entries": reticles["entries"],
               "ammo_hud_entries": ammo_hud["entries"],
               "weapon_icon_entries": weapon_icons["entries"],

@@ -12,7 +12,8 @@ from .cache_reader import SourceError
 from .source_pack import fixed
 
 
-DEFAULT_MIN_NORMAL_DOT = 0.999
+DEFAULT_MIN_NORMAL_DOT = 0.9999
+DEFAULT_MAX_QUAD_EDGE = 4.0
 DEFAULT_MAX_UV_SEAM_DELTA = 1e-3
 DEFAULT_MIN_TWICE_AREA = 1e-4
 DEFAULT_MIN_ALTITUDE = 2e-3
@@ -168,6 +169,7 @@ def plan_bsp_quads(
     *,
     visibility=None,
     min_normal_dot=DEFAULT_MIN_NORMAL_DOT,
+    max_edge_length=DEFAULT_MAX_QUAD_EDGE,
     max_uv_seam_delta=DEFAULT_MAX_UV_SEAM_DELTA,
     min_twice_area=DEFAULT_MIN_TWICE_AREA,
     min_altitude=DEFAULT_MIN_ALTITUDE,
@@ -341,6 +343,13 @@ def plan_bsp_quads(
                     n_avg = (nx / nlen, ny / nlen, nz / nlen)
 
                     pd = pos[d]
+                    if max_edge_length is not None and abs(n_avg[2]) < 0.5 and (
+                        _len3(_sub3(pb, pa)) > max_edge_length
+                        or _len3(_sub3(pc, pb)) > max_edge_length
+                        or _len3(_sub3(pd, pc)) > max_edge_length
+                        or _len3(_sub3(pa, pd)) > max_edge_length
+                    ):
+                        continue
                     c0 = _dot3(_cross3(_sub3(pb, pa), _sub3(pc, pb)), n_avg)
                     c1_val = _dot3(_cross3(_sub3(pc, pb), _sub3(pd, pc)), n_avg)
                     c2 = _dot3(_cross3(_sub3(pd, pc), _sub3(pa, pd)), n_avg)

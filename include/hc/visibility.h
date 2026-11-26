@@ -24,6 +24,10 @@ HcStatus hc_visibility_leaf_cluster(const HcVisibilityView *, uint32_t, uint32_t
 /* Exact single-cluster static surface mask, least-significant bit first.
    Includes unowned surfaces. Output requires ceil(surfaces/8) disjoint bytes. */
 HcStatus hc_visibility_cluster_mask(const HcVisibilityView *, uint32_t, uint8_t *, size_t);
+/* Exact surface mask for an explicit cluster bitset (least-significant bit first,
+   cluster c = bit (c & 7) of cluster_bits[c >> 3]). Includes unowned surfaces.
+   Output requires ceil(surfaces/8) disjoint bytes. */
+HcStatus hc_visibility_clusters_mask(const HcVisibilityView *, const uint8_t *, size_t, uint8_t *, size_t);
 /* One or two nonempty boundary-cluster sets. Sorted exact surface union;
    capacity failure writes only required_count, never a partial ID list.
    Scratch size is returned by scratch_bytes. No dynamic portals are applied.

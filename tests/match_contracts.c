@@ -1346,11 +1346,11 @@ static void ammo_economy_and_powerups_contract(HcMatchConfig config) {
 
     /* Walk-over ammo refill (capped at reserve_maximum), HC_USE swap + drop, respawn timer. */
     HcMatchWeaponSite sites[5] = {
-        {{0, 0, ONE / 8}, 6, 1, HC_PICKUP_WEAPON, HC_PISTOL},
-        {{0, 0, ONE / 8}, 6, 2, HC_PICKUP_WEAPON, HC_ROCKET_LAUNCHER},
-        {{0, 0, ONE / 8}, 60, 3, HC_PICKUP_HEALTH, HC_MATCH_NO_SLOT},
-        {{0, 0, ONE / 8}, 60, 4, HC_PICKUP_OVERSHIELD, HC_MATCH_NO_SLOT},
-        {{0, 0, ONE / 8}, 60, 5, HC_PICKUP_CAMO, HC_MATCH_NO_SLOT}
+        {.position = {0, 0, ONE / 8}, .respawn_period = 6, .source_index = 1, .kind = HC_PICKUP_WEAPON, .weapon = HC_PISTOL},
+        {.position = {0, 0, ONE / 8}, .respawn_period = 6, .source_index = 2, .kind = HC_PICKUP_WEAPON, .weapon = HC_ROCKET_LAUNCHER},
+        {.position = {0, 0, ONE / 8}, .respawn_period = 60, .source_index = 3, .kind = HC_PICKUP_HEALTH, .weapon = HC_MATCH_NO_SLOT},
+        {.position = {0, 0, ONE / 8}, .respawn_period = 60, .source_index = 4, .kind = HC_PICKUP_OVERSHIELD, .weapon = HC_MATCH_NO_SLOT},
+        {.position = {0, 0, ONE / 8}, .respawn_period = 60, .source_index = 5, .kind = HC_PICKUP_CAMO, .weapon = HC_MATCH_NO_SLOT}
     };
     config.rules = &rules;
     config.roster = (HcRoster){2, 0, HC_GAMEPLAY};
@@ -2954,6 +2954,432 @@ static void combat_responsiveness_and_grenade_fallback_contract(HcMatchConfig co
     }
 }
 
+static void track1_gameplay_contracts(HcMatchConfig config) {
+    HcMatchRules rules = *config.rules;
+    HcMatch match;
+    HcActions controls[HC_ACTORS] = {{0}};
+    HcMatchEvent items[HC_MATCH_EVENT_CAPACITY];
+    HcMatchEvents events = {items, HC_MATCH_EVENT_CAPACITY, 0};
+
+    /* 1. Empty-magazine auto-reload (descopes + reloads automatically, respects melee/throw/reserve). */
+    {
+        HcMatchRules arules = rules;
+        arules.weapons[HC_PISTOL].magazine = 2;
+        arules.weapons[HC_PISTOL].initial_ammo = 6;
+        arules.weapons[HC_PISTOL].reserve_maximum = 6;
+        arules.weapons[HC_PISTOL].rounds_per_shot = 1;
+        arules.weapons[HC_PISTOL].rounds_reloaded = 2;
+        arules.weapons[HC_PISTOL].reload_ticks = 4;
+        arules.weapons[HC_PISTOL].interval_q16 = 2 * ONE;
+        arules.weapons[HC_PISTOL].zoom_levels = 1;
+        arules.weapons[HC_PISTOL].zoom_min_q8 = 512;
+        arules.weapons[HC_PISTOL].zoom_max_q8 = 512;
+        arules.weapons[HC_PISTOL].melee_ticks = 4;
+        arules.weapons[HC_PISTOL].melee_key = 1;
+        arules.weapons[HC_PISTOL].melee_damage = (HcMatchDamage){20 * ONE, 20 * ONE, ONE, ONE, 20 * ONE};
+        HcMatchConfig acfg = config;
+        acfg.rules = &arules;
+        acfg.roster = (HcRoster){1, 0, HC_GAMEPLAY};
+        acfg.weapon_primary = HC_PISTOL;
+        acfg.weapon_secondary = HC_ASSAULT_RIFLE;
+        acfg.pistol_auto = 0;
+        assert(hc_match_begin(&match, &acfg) == HC_OK);
+        /* Zoom in, empty mag with single taps, release fire without pressing HC_RELOAD. */
+        controls[0] = (HcActions){.pressed = HC_ACTION_BIT(HC_ZOOM)};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].zoom_level == 1);
+        controls[0] = (HcActions){.pressed = HC_ACTION_BIT(HC_FIRE)};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].weapons[0].loaded == 1);
+        controls[0] = (HcActions){0};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        controls[0] = (HcActions){.pressed = HC_ACTION_BIT(HC_FIRE)};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].weapons[0].loaded == 0 && match.actors[0].weapons[0].fire_wait > 0);
+        assert(match.actors[0].weapons[0].reload_wait == 0);
+        /* Release fire completely; once fire_wait clears, auto-reload descopes and starts! */
+        controls[0] = (HcActions){0};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].weapons[0].reload_wait == 0);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].weapons[0].reload_wait == 4 && match.actors[0].zoom_level == 0);
+        /* Melee during auto-reload cancels reload and blocks re-trigger while melee_wait > 0. */
+        controls[0] = (HcActions){.pressed = HC_ACTION_BIT(HC_MELEE)};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].melee_wait > 0 && match.actors[0].weapons[0].reload_wait == 0);
+        controls[0] = (HcActions){0};
+        while (match.actors[0].melee_wait > 1) {
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            assert(match.actors[0].weapons[0].reload_wait == 0);
+        }
+        /* Once melee finishes, empty mag with reserve resumes auto-reload and finishes cleanly. */
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].melee_wait == 0 && match.actors[0].weapons[0].reload_wait == 4);
+        for (unsigned t = 0; t < 4; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].weapons[0].loaded == 2 && match.actors[0].weapons[0].reserve == 2);
+        /* Zero reserve must never trigger auto-reload. */
+        match.actors[0].weapons[0].loaded = 0;
+        match.actors[0].weapons[0].reserve = 0;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].weapons[0].reload_wait == 0);
+    }
+
+    /* 2. Grenade/blast knockback distance falloff, dead-actor skip, and vertical velocity cap. */
+    {
+        HcMatchRules brules = rules;
+        brules.biped.vitality = 200 * ONE;
+        brules.biped.shields = 200 * ONE;
+        brules.biped.jump_velocity = ONE / 8;
+        HcMatchWeaponRules *rocket = &brules.weapons[HC_ROCKET_LAUNCHER];
+        *rocket = brules.weapons[HC_PISTOL];
+        rocket->direct_ready = 0;
+        rocket->terminal_ready = 1;
+        rocket->terminal_speed = ONE / 2;
+        rocket->deceleration_q24 = 1 << 18;
+        rocket->blast_inner = ONE / 2;
+        rocket->blast_outer = 4 * ONE;
+        rocket->blast_core = ONE / 4;
+        rocket->blast_impulse = ONE / 2; /* Large enough to exceed jump_velocity*3/2 without clamp */
+        rocket->damage_min = rocket->damage_max = 60 * ONE;
+        rocket->damage_base = 20 * ONE;
+        HcMatchSpawn bspawns[3] = {
+            {{0, 0, ONE / 8}, 1, 0},
+            {{3 * ONE / 2, 0, ONE / 8}, 2, 32768},
+            {{3 * ONE, 0, ONE / 8}, 3, 32768}
+        };
+        HcMatchConfig bcfg = config;
+        bcfg.rules = &brules;
+        bcfg.spawns = bspawns;
+        bcfg.spawn_count = 3;
+        bcfg.roster = (HcRoster){2, 1, HC_GAMEPLAY};
+        bcfg.bots_enabled = 0;
+        bcfg.weapon_primary = HC_ROCKET_LAUNCHER;
+        bcfg.weapon_secondary = HC_PISTOL;
+        assert(hc_match_begin(&match, &bcfg) == HC_OK);
+        memset(controls, 0, sizeof(controls));
+        for (unsigned t = 0; t < 6; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        /* Place a rocket detonation at x = 0.5 wu (inside wall-free region):
+           Actor 0 is at x=0 (d ~ 0.5 wu, high scale, jumping up -> vz capped at 3/2 * jump_velocity!),
+           Actor 1 is at x=1.5 wu (closer -> larger horizontal knockback),
+           Actor 2 is at x=3.0 wu (farther -> strictly smaller knockback via distance falloff!). */
+        match.actors[0].velocity.z = brules.biped.jump_velocity;
+        match.actors[1].velocity = (HcCollisionPoint){0, 0, 0};
+        match.actors[2].velocity = (HcCollisionPoint){0, 0, 0};
+        /* Make rocket detonate on next tick at x = 5*ONE wall by aiming actor 0 at wall, OR spawn
+           a rocket right before wall x = 5*ONE with actors at x = 4.6, 3.5, 2.0! */
+        match.actors[0].position = (HcCollisionPoint){4 * ONE + ONE / 2, 0, ONE / 8};
+        match.actors[1].position = (HcCollisionPoint){3 * ONE + ONE / 2, 0, ONE / 8};
+        match.actors[2].position = (HcCollisionPoint){2 * ONE, 0, ONE / 8};
+        match.actors[0].velocity = (HcCollisionPoint){0, 0, brules.biped.jump_velocity};
+        match.actors[1].velocity = (HcCollisionPoint){0, 0, 0};
+        match.actors[2].velocity = (HcCollisionPoint){0, 0, 0};
+        match.projectiles[0] = (HcMatchProjectile){
+            .position = {4 * ONE + 3 * ONE / 4, 0, ONE / 2},
+            .velocity = {ONE, 0, 0},
+            .range_left = 10 * ONE,
+            .owner_generation = match.actors[0].generation,
+            .active = 1, .owner = 0, .weapon = HC_ROCKET_LAUNCHER
+        };
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(!match.projectiles[0].active);
+        const int32_t max_vz = (brules.biped.jump_velocity * 3) / 2;
+        /* Actor 0's vertical launch must be capped <= 3/2 * jump_velocity. */
+        assert(match.actors[0].velocity.z <= max_vz);
+        /* Distance falloff: Actor 1 (1.5 wu from blast) pushed harder than Actor 2 (3.0 wu from blast). */
+        assert(match.actors[1].velocity.x < 0 && match.actors[2].velocity.x < 0);
+        assert(-match.actors[1].velocity.x > -match.actors[2].velocity.x);
+
+        /* Dead actor killed by blast must receive zero impulse. */
+        match.actors[1].position = (HcCollisionPoint){4 * ONE + ONE / 2, 0, 0};
+        match.actors[1].grounded = 1;
+        match.actors[1].velocity = (HcCollisionPoint){0, 0, 0};
+        match.actors[1].shields = 0;
+        match.actors[1].vitality = 10 * ONE;
+        match.projectiles[0] = (HcMatchProjectile){
+            .position = {4 * ONE + 3 * ONE / 4, 0, ONE / 2},
+            .velocity = {ONE, 0, 0},
+            .range_left = 10 * ONE,
+            .owner_generation = match.actors[0].generation,
+            .active = 1, .owner = 0, .weapon = HC_ROCKET_LAUNCHER
+        };
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(!match.actors[1].alive);
+        assert(match.actors[1].velocity.x == 0 && match.actors[1].velocity.y == 0 &&
+               match.actors[1].velocity.z == 0);
+    }
+
+    /* 3. Bot ladder breakout (top reached, same-Z target, and timeout) + roof drop + base escape. */
+    {
+        uint8_t ladder_rec[HC_MAP_LADDER_BYTES] = {0};
+        put_u32(ladder_rec + 0, 1u);
+        put_u32(ladder_rec + 4, (uint32_t)(2 * ONE));     /* x = 2.0 */
+        put_u32(ladder_rec + 8, 0u);                      /* y = 0.0 */
+        put_u16(ladder_rec + 12, (uint16_t)(-16384));     /* normal_x = -1.0 (Q2.14) */
+        put_u16(ladder_rec + 14, 0u);                     /* normal_y = 0 */
+        put_u32(ladder_rec + 16, (uint32_t)(ONE / 2));    /* half_width = 0.5 */
+        put_u32(ladder_rec + 20, 0u);                     /* bottom = 0 */
+        put_u32(ladder_rec + 24, (uint32_t)(2 * ONE));    /* top = 2.0 */
+        HcMatchConfig lcfg = config;
+        HcMatchSpawn lspawns[4] = {
+            {{0, 0, ONE / 8}, 0, 0},
+            {{ONE, 0, 2 * ONE}, 1, 0},
+            {{3 * ONE, 0, ONE / 8}, 2, 0},
+            {{3 * ONE, ONE, ONE / 8}, 3, 0}
+        };
+        lcfg.spawns = lspawns;
+        lcfg.spawn_count = 4;
+        lcfg.roster = (HcRoster){1, 1, HC_GAMEPLAY};
+        lcfg.bots_enabled = 1;
+        lcfg.bot_difficulty = HC_SKILL_NORMAL;
+        lcfg.ladders = (HcMapTable){ladder_rec, 1, HC_MAP_LADDER_BYTES};
+        lcfg.time_limit_ticks = 600;
+        assert(hc_match_begin(&match, &lcfg) == HC_OK);
+        /* (a) Ladder top breakout: bot near face.top clears stale BOT_TRAVERSAL_LADDER immediately. */
+        match.actors[0].position = (HcCollisionPoint){7 * ONE, 0, 4 * ONE}; /* behind wall, different Z */
+        match.actors[1].position = (HcCollisionPoint){ONE, 0, 2 * ONE};     /* at ladder top */
+        match.bots[1].traversal_kind = 1; /* BOT_TRAVERSAL_LADDER */
+        match.bots[1].traversal = 0;
+        match.bots[1].refresh_tick = 0;
+        memset(controls, 0, sizeof(controls));
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.bots[1].traversal_kind == 0 && match.bots[1].traversal == UINT16_MAX);
+
+        /* (b) Traversal timeout breakout: stuck portal traversal clears cleanly within 150 ticks. */
+        const HcMapTeleporter dummy_portal = {{8 * ONE, 0, ONE / 8}, {9 * ONE, 0, ONE / 8}, 0};
+        lcfg.teleporters = &dummy_portal;
+        lcfg.teleporter_count = 1;
+        assert(hc_match_begin(&match, &lcfg) == HC_OK);
+        match.actors[0].position = (HcCollisionPoint){7 * ONE, 0, ONE / 8};
+        match.actors[1].position = (HcCollisionPoint){ONE, 0, ONE / 8};
+        match.bots[1].traversal_kind = 2; /* BOT_TRAVERSAL_PORTAL */
+        match.bots[1].traversal = 0;
+        match.bots[1].refresh_tick = UINT32_MAX; /* Isolate bot_actions timeout counter */
+        for (unsigned t = 0; t < 150 && match.bots[1].traversal_kind != 0; ++t)
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.bots[1].traversal_kind == 0 && match.bots[1].traversal == UINT16_MAX);
+
+        /* (c) Enclosed-base waypoint escape: top-3 spawns nearest enemy are all behind wall at x=5,
+           while spawn 1 is a clear doorway waypoint inside the bot's room! */
+        HcMatchSpawn esc_spawns[6] = {
+            {{9 * ONE, 0, ONE / 8}, 0, 32768},  /* Human across wall (east) */
+            {{ONE, 0, ONE / 8}, 1, 0},          /* Bot start (west) */
+            {{3 * ONE, 2 * ONE, ONE / 8}, 2, 0},/* Clear west doorway waypoint */
+            {{8 * ONE, 0, ONE / 8}, 3, 0},      /* Blocked east spawn 1 (closer to seek) */
+            {{8 * ONE, ONE, ONE / 8}, 4, 0},    /* Blocked east spawn 2 (closer to seek) */
+            {{8 * ONE, -ONE, ONE / 8}, 5, 0}    /* Blocked east spawn 3 (closer to seek) */
+        };
+        lcfg.teleporters = NULL;
+        lcfg.teleporter_count = 0;
+        lcfg.ladders = (HcMapTable){0};
+        lcfg.spawns = esc_spawns;
+        lcfg.spawn_count = 6;
+        assert(hc_match_begin(&match, &lcfg) == HC_OK);
+        match.bots[1].refresh_tick = 0;
+        for (unsigned t = 0; t < 10 && match.bots[1].waypoint == UINT16_MAX; ++t)
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.bots[1].waypoint == 2);
+
+        /* (d) Roof drop: bot standing 1.5 wu above z=0 floor navigating toward +X keeps
+           heading == 0 instead of refusing the drop (downward probe reaches -3*body.height = -2.25 wu). */
+        HcMatchSpawn roof_spawns[2] = {
+            {{7 * ONE, 0, ONE / 8}, 0, 32768},
+            {{ONE, 0, 3 * ONE / 2}, 1, 0}
+        };
+        lcfg.spawns = roof_spawns;
+        lcfg.spawn_count = 2;
+        assert(hc_match_begin(&match, &lcfg) == HC_OK);
+        match.actors[1].grounded = 1;
+        match.bots[1].refresh_tick = 0;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        /* Heading must stay 0 (+X) across the 1.5 wu drop, NOT deflected 90 deg (16384)! */
+        assert(match.bots[1].heading == 0);
+    }
+
+    /* 4. Sim pool exhaustion zero-freeze: 96 full projectiles & >128 events in one tick return HC_OK! */
+    {
+        HcMatchConfig pcfg = config;
+        HcMatchRules prules = rules;
+        prules.weapons[HC_PISTOL].pellets = 8;
+        prules.weapons[HC_PISTOL].magazine = 8;
+        prules.weapons[HC_PISTOL].initial_ammo = 16;
+        prules.weapons[HC_PISTOL].reserve_maximum = 16;
+        pcfg.rules = &prules;
+        pcfg.roster = (HcRoster){2, 0, HC_GAMEPLAY};
+        pcfg.weapon_primary = HC_PISTOL;
+        pcfg.weapon_secondary = HC_ASSAULT_RIFLE;
+        assert(hc_match_begin(&match, &pcfg) == HC_OK);
+        /* Saturate all 96 projectile slots with non-explosive active projectiles. */
+        for (unsigned i = 0; i < HC_MATCH_PROJECTILES; ++i) {
+            match.projectiles[i] = (HcMatchProjectile){
+                .position = {ONE, 0, ONE}, .velocity = {0, ONE / 64, 0},
+                .range_left = (int32_t)((i + 1u) * ONE / 16),
+                .owner_generation = match.actors[0].generation,
+                .active = 1, .owner = 0, .weapon = HC_PISTOL
+            };
+        }
+        memset(controls, 0, sizeof(controls));
+        controls[0].pressed = HC_ACTION_BIT(HC_FIRE);
+        /* Must recycle oldest non-explosive projectiles and return HC_OK instead of HC_CAPACITY! */
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].weapons[0].loaded == 7);
+
+        /* Saturate >128 events in a single tick: returns HC_OK and preserves critical HC_MATCH_DIED! */
+        uint8_t cmat_packed[38] = {0};
+        const uint32_t cmat_hdr[] = {3, 3, 1, 2, 0, sizeof(cmat_packed), UINT32_C(0x20001)};
+        memcpy(cmat_packed, "HCCM", 4);
+        for (unsigned i = 0; i < 7; ++i) put_u32(cmat_packed + 4 + i * 4, cmat_hdr[i]);
+        cmat_packed[32] = 0x26; cmat_packed[33] = 1; cmat_packed[34] = 8;
+        cmat_packed[35] = 0x41; cmat_packed[36] = 0x80; cmat_packed[37] = 7;
+        HcCollisionMaterials cmat = {0};
+        assert(hc_collision_materials_open(cmat_packed, sizeof(cmat_packed), &cmat) == HC_OK);
+        prules.weapons[HC_PISTOL].zoom_levels = 1;
+        prules.weapons[HC_PISTOL].zoom_min_q8 = 512;
+        prules.weapons[HC_PISTOL].zoom_max_q8 = 512;
+        pcfg.contact_materials = &cmat;
+        assert(hc_match_begin(&match, &pcfg) == HC_OK);
+        /* 95 projectiles hitting wall x=5*ONE -> 95 HC_MATCH_WORLD_IMPACT events, plus
+           1 lethal projectile hitting actor 1 -> HC_MATCH_DAMAGED + HC_MATCH_DIED, plus
+           48 zoom toggles across two actors -> >140 total events in one tick! */
+        match.actors[1].shields = 0;
+        match.actors[1].vitality = 10 * ONE;
+        for (unsigned i = 0; i < HC_MATCH_PROJECTILES - 1u; ++i) {
+            match.projectiles[i] = (HcMatchProjectile){
+                .position = {4 * ONE + ONE / 2, 0, ONE}, .velocity = {ONE, 0, 0},
+                .range_left = 4 * ONE, .owner_generation = match.actors[0].generation,
+                .active = 1, .owner = 0, .weapon = HC_PISTOL
+            };
+        }
+        match.projectiles[HC_MATCH_PROJECTILES - 1u] = (HcMatchProjectile){
+            .position = {match.actors[1].position.x - ONE / 2, match.actors[1].position.y, ONE / 2},
+            .velocity = {ONE, 0, 0}, .range_left = 4 * ONE,
+            .owner_generation = match.actors[0].generation,
+            .active = 1, .owner = 0, .weapon = HC_PISTOL
+        };
+        HcActions zoom_edges[24];
+        for (unsigned i = 0; i < 24; ++i) zoom_edges[i] = (HcActions){.pressed = HC_ACTION_BIT(HC_ZOOM)};
+        memset(controls, 0, sizeof(controls));
+        HcMatchInput heavy = {.actors = controls, .transitions = {zoom_edges, zoom_edges}, .transition_counts = {24, 24}};
+        assert(hc_match_tick_inputs(&match, &heavy, &events) == HC_OK);
+        assert(events.count == HC_MATCH_EVENT_CAPACITY);
+        assert(!match.actors[1].alive);
+        unsigned saw_died = 0;
+        for (size_t e = 0; e < events.count; ++e)
+            if (events.items[e].kind == HC_MATCH_DIED && events.items[e].target == 1) saw_died = 1;
+        assert(saw_died == 1);
+    }
+
+    /* 5. Pickup gametype variant filtering & 50/50 multi-permutation itmc cycling. */
+    {
+        HcMatchRules vrules = rules;
+        HcMatchPowerupRules vpow = {
+            .overshield_ticks = 10, .camo_ticks = 10,
+            .overshield_amount = 50 * ONE, .health_pack_amount = 50 * ONE,
+            .health_datum = 0x1111u, .overshield_datum = 0x2222u, .camo_datum = 0x3333u
+        };
+        vrules.powerups = &vpow;
+        vrules.pickup_radius = ONE / 2;
+        vrules.weapons[HC_PISTOL].weapon_datum = 0x5555u;
+        vrules.weapons[HC_ROCKET_LAUNCHER] = vrules.weapons[HC_PISTOL];
+        vrules.weapons[HC_ROCKET_LAUNCHER].weapon_datum = 0x6666u;
+        vrules.grenades[HC_FRAG] = (HcMatchGrenadeRules){0x7777u, ONE / 10, 4, 0};
+
+        /* Build 4 pickups:
+           0: CTF-only Rocket Launcher (types[0]=1)
+           1: Slayer-only Pistol (types[0]=2, selector_flags=SLAYER)
+           2: All-games 50/50 Overshield + Active Camo collection (types[0]=12, 2 items)
+           3: CTF-only Frag Grenade (types[0]=1) */
+        uint8_t pbuf[4 * HC_MAP_PICKUP_BYTES] = {0};
+        uint8_t ibuf[5 * HC_MAP_ITEM_BYTES] = {0};
+        /* Pickup 0: CTF Rocket */
+        put_u32(pbuf + 0 * 52 + 12, 0);
+        put_u32(pbuf + 0 * 52 + 20, 1);
+        put_u32(pbuf + 0 * 52 + 24, 0);
+        put_u32(pbuf + 0 * 52 + 28, 1);
+        put_u16(pbuf + 0 * 52 + 36, 10);
+        put_u16(pbuf + 0 * 52 + 40, 1); /* CTF */
+        put_u32(ibuf + 0 * 20 + 0, 1); put_u32(ibuf + 0 * 20 + 4, 0);
+        put_u32(ibuf + 0 * 20 + 8, 0x6666u); put_u32(ibuf + 0 * 20 + 12, UINT32_C(0x77656170));
+        put_u32(ibuf + 0 * 20 + 16, UINT32_C(0x3f800000));
+        /* Pickup 1: Slayer Pistol */
+        put_u32(pbuf + 1 * 52 + 12, 1);
+        put_u32(pbuf + 1 * 52 + 20, 2);
+        put_u32(pbuf + 1 * 52 + 24, 1);
+        put_u32(pbuf + 1 * 52 + 28, 1);
+        put_u16(pbuf + 1 * 52 + 36, 10);
+        put_u16(pbuf + 1 * 52 + 40, 2); /* Slayer */
+        put_u16(pbuf + 1 * 52 + 48, HC_MAP_PICKUP_SLAYER);
+        put_u32(ibuf + 1 * 20 + 0, 2); put_u32(ibuf + 1 * 20 + 4, 0);
+        put_u32(ibuf + 1 * 20 + 8, 0x5555u); put_u32(ibuf + 1 * 20 + 12, UINT32_C(0x77656170));
+        put_u32(ibuf + 1 * 20 + 16, UINT32_C(0x3f800000));
+        /* Pickup 2: All-Games 50/50 Overshield + Active Camo */
+        put_u32(pbuf + 2 * 52 + 12, 2);
+        put_u32(pbuf + 2 * 52 + 20, 3);
+        put_u32(pbuf + 2 * 52 + 24, 2);
+        put_u32(pbuf + 2 * 52 + 28, 2);
+        put_u16(pbuf + 2 * 52 + 36, 1); /* 1s = 30 ticks */
+        put_u16(pbuf + 2 * 52 + 40, 12); /* ALL_GAMES */
+        put_u16(pbuf + 2 * 52 + 48, HC_MAP_PICKUP_SLAYER);
+        put_u32(ibuf + 2 * 20 + 0, 3); put_u32(ibuf + 2 * 20 + 4, 0);
+        put_u32(ibuf + 2 * 20 + 8, 0x2222u); put_u32(ibuf + 2 * 20 + 12, UINT32_C(0x65716970));
+        put_u32(ibuf + 2 * 20 + 16, UINT32_C(0x3f800000));
+        put_u32(ibuf + 3 * 20 + 0, 3); put_u32(ibuf + 3 * 20 + 4, 1);
+        put_u32(ibuf + 3 * 20 + 8, 0x3333u); put_u32(ibuf + 3 * 20 + 12, UINT32_C(0x65716970));
+        put_u32(ibuf + 3 * 20 + 16, UINT32_C(0x3f800000));
+        /* Pickup 3: CTF-only Frag Grenade */
+        put_u32(pbuf + 3 * 52 + 12, 3);
+        put_u32(pbuf + 3 * 52 + 20, 4);
+        put_u32(pbuf + 3 * 52 + 24, 4);
+        put_u32(pbuf + 3 * 52 + 28, 1);
+        put_u16(pbuf + 3 * 52 + 36, 10);
+        put_u16(pbuf + 3 * 52 + 40, 1); /* CTF */
+        put_u32(ibuf + 4 * 20 + 0, 4); put_u32(ibuf + 4 * 20 + 4, 0);
+        put_u32(ibuf + 4 * 20 + 8, 0x7777u); put_u32(ibuf + 4 * 20 + 12, UINT32_C(0x65716970));
+        put_u32(ibuf + 4 * 20 + 16, UINT32_C(0x3f800000));
+
+        HcMapPickupTable ptable = {pbuf, ibuf, 4, 5};
+        HcMatchWeaponSite wsites[8];
+        HcMatchGrenadeSite gsites[8];
+        size_t wcount = 0, gcount = 0;
+
+        /* Slayer gets Pistol + 50/50 Powerup (no CTF Rocket, no CTF Frag). */
+        assert(hc_match_prepare_weapon_sites(&ptable, &vrules, wsites, 8, &wcount) == HC_OK);
+        assert(wcount == 2 && wsites[0].weapon == HC_PISTOL && !wsites[0].has_alt);
+        assert(wsites[1].kind == HC_PICKUP_OVERSHIELD && wsites[1].has_alt == 1 &&
+               wsites[1].alt_kind == HC_PICKUP_CAMO && wsites[1].alt_weight_q8 == 128);
+        assert(hc_match_prepare_grenade_sites(&ptable, &vrules, gsites, 8, &gcount) == HC_OK);
+        assert(gcount == 0);
+
+        /* CTF gets Rocket + 50/50 Powerup + Frag (no Slayer-only Pistol). */
+        assert(hc_match_prepare_weapon_sites_for_variant(&ptable, &vrules, HC_MODE_CTF, wsites, 8, &wcount) == HC_OK);
+        assert(wcount == 2 && wsites[0].weapon == HC_ROCKET_LAUNCHER && wsites[1].has_alt == 1);
+        assert(hc_match_prepare_grenade_sites_for_variant(&ptable, &vrules, HC_MODE_CTF, gsites, 8, &gcount) == HC_OK);
+        assert(gcount == 1 && gsites[0].grenade == HC_FRAG);
+
+        /* Verify deterministic 50/50 Overshield <-> Active Camo cycling across respawns! */
+        HcMatchWeaponSite center[1] = {wsites[1]};
+        center[0].position = (HcCollisionPoint){0, 0, ONE / 8};
+        center[0].respawn_period = 5;
+        HcMatchConfig vcfg = config;
+        vcfg.rules = &vrules;
+        vcfg.roster = (HcRoster){1, 0, HC_GAMEPLAY};
+        vcfg.weapon_sites = center;
+        vcfg.weapon_site_count = 1;
+        assert(hc_match_begin(&match, &vcfg) == HC_OK);
+        memset(controls, 0, sizeof(controls));
+        uint8_t cur_k = 0, cur_w = 0;
+        hc_match_weapon_site_current(&match, 0, &cur_k, &cur_w);
+        assert(cur_k == HC_PICKUP_OVERSHIELD);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].overshield_ticks > 0);
+        hc_match_weapon_site_current(&match, 0, &cur_k, &cur_w);
+        assert(cur_k == HC_PICKUP_CAMO);
+        for (unsigned t = 0; t < 5; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].camo_ticks > 0);
+        hc_match_weapon_site_current(&match, 0, &cur_k, &cur_w);
+        assert(cur_k == HC_PICKUP_OVERSHIELD);
+    }
+}
+
 int main(void) {
     uint8_t data[140];
     HcCollisionWireView view;
@@ -2996,6 +3422,7 @@ int main(void) {
     responsiveness_and_fastpath_contract(config);
     flesh_hit_los_and_vehicle_visual_contract(config);
     combat_responsiveness_and_grenade_fallback_contract(config);
+    track1_gameplay_contracts(config);
 #ifdef HC_MATCH_WARTHOGS
     vehicle_multiclass_contract(config);
 #endif

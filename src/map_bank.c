@@ -2,6 +2,10 @@
 
 #include <string.h>
 
+#ifdef __sh__
+#pragma GCC optimize("Os")
+#endif
+
 #define MAP_BSPS_MAX 32u
 
 static uint16_t u16(const uint8_t *p) {
@@ -33,6 +37,9 @@ static int zeros(const uint8_t *p, size_t n) {
     return 1;
 }
 
+#ifdef __sh__
+__attribute__((optimize("O2")))
+#endif
 uint32_t hc_map_crc32_update(uint32_t state, const void *data, size_t bytes) {
     static const uint32_t table[16] = {
         0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
@@ -103,7 +110,7 @@ HcStatus hc_map_open(const void *data, size_t bytes, size_t file_bytes, const Hc
     HcStatus status;
     uint32_t i, last, global_sections = 0;
     uint32_t geometry[MAP_BSPS_MAX] = {0}, pvs[MAP_BSPS_MAX] = {0}, projection[MAP_BSPS_MAX] = {0};
-    uint32_t collisions = 0, materials = 0, contacts = 0, ladders = 0;
+    uint32_t collisions = 0, materials = 0, contacts = 0, ladders = 0, portals = 0;
     uint64_t total_triangles = 0, total_materials = 0;
     size_t table_bytes;
     if (!out) return HC_INVALID_ARGUMENT;
@@ -195,6 +202,11 @@ HcStatus hc_map_open(const void *data, size_t bytes, size_t file_bytes, const Hc
                 entry.bytes != 16 + entry.count * HC_MAP_LADDER_BYTES) return HC_INTEGRITY;
             ladders |= 1u << entry.bsp;
             break;
+        case HC_MAP_PORTALS:
+            if (entry.first || entry.bytes < HC_MAP_PORTALS_HEADER_BYTES || portals & (1u << entry.bsp))
+                return HC_INTEGRITY;
+            portals |= 1u << entry.bsp;
+            break;
         case HC_MAP_VISIBILITY:
             if (entry.first || entry.bytes < 64 || pvs[entry.bsp]) return HC_INTEGRITY;
             pvs[entry.bsp] = entry.count;
@@ -229,7 +241,7 @@ HcStatus hc_map_entry_at(const HcMapBank *bank, uint32_t ordinal, HcMapEntry *ou
 
 HcStatus hc_map_find(const HcMapBank *bank, HcMapSection kind, uint32_t bsp, uint32_t ordinal, HcMapEntry *out) {
     uint32_t i;
-    if (!bank || !bank->index || !out || kind < HC_MAP_GEOMETRY || kind > HC_MAP_PROJECTION)
+    if (!bank || !bank->index || !out || kind < HC_MAP_GEOMETRY || kind > HC_MAP_PORTALS)
         return HC_INVALID_ARGUMENT;
     for (i = 0; i < bank->entries; ++i) {
         HcMapEntry entry = decode_entry(bank->index + HC_MAP_INDEX_HEADER_BYTES + (size_t)i * HC_MAP_INDEX_ENTRY_BYTES);
@@ -283,6 +295,68 @@ HcStatus hc_map_ladders_open(const HcMapEntry *entry, const void *data, size_t b
         previous = row.source_surface;
     }
     *out = table;
+    return HC_OK;
+}
+
+HcStatus hc_map_portals_open(const HcMapEntry *entry, const void *data, size_t bytes, HcMapPortals *out) {
+    const uint8_t *p = data;
+    HcStatus status;
+    uint32_t bsp, cluster_count, portal_count, vertex_count, portal_indices_count;
+    uint64_t expected;
+    const uint8_t *clusters_ptr, *portals_ptr, *indices_ptr;
+    if (!out || !entry || entry->kind != HC_MAP_PORTALS) return HC_INVALID_ARGUMENT;
+    status = hc_map_validate_section(entry, data, bytes);
+    if (status != HC_OK) return status;
+    if (bytes < HC_MAP_PORTALS_HEADER_BYTES || bytes > UINT32_MAX || memcmp(p, "HCPT", 4) || u32(p + 4) != 1)
+        return HC_INTEGRITY;
+    bsp = u32(p + 8);
+    cluster_count = u32(p + 12);
+    portal_count = u32(p + 16);
+    vertex_count = u32(p + 20);
+    portal_indices_count = u32(p + 24);
+    if (bsp != entry->bsp || bsp > 65535u || !cluster_count || cluster_count > 65535u ||
+        !portal_count || portal_count != entry->count || portal_count > 65535u ||
+        vertex_count > 65535u || portal_indices_count > 65535u)
+        return HC_INTEGRITY;
+    expected = (uint64_t)HC_MAP_PORTALS_HEADER_BYTES +
+               (uint64_t)cluster_count * 4u +
+               (uint64_t)portal_count * 8u +
+               (uint64_t)portal_indices_count * 2u +
+               (uint64_t)vertex_count * 6u;
+    if (expected != bytes) return HC_INTEGRITY;
+    clusters_ptr = p + HC_MAP_PORTALS_HEADER_BYTES;
+    portals_ptr = clusters_ptr + (size_t)cluster_count * 4u;
+    indices_ptr = portals_ptr + (size_t)portal_count * 8u;
+    for (uint32_t i = 0; i < portal_count; ++i) {
+        const uint8_t *rec = portals_ptr + (size_t)i * 8u;
+        const uint32_t front = u16(rec);
+        const uint32_t back = u16(rec + 2u);
+        const uint32_t first_vert = u16(rec + 4u);
+        const uint32_t vert_count = u16(rec + 6u);
+        if ((front != 65535u && front >= cluster_count) || (back != 65535u && back >= cluster_count) ||
+            vert_count > 128u || first_vert > vertex_count || vert_count > vertex_count - first_vert)
+            return HC_INTEGRITY;
+    }
+    for (uint32_t c = 0; c < cluster_count; ++c) {
+        const uint8_t *crec = clusters_ptr + (size_t)c * 4u;
+        const uint32_t first_idx = u16(crec);
+        const uint32_t count = u16(crec + 2u);
+        if (first_idx > portal_indices_count || count > portal_indices_count - first_idx)
+            return HC_INTEGRITY;
+        for (uint32_t j = 0; j < count; ++j) {
+            const uint32_t pid = u16(indices_ptr + (size_t)(first_idx + j) * 2u);
+            if (pid >= portal_count) return HC_INTEGRITY;
+            const uint8_t *prec = portals_ptr + (size_t)pid * 8u;
+            if (u16(prec) != c && u16(prec + 2u) != c) return HC_INTEGRITY;
+        }
+    }
+    out->data = p;
+    out->bytes = (uint32_t)bytes;
+    out->bsp = (uint16_t)bsp;
+    out->cluster_count = (uint16_t)cluster_count;
+    out->portal_count = (uint16_t)portal_count;
+    out->vertex_count = (uint16_t)vertex_count;
+    out->portal_indices_count = (uint16_t)portal_indices_count;
     return HC_OK;
 }
 

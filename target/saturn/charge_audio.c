@@ -3,10 +3,11 @@
 #include <string.h>
 
 static HcSaturnChargeAudio *serviced;
-/* Keep channel 7 reserved exclusively for vehicle engine/turret loop playback
-   (VEH_LOOP_CH) and keep charge & thermal channels pairwise disjoint. */
-static const uint8_t channels[HC_ACTORS] = {8,13,6,5};
-static const uint8_t thermal_channels[HC_ACTORS] = {4,3,2,1};
+/* Keep Ch 7 (vehicle loop), Ch 8 (announcer), Ch 12 (death/portal), and Ch 13
+   (shield loop/respawn) completely isolated from plasma charge & thermal cues.
+   Channels 0..6 reserve automatically via weapons->protected_channels. */
+static const uint8_t channels[HC_ACTORS] = {6,5,4,3};
+static const uint8_t thermal_channels[HC_ACTORS] = {2,1,0,11};
 enum { CHARGE_INTRO, CHARGE_LOOP, OVERHEAT_EXIT, OVERHEAT_RECOIL };
 _Static_assert(HC_SATURN_THERMAL_PCM_BEGIN + HC_ACTORS*HC_THERMAL_RING_BYTES == HC_SATURN_PCM_END,
                "Thermal streams occupy the sound RAM above menu cues");
@@ -184,15 +185,14 @@ static void service(void)
     audio->clock_q32 += (uint64_t)(uint16_t)(now-audio->previous_frc)*audio->samples_per_frc_q32;
     audio->previous_frc = now;
     for (unsigned actor = 0; actor < HC_ACTORS; ++actor) {
-        if (service_voice(audio,&audio->voices[actor],channels[actor]) &&
-            service_voice(audio,&audio->thermal[actor],thermal_channels[actor])) continue;
-        ++audio->underruns;
-        audio->fault = HC_CAPACITY;
-        for (unsigned i = 0; i < HC_ACTORS; ++i) {
-            stop_voice(audio,&audio->voices[i],channels[i]);
-            stop_voice(audio,&audio->thermal[i],thermal_channels[i]);
+        if (!service_voice(audio,&audio->voices[actor],channels[actor])) {
+            ++audio->underruns;
+            stop_voice(audio,&audio->voices[actor],channels[actor]);
         }
-        return;
+        if (!service_voice(audio,&audio->thermal[actor],thermal_channels[actor])) {
+            ++audio->underruns;
+            stop_voice(audio,&audio->thermal[actor],thermal_channels[actor]);
+        }
     }
 }
 

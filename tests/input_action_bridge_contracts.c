@@ -42,8 +42,11 @@ static void all_pairings(void) {
         step(0,0);step(HC_BUTTON_UP,HC_BUTTON_UP);
         for(p=0;p<2;++p) {
             unsigned analog = (p ? b : a)==2;
-            assert((output.actions[p].move_y != 0)==!(analog && p==0) && !bridge.players[p].profile.calibrated);
-            if(analog) frame.pads[p].stick_y=1;
+            assert((output.actions[p].move_y != 0)==!analog && !bridge.players[p].profile.calibrated);
+            if(analog) {
+                assert((output.actions[p].held & HC_ACTION_BIT(HC_RELOAD)) != 0);
+                frame.pads[p].stick_y=1;
+            }
         }
         step(0,0);
         if(a==2) assert(output.actions[0].move_y==HC_AXIS_ONE && !output.actions[0].look_y);

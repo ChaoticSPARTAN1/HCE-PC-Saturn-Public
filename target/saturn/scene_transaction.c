@@ -660,9 +660,38 @@ static __attribute__((optimize("O2"))) HcStatus draw_range(unsigned int view, co
                 copy_vdp1_command(&list[used++], &scene.commands[order[start++]]);
 #endif
             if (scene.resolve) {
-                /* VDP1 must finish reading texture VRAM before resolve can upload/evict. */
-                HcStatus wait_status = finish_pending_draw();
-                if (wait_status != HC_OK) return wait_status;
+                bool need_wait = true;
+#ifdef HC_RENDER_WORLD_CLIP
+                if (scene.resolve == hc_saturn_patch_bind_batch && scene.resolve_context && clipped == 0u) {
+                    const HcSaturnPatchCache *cache = (const HcSaturnPatchCache *)scene.resolve_context;
+                    if (cache->bank && cache->resident) {
+                        need_wait = false;
+                    } else if (cache->bank && cache->patch_slot && cache->proxy >= 0) {
+                        const uint16_t proxy_adr = __jo_sprite_def[cache->proxy].adr;
+                        const uint32_t patches = cache->bank->patches;
+                        bool any_miss = false;
+                        for (unsigned int j = draw_start; j < used; ++j) {
+                            const jo_vdp1_command *cmd = &list[j];
+                            if (cmd->srca == proxy_adr &&
+                                (cmd->ctrl & 15u) == JO_VDP1_CMD_DISTORTED_SPRITE) {
+                                const uint16_t id = cmd->colr;
+                                if (id >= patches || cache->patch_slot[id] == HC_RENDER_NO_PATCH) {
+                                    any_miss = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!any_miss)
+                            need_wait = false;
+                    }
+                }
+#endif
+                if (need_wait) {
+                    /* VDP1 must finish reading texture VRAM before resolve can upload/evict
+                       or write clipped patches into the shared clip scratch buffer. */
+                    HcStatus wait_status = finish_pending_draw();
+                    if (wait_status != HC_OK) return wait_status;
+                }
                 scene.resolving = 1;
                 HcStatus status = scene.resolve(scene.resolve_context, list + draw_start, used - draw_start);
                 scene.resolving = 0;

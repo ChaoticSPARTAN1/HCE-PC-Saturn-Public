@@ -146,9 +146,9 @@ static void player_text(unsigned player) {
     else if (pad->mode != HC_PAD_ANALOG || profile->preset == HC_PRESET_DIGITAL_CLASSIC)
         DIAG_LINE(row+2,"D-PAD MOVE / FACE BUTTON AIM");
     else if (profile->preset == HC_PRESET_3D_PRECISION)
-        DIAG_LINE(row+2,"D-PAD MOVE / STICK AIM");
+        DIAG_LINE(row+2,"STICK AIM / FACE MOVE / D-PAD ACT");
     else
-        DIAG_LINE(row+2,"STICK MOVE / FACE BUTTON AIM");
+        DIAG_LINE(row+2,"STICK MOVE / FACE AIM / D-PAD ACT");
     DIAG_LINE(row+3,"HELD %06X NEUTRAL WAIT %u",(unsigned)a->held,(unsigned)players[player].awaiting_neutral);
     DIAG_LINE(row+4,"MOVE %6d %6d AIM %6d %6d",(int)a->move_x,(int)a->move_y,(int)a->look_x,(int)a->look_y);
     DIAG_LINE(row+5,"LAST +%06X -%06X SEQ %6u",(unsigned)last_event[player].pressed,

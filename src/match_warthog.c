@@ -448,6 +448,36 @@ const HcVehicleWeaponRules *hc_match_vehicle_weapon_rules(const HcMatch *match, 
     return NULL;
 }
 
+static int vehicle_proj_is_explosive(const HcMatch *match, const HcMatchProjectile *proj) {
+    if (proj->visual_kind == HC_PROJ_OVERRIDE_TANK_SHELL ||
+        proj->visual_kind == HC_PROJ_OVERRIDE_BANSHEE_ROD)
+        return 1;
+    if (proj->vehicle_weapon == HC_VEH_WEP_ROCKET_WARTHOG ||
+        proj->vehicle_weapon == HC_VEH_WEP_SCORPION_CANNON ||
+        proj->vehicle_weapon == HC_VEH_WEP_BANSHEE_FUEL_ROD)
+        return 1;
+    if (proj->weapon < HC_WEAPONS) {
+        const HcMatchWeaponRules *wr = &match->config.rules->weapons[proj->weapon];
+        if (wr->terminal_ready || wr->fuel_rod_ready) return 1;
+    }
+    return 0;
+}
+
+static int alloc_vehicle_projectile(HcMatch *match, const uint32_t fresh[3]) {
+    int recycle = -1;
+    int32_t oldest_range = INT32_MAX;
+    for (unsigned i = 0; i < HC_MATCH_PROJECTILES; ++i) {
+        const HcMatchProjectile *proj = &match->projectiles[i];
+        if (!proj->active) return (int)i;
+        if (fresh[i >> 5] & (UINT32_C(1) << (i & 31u))) continue;
+        if (!vehicle_proj_is_explosive(match, proj) && proj->range_left < oldest_range) {
+            oldest_range = proj->range_left;
+            recycle = (int)i;
+        }
+    }
+    return recycle;
+}
+
 HC_MW_COLD HcStatus hc_match_vehicle_fire(HcMatch *match, unsigned actor_slot, bool secondary,
                                           HcVehicleStepResult *result_opt)
 {
@@ -491,10 +521,11 @@ HC_MW_COLD HcStatus hc_match_vehicle_fire(HcMatch *match, unsigned actor_slot, b
     else if (vclass == HC_VCLASS_BANSHEE && (secondary || w->explosive || w->weapon_id == HC_FUEL_ROD))
         visual_kind = HC_PROJ_OVERRIDE_BANSHEE_ROD;
 
-    unsigned spawned = 0;
-    for (unsigned p = 0; p < HC_MATCH_PROJECTILES && spawned < w->pellets; ++p) {
-        HcMatchProjectile *proj = &match->projectiles[p];
-        if (proj->active) continue;
+    uint32_t fresh[3] = {0, 0, 0};
+    for (unsigned pellet = 0; pellet < w->pellets; ++pellet) {
+        int slot_idx = alloc_vehicle_projectile(match, fresh);
+        if (slot_idx < 0) break;
+        HcMatchProjectile *proj = &match->projectiles[slot_idx];
         uint16_t syaw = aim_yaw;
         int16_t spitch = aim_pitch;
         if (w->spread) {
@@ -521,9 +552,8 @@ HC_MW_COLD HcStatus hc_match_vehicle_fire(HcMatch *match, unsigned actor_slot, b
             .bolt = HC_BOLT_NONE,
             .visual_kind = visual_kind
         };
-        ++spawned;
+        fresh[(unsigned)slot_idx >> 5] |= UINT32_C(1) << ((unsigned)slot_idx & 31u);
     }
-    if (spawned != w->pellets) return HC_CAPACITY;
     *wait_q16 = w->interval_q16;
     if (result_opt) {
         if (secondary) result_opt->fired_secondary = 1;

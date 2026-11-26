@@ -42,6 +42,10 @@ static HcSaturnTeleporterLayer teleporter_layer;
 #include "shield_fx_layer.h"
 static HcSaturnShieldFxLayer shield_fx;
 #endif
+#ifdef HC_RENDER_PROBE_PICKUPS
+#include "pickup_layer.h"
+static HcSaturnPickupLayer pickup_layer;
+#endif
 #ifdef HC_RENDER_PROBE_ACTORS
 #include "actor_layer.h"
 #endif
@@ -144,7 +148,11 @@ static unsigned int effect_views[HC_VIEWS] = {0, 1};
 #ifndef HC_RENDER_PROBE_EFFECTS_LIVE_CONTROL
 typedef struct { HcEffectRect rect; const HcEffectFrame *frame; unsigned int type, view; } LivePaint;
 #ifdef HC_RENDER_PROBE_INTERACTIVE
+#ifdef HC_RENDER_PROBE_COMBINED
+enum { MATCH_FLASH_LIMIT = 1, MATCH_LAYERS = 2 * MATCH_FLASH_LIMIT };
+#else
 enum { MATCH_FLASH_LIMIT = 2, MATCH_LAYERS = 2 * MATCH_FLASH_LIMIT };
+#endif
 static LivePaint live_paints[HC_VIEWS][MATCH_LAYERS];
 #else
 static LivePaint live_paints[HC_VIEWS][2];
@@ -352,7 +360,7 @@ static bool geometry_cache_resident;
 static uint32_t geometry_cache_offset;
 static uint32_t geometry_projection_end;
 static void *geometry_cache_owned;
-enum { DEFERRED_PAD_CAPACITY = 64, DEFERRED_PAD_RUN_LIMIT = UINT16_MAX };
+enum { DEFERRED_PAD_CAPACITY = 48, DEFERRED_PAD_RUN_LIMIT = UINT16_MAX };
 typedef struct {
     uint16_t buttons;
     uint8_t family, mode, stick_x, stick_y, trigger_l, trigger_r;
@@ -415,7 +423,31 @@ static HcStatus resident_patch_read(void *context, uint32_t offset, uint32_t byt
 }
 #endif
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
-static HcStatus retain_disc_input(const HcCapturedPads *frame)
+static bool deferred_pads_same_buttons(const DeferredPad a[HC_HUMANS], const DeferredPad b[HC_HUMANS])
+{
+    for (unsigned i = 0; i < HC_HUMANS; ++i) {
+        if (a[i].buttons != b[i].buttons || a[i].family != b[i].family || a[i].mode != b[i].mode)
+            return false;
+    }
+    return true;
+}
+
+static bool deferred_pads_similar(const DeferredPad a[HC_HUMANS], const DeferredPad b[HC_HUMANS])
+{
+    for (unsigned i = 0; i < HC_HUMANS; ++i) {
+        if (a[i].buttons != b[i].buttons || a[i].family != b[i].family || a[i].mode != b[i].mode)
+            return false;
+        const int dx = (int)a[i].stick_x - (int)b[i].stick_x;
+        const int dy = (int)a[i].stick_y - (int)b[i].stick_y;
+        const int dl = (int)a[i].trigger_l - (int)b[i].trigger_l;
+        const int dr = (int)a[i].trigger_r - (int)b[i].trigger_r;
+        if (dx < -2 || dx > 2 || dy < -2 || dy > 2 || dl < -2 || dl > 2 || dr < -2 || dr > 2)
+            return false;
+    }
+    return true;
+}
+
+static __attribute__((optimize("Os"), noinline)) HcStatus retain_disc_input(const HcCapturedPads *frame)
 {
     DeferredPad pads[HC_HUMANS];
     if (frame->flags != HC_CAPTURE_SOURCE_AGE_UNKNOWN)
@@ -433,18 +465,52 @@ static HcStatus retain_disc_input(const HcCapturedPads *frame)
     if (!deferred_pad_frames) {
         deferred_first_sequence = frame->sequence;
         deferred_first_field = frame->engine_vblank;
-    } else if (frame->sequence - deferred_first_sequence != deferred_pad_frames ||
-               frame->engine_vblank - deferred_first_field != deferred_pad_frames) {
+    } else if (frame->sequence - deferred_first_sequence != deferred_pad_frames) {
         return HC_INTEGRITY;
     }
-    const unsigned tail = (deferred_pad_head + deferred_pad_count) % DEFERRED_PAD_CAPACITY;
+    unsigned tail = (deferred_pad_head + deferred_pad_count) % DEFERRED_PAD_CAPACITY;
     DeferredPadRun *last = deferred_pad_count ?
-        &deferred_pads[(tail + DEFERRED_PAD_CAPACITY - 1) % DEFERRED_PAD_CAPACITY] : NULL;
-    if (last && last->count < DEFERRED_PAD_RUN_LIMIT && !memcmp(last->pads, pads, sizeof(pads))) {
+        &deferred_pads[(tail + DEFERRED_PAD_CAPACITY - 1u) % DEFERRED_PAD_CAPACITY] : NULL;
+    if (last && last->count < DEFERRED_PAD_RUN_LIMIT && deferred_pads_similar(last->pads, pads)) {
         ++last->count;
     } else {
-        if (deferred_pad_count == DEFERRED_PAD_CAPACITY)
-            return HC_CAPACITY;
+        if (deferred_pad_count == DEFERRED_PAD_CAPACITY) {
+            /* Coalesce the oldest middle analog sample into its neighbor instead of
+               latching a fatal HC_CAPACITY during a long CD stall. */
+            unsigned merge_k = 0u, fallback_k = 0u;
+            for (unsigned k = 1u; k + 1u < deferred_pad_count; ++k) {
+                const unsigned pi = (deferred_pad_head + k - 1u) % DEFERRED_PAD_CAPACITY;
+                const unsigned ci = (deferred_pad_head + k) % DEFERRED_PAD_CAPACITY;
+                if (deferred_pads[pi].count > DEFERRED_PAD_RUN_LIMIT - deferred_pads[ci].count)
+                    continue;
+                if (deferred_pads_same_buttons(deferred_pads[pi].pads, deferred_pads[ci].pads)) {
+                    merge_k = k;
+                    break;
+                }
+                if (!fallback_k) fallback_k = k;
+            }
+            if (!merge_k) merge_k = fallback_k;
+            if (!merge_k) return HC_CAPACITY;
+            const unsigned pi = (deferred_pad_head + merge_k - 1u) % DEFERRED_PAD_CAPACITY;
+            const unsigned ci = (deferred_pad_head + merge_k) % DEFERRED_PAD_CAPACITY;
+            deferred_pads[pi].count = (uint16_t)(deferred_pads[pi].count + deferred_pads[ci].count);
+            if (merge_k <= DEFERRED_PAD_CAPACITY / 2u) {
+                for (unsigned s = merge_k; s > 0u; --s) {
+                    const unsigned dst = (deferred_pad_head + s) % DEFERRED_PAD_CAPACITY;
+                    const unsigned src = (deferred_pad_head + s - 1u) % DEFERRED_PAD_CAPACITY;
+                    deferred_pads[dst] = deferred_pads[src];
+                }
+                deferred_pad_head = (deferred_pad_head + 1u) % DEFERRED_PAD_CAPACITY;
+            } else {
+                for (unsigned s = merge_k; s + 1u < deferred_pad_count; ++s) {
+                    const unsigned dst = (deferred_pad_head + s) % DEFERRED_PAD_CAPACITY;
+                    const unsigned src = (deferred_pad_head + s + 1u) % DEFERRED_PAD_CAPACITY;
+                    deferred_pads[dst] = deferred_pads[src];
+                }
+            }
+            --deferred_pad_count;
+            tail = (deferred_pad_head + deferred_pad_count) % DEFERRED_PAD_CAPACITY;
+        }
         DeferredPadRun *next = &deferred_pads[tail];
         memcpy(next->pads,pads,sizeof(pads));
         next->count = 1;
@@ -1052,6 +1118,7 @@ static HcSaturnMapRenderRequest map_request(void)
         .bank = &map_bank, .materials = &material_table, .collision = &map_collision,
         .visibility = &map_visibility,
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+        .portals = streamed_map.portals.data ? &streamed_map.portals : NULL,
         .read = selective_geometry_read, .read_context = &streamed_map.geometry_file,
         .compact_topology = 1, .allow_geometry_spill = 1,
 #else
@@ -1344,6 +1411,19 @@ static __attribute__((optimize("Os"), noinline)) HcStatus selective_texture_budg
             sprite_ids += sf_sprites;
         } else if (sf_status != HC_MISSING_SOURCE) {
             return sf_status;
+        }
+    }
+#endif
+#ifdef HC_RENDER_PROBE_PICKUPS
+    {
+        size_t pk_bytes = 0u;
+        unsigned pk_sprites = 0u;
+        HcStatus pk_status = hc_saturn_pickups_budget_disc(edition, header, &pk_bytes, &pk_sprites);
+        if (pk_status == HC_OK) {
+            sprite_bytes += pk_bytes;
+            sprite_ids += pk_sprites;
+        } else if (pk_status != HC_MISSING_SOURCE) {
+            return pk_status;
         }
     }
 #endif
@@ -1872,6 +1952,15 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_streamed_patches(
     if ((uintptr_t)work - JO_WORK_RAM_LOW > hc_map_render_probe[8])
         hc_map_render_probe[8] = (uintptr_t)work - JO_WORK_RAM_LOW;
 #endif
+#if defined(HC_RENDER_PROBE_RIFLE_COMPACT) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+    {
+        const uintptr_t rifle_end = (uintptr_t)work + meshes_arena.used +
+            (active_views == 1 ? HC_SATURN_RIFLE_DISPLAY_SOLO_BYTES : HC_SATURN_RIFLE_DISPLAY_SPLIT_BYTES) +
+            3u + HC_SATURN_RIFLE_DISPLAY_BYTES + 3u;
+        if (rifle_end - JO_WORK_RAM_LOW > hc_map_render_probe[8])
+            hc_map_render_probe[8] = rifle_end - JO_WORK_RAM_LOW;
+    }
+#endif
 #ifdef HC_SATURN_MATCH_VOICE_STREAM
     uint8_t *announcer_cursor = (uint8_t *)((JO_WORK_RAM_LOW+hc_map_render_probe[8]+31u)&~(uintptr_t)31u);
     MAP_LOAD_CHECK(take_work_buffer(&announcer_cursor,HC_MATCH_ANNOUNCER_BLOCK_BYTES,&announcer_work));
@@ -2164,12 +2253,16 @@ static void observe_tracers(const HcMatch *match, const HcMatchEvents *events)
 #endif
 
 #ifdef HC_SATURN_WEAPON_VENT
+#ifdef HC_RENDER_PROBE_COMBINED
+enum { VENT_TRACE_PULSES = 16, VENT_TRACE_EDGES = 4 };
+#else
 enum { VENT_TRACE_PULSES = 128, VENT_TRACE_EDGES = 16 };
+#endif
 volatile uint32_t hc_vent_trace[HC_VIEWS][1+VENT_TRACE_PULSES];
 volatile uint32_t hc_vent_edges[HC_VIEWS][1+VENT_TRACE_EDGES];
 #endif
 
-static void observe_match(const HcCapturedPads *pads)
+static __attribute__((optimize("Os"), noinline)) HcStatus observe_match(const HcCapturedPads *pads)
 {
 #ifdef HC_RENDER_PROBE_COMBINED
     _Static_assert(sizeof(match_layers) >= HC_MATCH_EVENT_CAPACITY * sizeof(HcMatchEvent),
@@ -2181,6 +2274,11 @@ static void observe_match(const HcCapturedPads *pads)
     static HcMatchEvent storage[HC_MATCH_EVENT_CAPACITY];
 #endif
     HcMatchEvents events = {storage, HC_MATCH_EVENT_CAPACITY, 0};
+    /* Normalize capture sequence so collapsed post-cap stalls stay strictly monotonic +1. */
+    HcCapturedPads normalized = *pads;
+    normalized.sequence = interactive.game.controls.last_sequence + 1u;
+    for (unsigned p = 0u; p < HC_HUMANS; ++p)
+        normalized.pads[p].sequence = normalized.sequence;
 #ifdef HC_RENDER_PROBE_MATCH_AUDIO
     hc_saturn_sfx_set_listener(interactive.game.match.actors[0].position,
                                interactive.game.match.actors[0].yaw, 0,
@@ -2190,17 +2288,29 @@ static void observe_match(const HcCapturedPads *pads)
 #endif
     const uint32_t prev_tick = interactive.game.match.tick;
     const HcSessionPhase prev_phase = interactive.game.session.phase;
-    HcStatus status = hc_saturn_match_driver_observe(&interactive,pads,&events);
+    HcStatus status = hc_saturn_match_driver_observe(&interactive,&normalized,&events);
     if (status != HC_OK) {
 #ifdef HC_RENDER_PROBE_MAP
         hc_render_frame_phase = 7;
 #endif
-        stop(status);
+        return status;
     }
     const HcMatch *match = &interactive.game.match;
+    if (match->tick < prev_tick) {
+#ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
+        hc_saturn_weapon_impacts_reset();
+#endif
+#if defined(HC_RENDER_PROBE_TRACER_VISUAL) && !defined(HC_RENDER_PROBE_TRACER_CONTROL)
+        hc_saturn_tracers_reset();
+        tracer_pending = 0u;
+#endif
+#ifdef HC_RENDER_PROBE_SHIELD_FX
+        hc_saturn_shield_fx_reset(&shield_fx);
+#endif
+    }
     if (prev_tick != 0u && match->tick == prev_tick && events.count == 0u &&
         interactive.game.session.phase == prev_phase)
-        return;
+        return HC_OK;
 #ifdef HC_RENDER_PROBE_SHIELD_FX
     hc_saturn_shield_fx_observe(&shield_fx, match, &events);
 #endif
@@ -2390,10 +2500,69 @@ static void observe_match(const HcCapturedPads *pads)
         if (event->kind == HC_MATCH_GRENADE_THROWN) ++out[6];
         if (event->kind == HC_MATCH_GRENADE_DETONATED) ++out[7];
     }
+    return HC_OK;
 }
 #endif
 
-static HcStatus consume_input(void)
+#ifdef HC_RENDER_PROBE_INTERACTIVE
+typedef struct {
+    uint32_t start_tick, last_ticked_vblank, last_raw_vblank;
+    HcCapturedPads capped_tail;
+    uint32_t capped_pressed[HC_HUMANS];
+    uint16_t capped_trig_l[HC_HUMANS], capped_trig_r[HC_HUMANS];
+    bool sim_capped, has_capped_tail;
+} PadCapState;
+
+static uint32_t prev_observed_vblank;
+static uint8_t prev_observed_valid;
+
+static __attribute__((optimize("Os"), noinline)) HcStatus observe_pad_capped(
+    PadCapState *st, HcCapturedPads *p_ptr)
+{
+    static const uint16_t cap_rem_us[3] = {0u, 16666u, 33333u};
+    const uint32_t raw_vb = p_ptr->engine_vblank;
+    if (!st->sim_capped && interactive.field_ready && st->last_ticked_vblank != 0u &&
+        interactive.game.session.phase == HC_SESSION_PLAYING &&
+        interactive.game.match.tick >= st->start_tick &&
+        interactive.game.match.tick - st->start_tick >= 3u) {
+        const uint32_t next_dt = raw_vb - interactive.first_field;
+        const uint64_t next_now = (uint64_t)(next_dt / 3u) * 50000u + cap_rem_us[next_dt % 3u];
+        const uint64_t next_elapsed = next_now >= interactive.game.clock.last_us ?
+            next_now - interactive.game.clock.last_us : 0u;
+        const uint64_t next_scaled = next_elapsed * interactive.game.clock.rate_numerator +
+            interactive.game.clock.phase;
+        const uint64_t tick_scale = UINT64_C(1000000) * interactive.game.clock.rate_denominator;
+        if (next_scaled >= tick_scale)
+            st->sim_capped = true;
+    }
+    if (st->sim_capped) {
+        st->last_raw_vblank = raw_vb;
+        st->capped_tail = *p_ptr;
+        st->has_capped_tail = true;
+        for (unsigned cp = 0u; cp < HC_HUMANS; ++cp) {
+            st->capped_pressed[cp] |= p_ptr->pads[cp].buttons;
+            if (p_ptr->pads[cp].trigger_l > st->capped_trig_l[cp])
+                st->capped_trig_l[cp] = p_ptr->pads[cp].trigger_l;
+            if (p_ptr->pads[cp].trigger_r > st->capped_trig_r[cp])
+                st->capped_trig_r[cp] = p_ptr->pads[cp].trigger_r;
+        }
+        prev_observed_vblank = raw_vb;
+        prev_observed_valid = 1u;
+        return HC_OK;
+    }
+    if (interactive.field_ready && prev_observed_valid &&
+        interactive.game.session.phase == HC_SESSION_PLAYING &&
+        raw_vb - prev_observed_vblank > 2u) {
+        interactive.first_field += (raw_vb - prev_observed_vblank) - 2u;
+    }
+    st->last_ticked_vblank = raw_vb;
+    prev_observed_vblank = raw_vb;
+    prev_observed_valid = 1u;
+    return observe_match(p_ptr);
+}
+#endif
+
+static __attribute__((optimize("Os"), noinline)) HcStatus consume_input(void)
 {
     HcCapturedPads pads;
     HcCaptureStats stats;
@@ -2409,23 +2578,11 @@ static HcStatus consume_input(void)
         return HC_INTEGRITY;
 #ifdef HC_RENDER_PROBE_INTERACTIVE
     hc_interactive_match_probe[MATCH_EXPORT_PAD_PEAK] = stats.high_water;
-#endif
-#ifdef HC_RENDER_PROBE_INTERACTIVE
-    const uint32_t start_tick = interactive.game.match.tick;
-    uint32_t last_ticked_vblank = 0u, last_raw_vblank = 0u;
-    bool sim_capped = false;
+    PadCapState cap = {.start_tick = interactive.game.match.tick};
+    if (!interactive.field_ready) prev_observed_valid = 0u;
 #define OBSERVE_PADS_CAPPED(p_ptr) do { \
-    const uint32_t raw_vb = (p_ptr)->engine_vblank; \
-    if (!sim_capped && interactive.field_ready && last_ticked_vblank != 0u && \
-        interactive.game.match.tick - start_tick >= 2u) \
-        sim_capped = true; \
-    if (sim_capped) { \
-        (p_ptr)->engine_vblank = last_ticked_vblank; \
-        last_raw_vblank = raw_vb; \
-    } else { \
-        last_ticked_vblank = raw_vb; \
-    } \
-    observe_match(p_ptr); \
+    status = observe_pad_capped(&cap, (p_ptr)); \
+    if (status != HC_OK) return status; \
 } while (0)
 #endif
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
@@ -2435,9 +2592,7 @@ static HcStatus consume_input(void)
             if (!take_deferred_input(&pads)) return HC_INTEGRITY;
             OBSERVE_PADS_CAPPED(&pads);
         }
-        if (sim_capped && last_raw_vblank > last_ticked_vblank)
-            interactive.first_field += last_raw_vblank - last_ticked_vblank;
-        return HC_OK;
+        goto input_done;
     }
     for (unsigned i = deferred_input_count(); i; --i) {
         if (!take_deferred_input(&pads)) return HC_INTEGRITY;
@@ -2466,9 +2621,47 @@ static HcStatus consume_input(void)
 #endif
         ++consumed;
     }
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+input_done:
+#endif
 #ifdef HC_RENDER_PROBE_INTERACTIVE
-    if (sim_capped && last_raw_vblank > last_ticked_vblank)
-        interactive.first_field += last_raw_vblank - last_ticked_vblank;
+    if (cap.has_capped_tail) {
+        bool transient_press = false;
+        for (unsigned cp = 0u; cp < HC_HUMANS; ++cp) {
+            if ((cap.capped_pressed[cp] & ~cap.capped_tail.pads[cp].buttons) != 0u ||
+                cap.capped_trig_l[cp] > cap.capped_tail.pads[cp].trigger_l ||
+                cap.capped_trig_r[cp] > cap.capped_tail.pads[cp].trigger_r)
+                transient_press = true;
+        }
+        if (transient_press) {
+            HcCapturedPads edge = cap.capped_tail;
+            edge.engine_vblank = cap.last_ticked_vblank;
+            for (unsigned cp = 0u; cp < HC_HUMANS; ++cp) {
+                /* Avoid synthesizing a phantom START+<button> chord from non-overlapping taps. */
+                uint32_t extra = cap.capped_pressed[cp] & ~cap.capped_tail.pads[cp].buttons;
+                if ((extra & HC_BUTTON_START) && ((cap.capped_tail.pads[cp].buttons | extra) & ~HC_BUTTON_START))
+                    extra &= ~HC_BUTTON_START;
+                edge.pads[cp].buttons |= extra;
+                if (cap.capped_trig_l[cp] > edge.pads[cp].trigger_l)
+                    edge.pads[cp].trigger_l = cap.capped_trig_l[cp];
+                if (cap.capped_trig_r[cp] > edge.pads[cp].trigger_r)
+                    edge.pads[cp].trigger_r = cap.capped_trig_r[cp];
+            }
+            status = observe_match(&edge);
+            if (status != HC_OK) return status;
+        }
+        cap.capped_tail.engine_vblank = cap.last_ticked_vblank;
+        status = observe_match(&cap.capped_tail);
+        if (status != HC_OK) return status;
+    }
+    if (cap.sim_capped && interactive.field_ready &&
+        interactive.game.session.phase == HC_SESSION_PLAYING &&
+        cap.last_raw_vblank > cap.last_ticked_vblank) {
+        interactive.first_field += cap.last_raw_vblank - cap.last_ticked_vblank;
+    }
+#if defined(HC_RENDER_PROBE_MATCH_AUDIO) && defined(HC_SATURN_MATCH_VOICE)
+    hc_saturn_match_voice_service(interactive.game.voice_audio);
+#endif
 #undef OBSERVE_PADS_CAPPED
 #endif
     return HC_OK;
@@ -2740,6 +2933,21 @@ static void record_vent_pulses(void *context, const HcMatch *match, const HcVent
 }
 #endif
 
+#if defined(HC_RENDER_PROBE_VIEWMODELS) && defined(HC_RENDER_PROBE_VIEWMODEL_BANDED)
+static HcStatus service_viewmodel_disc(void *unused)
+{
+    (void)unused;
+#if defined(HC_RENDER_PROBE_MATCH_AUDIO) && defined(HC_SATURN_MATCH_VOICE)
+    hc_saturn_match_voice_service(&voice_audio);
+#endif
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+    return capture_ready ? defer_disc_input() : HC_OK;
+#else
+    return HC_OK;
+#endif
+}
+#endif
+
 static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match(void)
 {
     static HcSaturnRuntimeMap gameplay_map;
@@ -2795,7 +3003,7 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
 #ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
     hc_saturn_weapon_impacts_reset();
 #endif
-#if defined(HC_RENDER_PROBE_ACTORS) || defined(HC_RENDER_PROBE_VIEWMODELS) || defined(HC_RENDER_PROBE_RETICLES) || defined(HC_RENDER_PROBE_RIFLE_DISPLAY) || defined(HC_RENDER_PROBE_PLAYER_HUD) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PROJ_FX) || defined(HC_RENDER_PROBE_SHIELD_FX)
+#if defined(HC_RENDER_PROBE_ACTORS) || defined(HC_RENDER_PROBE_VIEWMODELS) || defined(HC_RENDER_PROBE_RETICLES) || defined(HC_RENDER_PROBE_RIFLE_DISPLAY) || defined(HC_RENDER_PROBE_PLAYER_HUD) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PROJ_FX) || defined(HC_RENDER_PROBE_SHIELD_FX) || defined(HC_RENDER_PROBE_PICKUPS)
     const HcEdition edition = (HcEdition)gameplay_map.bank.edition;
 #endif
     for (unsigned i = 0; i < HC_GRENADES; ++i)
@@ -2804,12 +3012,12 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
     interactive.game.vent_periods = hc_vent_periods;
     interactive.game.vent_emit = record_vent_pulses;
 #endif
-#if defined(HC_RENDER_PROBE_ACTORS) || defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PROJ_FX) || defined(HC_RENDER_PROBE_SHIELD_FX)
+#if defined(HC_RENDER_PROBE_ACTORS) || defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PROJ_FX) || defined(HC_RENDER_PROBE_SHIELD_FX) || defined(HC_RENDER_PROBE_PICKUPS)
 #ifdef HC_RENDER_PROBE_COMBINED
-    _Static_assert(sizeof(match_layers) >= 3u * 1024u * sizeof(uint32_t),
+    _Static_assert(sizeof(match_layers) >= 10u * 1024u,
                    "match_layers must cover open_interactive_match scratch");
     uint32_t *const actor_scratch = (uint32_t *)(void *)&match_layers;
-    const size_t actor_scratch_bytes = 3u * 1024u * sizeof(uint32_t);
+    const size_t actor_scratch_bytes = sizeof(match_layers) & ~(size_t)3u;
 #else
     static uint32_t actor_scratch[3*1024];
     const size_t actor_scratch_bytes = sizeof(actor_scratch);
@@ -2951,6 +3159,17 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
         hc_saturn_shield_fx_reset(&shield_fx);
     }
 #endif
+#ifdef HC_RENDER_PROBE_PICKUPS
+    {
+        HcStatus pk_status = hc_saturn_pickups_open_disc(&pickup_layer, edition,
+            (HcBuffer){actor_scratch, actor_scratch_bytes, 0});
+        if (pk_status == HC_OK) {
+            hc_saturn_pickups_set_command_budget(&pickup_layer, PROBE_COMMAND_CAPACITY);
+        } else if (pk_status != HC_MISSING_SOURCE) {
+            return pk_status;
+        }
+    }
+#endif
 #ifdef HC_RENDER_PROBE_COMBINED
     memset(&match_layers, 0, sizeof(match_layers));
 #endif
@@ -3020,8 +3239,9 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
     if (open_map_expansion()) vm_expansion = &map_expansion;
 #endif
+    const HcSaturnDiscStream vm_stream = {NULL, service_viewmodel_disc, NULL, 4u};
     HcStatus viewmodel_status = hc_saturn_viewmodels_open_banded(
-        &viewmodels, edition, active_views, viewmodel_index, viewmodel_scratch, vm_expansion, NULL);
+        &viewmodels, edition, active_views, viewmodel_index, viewmodel_scratch, vm_expansion, &vm_stream);
     if (viewmodel_status != HC_OK) return viewmodel_status;
     memset(vm_kin, 0, sizeof(vm_kin));
     for (unsigned i = 0; i < HC_VIEWS; ++i) {
@@ -4072,7 +4292,7 @@ static HcStatus world_view(unsigned int view)
         require_or_capacity(hc_saturn_shield_fx_stage_world(&shield_fx, &interactive.game.match, (uint8_t)view, &shield_staged));
     }
 #endif
-#if defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS)
+#if defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PICKUPS)
     const HcCollisionPoint source_eye = {camera.viewpoint[0]/16,camera.viewpoint[2]/16,
                                          (int32_t)(-(int64_t)camera.viewpoint[1]/16)};
 #endif
@@ -4110,6 +4330,14 @@ static HcStatus world_view(unsigned int view)
         unsigned tp_staged = 0u;
         require(hc_saturn_teleporters_stage(&teleporter_layer, &interactive.game.match, (uint8_t)view,
                                             source_eye, &tp_staged));
+    }
+#endif
+#ifdef HC_RENDER_PROBE_PICKUPS
+    {
+        unsigned pk_staged = 0u;
+        require_or_capacity(hc_saturn_pickups_stage(&pickup_layer, &interactive.game.match,
+                                                    (uint8_t)view, source_eye,
+                                                    (uint8_t)(active_views > 1u), &pk_staged));
     }
 #endif
 #ifdef HC_RENDER_PROBE_VIEWMODELS
@@ -4258,7 +4486,7 @@ static HcStatus world_view(unsigned int view)
     return HC_OK;
 }
 
-static HcStatus draw_scene(void)
+static __attribute__((optimize("Os"), noinline)) HcStatus draw_scene(void)
 {
     HcSaturnSceneMetrics metrics;
 #ifdef HC_RENDER_PROBE_MAP
@@ -4288,6 +4516,10 @@ static HcStatus draw_scene(void)
     prepare_plasma_viewmodels();
 #endif
     for (unsigned int i = 0; i < HC_VIEWS; ++i) staged_weapon[i] = UINT32_MAX;
+#endif
+#ifdef HC_RENDER_PROBE_PICKUPS
+    if (pickup_layer.ready && interactive.game.session.phase == HC_SESSION_MENU)
+        require(hc_saturn_pickups_close(&pickup_layer));
 #endif
 #ifdef HC_RENDER_PROBE_SHIELD_FX
     if (shield_fx.ready && interactive.game.session.phase == HC_SESSION_MENU)
@@ -4702,6 +4934,9 @@ static __attribute__((optimize("Os"), noinline)) void recover_combined_match(HcS
 #ifdef HC_RENDER_PROBE_VIEWMODELS
     if (viewmodels.views) require(hc_saturn_viewmodels_close(&viewmodels));
 #endif
+#ifdef HC_RENDER_PROBE_PICKUPS
+    if (pickup_layer.ready) require(hc_saturn_pickups_close(&pickup_layer));
+#endif
 #ifdef HC_RENDER_PROBE_SHIELD_FX
     if (shield_fx.ready) require(hc_saturn_shield_fx_close(&shield_fx));
 #endif
@@ -4733,7 +4968,7 @@ static __attribute__((optimize("Os"), noinline)) void recover_combined_match(HcS
     ++hc_combined_recovery[2];
 }
 
-static void combined_frame(void)
+static __attribute__((optimize("Os"), noinline)) void combined_frame(void)
 {
     HcSaturnGame *game = &interactive.game;
     if (front_match) {

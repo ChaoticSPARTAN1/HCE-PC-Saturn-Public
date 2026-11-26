@@ -14,13 +14,14 @@ enum {
     HC_MAP_PICKUP_BYTES = 52, HC_MAP_ITEM_BYTES = 20, HC_MAP_FLAG_BYTES = 28,
     HC_MAP_OBJECT_BYTES = 56, HC_MAP_FLAG_CTF = 0, HC_MAP_TELEPORT_FROM = 6, HC_MAP_TELEPORT_TO = 7,
     HC_MAP_SPAWN_TYPE_CTF = 1, HC_MAP_SPAWN_TYPE_ALL_GAMES = 12,
-    HC_MAP_PICKUP_SLAYER = 1, HC_MAP_LADDER_BYTES = 28, HC_MAP_LADDER_LIMIT = 256
+    HC_MAP_PICKUP_SLAYER = 1, HC_MAP_LADDER_BYTES = 28, HC_MAP_LADDER_LIMIT = 256,
+    HC_MAP_PORTALS_HEADER_BYTES = 28
 };
 
 typedef enum {
     HC_MAP_GEOMETRY = 1, HC_MAP_SPAWNS, HC_MAP_COLLISION, HC_MAP_VISIBILITY,
     HC_MAP_MATERIALS, HC_MAP_SCENARIO, HC_MAP_PICKUPS, HC_MAP_NETGAME_FLAGS, HC_MAP_OBJECTS,
-    HC_MAP_CONTACT_MATERIALS, HC_MAP_LADDERS, HC_MAP_PROJECTION
+    HC_MAP_CONTACT_MATERIALS, HC_MAP_LADDERS, HC_MAP_PROJECTION, HC_MAP_PORTALS
 } HcMapSection;
 
 typedef enum {
@@ -104,6 +105,12 @@ typedef struct {
 } HcMapTeleporter;
 
 typedef struct {
+    const uint8_t *data;
+    uint32_t bytes;
+    uint16_t bsp, cluster_count, portal_count, vertex_count, portal_indices_count;
+} HcMapPortals;
+
+typedef struct {
     uint32_t source_surface;
     int32_t x, y;
     int16_t normal_x, normal_y;
@@ -167,6 +174,7 @@ HcStatus hc_map_ctf_bases(const HcMapTable *, HcMapFlag out[2]);
 HcStatus hc_map_teleporters(const HcMapTable *, HcMapTeleporter *, size_t capacity, size_t *count);
 HcStatus hc_map_ladders_open(const HcMapEntry *, const void *, size_t, HcMapTable *);
 HcStatus hc_map_ladder_at(const HcMapTable *, uint32_t, HcMapLadder *);
+HcStatus hc_map_portals_open(const HcMapEntry *, const void *, size_t, HcMapPortals *);
 HcStatus hc_map_objects_open(const HcMapEntry *, const void *, size_t, HcMapTable *);
 HcStatus hc_map_object_at(const HcMapTable *, uint32_t, HcMapObject *);
 

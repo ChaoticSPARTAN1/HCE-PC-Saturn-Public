@@ -4,7 +4,9 @@
 #include "sound_layout.h"
 #include <string.h>
 
-enum { ANNOUNCER_CHANNEL = 8, DEATH_CHANNEL = 12, RESPAWN_CHANNEL = 13,
+enum { ANNOUNCER_CHANNEL = HC_SATURN_ANNOUNCER_CHANNEL,
+       DEATH_CHANNEL = HC_SATURN_DEATH_CHANNEL,
+       RESPAWN_CHANNEL = HC_SATURN_RESPAWN_CHANNEL,
        STREAM_GUARD_FRAMES = 64,
        MAX_RESIDENT_VOICE_ROWS = HC_RESIDENT_MATCH_VOICE_COUNT + HC_DEATH_VOICE_VARIANTS - 1 };
 
@@ -32,6 +34,16 @@ static const uint8_t valid_stream_cues[HC_MATCH_ANNOUNCER_COUNT] = {
     HC_VOICE_HILL_CONTESTED, HC_VOICE_HILL_CONTROLLED, HC_VOICE_HILL_OCCUPIED
 };
 static HcSaturnMatchVoice *clock_owner;
+static HcSaturnDiscFile stream_file;
+static bool stream_file_open;
+
+static void close_stream_file(void)
+{
+    if (stream_file_open) {
+        hc_saturn_disc_close(&stream_file);
+        stream_file_open = false;
+    }
+}
 
 _Static_assert(sizeof(cue_ids) == HC_RESIDENT_MATCH_VOICE_COUNT, "Voice bank layout differs");
 _Static_assert(RESPAWN_CHANNEL < JO_SOUND_MAX_CHANNEL &&
@@ -70,7 +82,7 @@ static uint32_t stream_played_frames(const HcSaturnMatchVoice *audio)
     __jo_core_restore_interrupts(saved);
     uint32_t frt_played = (uint32_t)((now - audio->stream_began) >> 32);
     uint32_t refresh = (uint32_t)jo_core_get_refresh_rate();
-    uint32_t vblank_played = (uint32_t)(((uint64_t)vblanks * 22050u) / refresh);
+    uint32_t vblank_played = vblanks < 190000u ? (vblanks * 22050u) / refresh : (vblanks / refresh) * 22050u;
     return frt_played >= vblank_played ? frt_played : vblank_played;
 }
 
@@ -176,11 +188,14 @@ static HcStatus fill_stream_block(HcSaturnMatchVoice *audio, HcSaturnDiscFile *f
 
 static HcStatus start_stream(HcSaturnMatchVoice *audio, uint8_t index, uint8_t priority)
 {
-    HcSaturnDiscFile file = {0};
     HcBuffer work = audio->stream_work;
     const HcSaturnAnnouncerRow *row = &audio->announcer[index];
-    HcStatus status = hc_saturn_disc_open(&file,"MATCHANN.HVA");
-    if (status == HC_OK) status = hc_saturn_disc_read(&file,row->crc_offset,HC_DISC_SECTOR_BYTES,&work);
+    close_stream_file();
+    HcStatus status = hc_saturn_disc_open(&stream_file,"MATCHANN.HVA");
+    if (status == HC_OK) {
+        stream_file_open = true;
+        status = hc_saturn_disc_read(&stream_file,row->crc_offset,HC_DISC_SECTOR_BYTES,&work);
+    }
     unsigned blocks = (row->frames+HC_MATCH_ANNOUNCER_BLOCK_FRAMES-1)/HC_MATCH_ANNOUNCER_BLOCK_FRAMES;
     if (status == HC_OK && hc_map_crc32(work.data,blocks*4u) != row->index_crc) status = HC_INTEGRITY;
     if (status == HC_OK) {
@@ -188,9 +203,10 @@ static HcStatus start_stream(HcSaturnMatchVoice *audio, uint8_t index, uint8_t p
         for (unsigned i = 0; i < blocks; ++i) audio->stream_checksums[i] = read_be32(checksums+i*4);
         audio->stream_cue = index;
         for (unsigned block = 0; status == HC_OK && block < HC_MATCH_ANNOUNCER_RING_BLOCKS; ++block)
-            status = fill_stream_block(audio,&file,block,false);
+            status = fill_stream_block(audio,&stream_file,block,false);
     }
-    hc_saturn_disc_close(&file);
+    if (status != HC_OK || blocks <= HC_MATCH_ANNOUNCER_RING_BLOCKS)
+        close_stream_file();
     if (status != HC_OK) return status;
     const uint32_t refresh = (uint32_t)jo_core_get_refresh_rate();
     const uint32_t vblank_limit = ((uint32_t)row->frames * refresh) / 22050u + 3u;
@@ -423,7 +439,11 @@ void hc_saturn_match_voice_emit(void *context, const HcMatchVoiceEvent *event)
     if (!audio || !audio->ready || !event) return;
     for (unsigned i = 0; i < HC_RESIDENT_MATCH_VOICE_COUNT; ++i) {
         if (cue_ids[i] != event->cue || !audio->clips[i].resident) continue;
-        if (jo_audio_is_channel_playing(channels[i])) {
+        if (channels[i] == RESPAWN_CHANNEL) {
+            /* Preempt any active shield warning/recharge loop on Ch 13 cleanly. */
+            if (jo_audio_is_channel_playing(RESPAWN_CHANNEL))
+                jo_audio_stop_channel(RESPAWN_CHANNEL);
+        } else if (jo_audio_is_channel_playing(channels[i])) {
             ++audio->busy;
             return;
         }
@@ -450,9 +470,12 @@ void hc_saturn_match_voice_emit(void *context, const HcMatchVoiceEvent *event)
 void hc_saturn_match_voice_service(HcSaturnMatchVoice *audio)
 {
     if (!audio || !audio->stream_callback || !audio->ready) return;
+    if (!audio->stream_active && stream_file_open)
+        close_stream_file();
     if (audio->stream_active && audio->stream_preempt) {
         audio->stream_preempt = 0;
         if (stop_active_stream(audio)) ++audio->stream_preempted;
+        close_stream_file();
     }
     if (audio->stream_active) {
         const HcSaturnAnnouncerRow *row = &audio->announcer[audio->stream_cue];
@@ -469,18 +492,33 @@ void hc_saturn_match_voice_service(HcSaturnMatchVoice *audio)
                     ++audio->stream_finished;
                 }
             }
+            close_stream_file();
         }
         while (audio->stream_active) {
             const uint32_t block = audio->stream_next_block;
             const uint32_t deadline = block * HC_MATCH_ANNOUNCER_BLOCK_FRAMES;
             const uint32_t reusable = (block-HC_MATCH_ANNOUNCER_RING_BLOCKS+1u) * HC_MATCH_ANNOUNCER_BLOCK_FRAMES;
             if (played < reusable + STREAM_GUARD_FRAMES) break;
-            HcSaturnDiscFile file = {0};
-            HcStatus status = played + STREAM_GUARD_FRAMES < deadline ?
-                hc_saturn_disc_open(&file,"MATCHANN.HVA") : HC_CAPACITY;
-            if (status == HC_OK) status = fill_stream_block(audio,&file,block,true);
-            hc_saturn_disc_close(&file);
-            if (!audio->stream_active) break;
+            const bool need_disc = block * HC_MATCH_ANNOUNCER_BLOCK_FRAMES < row->frames;
+            HcStatus status = HC_OK;
+            if (played + STREAM_GUARD_FRAMES >= deadline) {
+                status = HC_CAPACITY;
+            } else if (need_disc) {
+                if (!stream_file_open) {
+                    status = hc_saturn_disc_open(&stream_file,"MATCHANN.HVA");
+                    if (status == HC_OK) stream_file_open = true;
+                }
+                if (status == HC_OK) status = fill_stream_block(audio,&stream_file,block,true);
+                if (status == HC_OK && (block + 1u) * HC_MATCH_ANNOUNCER_BLOCK_FRAMES >= row->frames)
+                    close_stream_file();
+            } else {
+                close_stream_file();
+                status = fill_stream_block(audio,NULL,block,true);
+            }
+            if (!audio->stream_active) {
+                close_stream_file();
+                break;
+            }
             uint32_t after = stream_played_frames(audio);
             uint32_t elapsed = after >= played ? after - played : 0u;
             if (elapsed > audio->stream_max_refill) audio->stream_max_refill = elapsed;
@@ -489,6 +527,7 @@ void hc_saturn_match_voice_service(HcSaturnMatchVoice *audio)
                     audio->stream_last_fault = status != HC_OK ? status : HC_CAPACITY;
                     ++audio->stream_failures;
                 }
+                close_stream_file();
             } else {
                 uint32_t headroom = deadline - after;
                 if (headroom < audio->stream_min_headroom) audio->stream_min_headroom = headroom;
@@ -522,5 +561,6 @@ void hc_saturn_match_voice_stop(HcSaturnMatchVoice *audio)
     audio->stream_callback = 0;
     audio->stream_count = audio->stream_active = audio->stream_preempt = 0;
     __jo_core_restore_interrupts(sr);
+    close_stream_file();
     audio->ready = 0;
 }

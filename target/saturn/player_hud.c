@@ -1390,7 +1390,9 @@ HcStatus hc_saturn_player_hud_present(HcSaturnPlayerHud *hud, const HcMatch *mat
     }
     /* The VBlank callback touches only prepared rectangles. The scene's
        next tag replaces any queued, now superseded HUD state. */
+    unsigned saved = __jo_core_disable_interrupts();
     plane.pending_tag = 0;
+    __jo_core_restore_interrupts(saved);
     unsigned best_flash_eye = HC_HUMANS;
     uint8_t best_flash_ticks = 0u;
     for (unsigned eye = 0; eye < views; ++eye) {
@@ -1496,7 +1498,7 @@ HcStatus hc_saturn_player_hud_present(HcSaturnPlayerHud *hud, const HcMatch *mat
              ((uint32_t)paint->arm_fx_weapon << 3) |
              ((uint32_t)paint->arm_fx_pose << 7) |
              ((uint32_t)paint->arm_fx_recharge_q8 << 12) |
-             ((paint->arm_fx_tick & 0xFFu) << 20));
+             (((paint->arm_fx_tick >> 2) & 0xFFu) << 20));
         const bool arm_offset_changed = (cur_arm_mode != HC_FP_ARM_FX_NONE) &&
             (arm_dx != plane.arm_dx[eye] || arm_dy != plane.arm_dy[eye] ||
              arm_dx != plane.visible_arm_dx[eye] || arm_dy != plane.visible_arm_dy[eye]);
@@ -1554,18 +1556,24 @@ HcStatus hc_saturn_player_hud_present(HcSaturnPlayerHud *hud, const HcMatch *mat
         }
         hud_probe(paint, pixels);
     }
+    int16_t flash_rgb[3] = {0, 0, 0};
+    uint8_t flash_active = 0u;
     if (best_flash_eye < HC_HUMANS && best_flash_ticks > 0u) {
         const unsigned denom = hud->screen_flash_max[best_flash_eye] ? hud->screen_flash_max[best_flash_eye] : 1u;
         for (unsigned c = 0; c < 3u; ++c) {
             int16_t v = (int16_t)(((int32_t)hud->screen_flash_rgb[best_flash_eye][c] * (int32_t)best_flash_ticks) / (int32_t)denom);
             if (views > 1u) v = (int16_t)(v * 2 / 3);
-            plane.flash_rgb[c] = v;
+            flash_rgb[c] = v;
         }
-        plane.flash_active = 1u;
-    } else {
-        plane.flash_active = 0u;
+        flash_active = 1u;
     }
+    saved = __jo_core_disable_interrupts();
+    plane.flash_rgb[0] = flash_rgb[0];
+    plane.flash_rgb[1] = flash_rgb[1];
+    plane.flash_rgb[2] = flash_rgb[2];
+    plane.flash_active = flash_active;
     plane.pending_tag = scene_tag;
+    __jo_core_restore_interrupts(saved);
     return HC_OK;
 }
 #else
@@ -1915,13 +1923,20 @@ HcStatus hc_saturn_player_hud_stage(HcSaturnPlayerHud *hud, const HcMatch *match
     const int32_t forward_y = jo_sin_angle((jo_angle)actor->yaw);
     const bool team_mode = hud_is_team_variant(&match->config);
     const bool ctf_mode = hud_resolved_variant(&match->config) == HC_MODE_CTF;
+    const int64_t elev_threshold = (int64_t)biped->height[0] * 2;
     for (unsigned slot = 0; slot < HC_ACTORS; ++slot) {
         const HcMatchActor *other = &match->actors[slot];
         if (slot == eye || !other->alive || other->kind == HC_EMPTY || other->stance ||
             (uint64_t)magnitude(other->velocity.x) + magnitude(other->velocity.y) < hud->sensor_velocity)
             continue;
         const bool ally = team_mode && other->team == actor->team;
-        add_blip_dir(paint, hud, actor, forward_x, forward_y, other->position, ally ? 0xffff00 : 0xff0000);
+        int64_t dz = (int64_t)other->position.z - actor->position.z;
+        if (dz < 0) dz = -dz;
+        const bool diff_level = dz > elev_threshold;
+        const uint32_t blip_color = ally
+            ? (diff_level ? UINT32_C(0x909000) : UINT32_C(0xffff00))
+            : (diff_level ? UINT32_C(0x901818) : UINT32_C(0xff0000));
+        add_blip_dir(paint, hud, actor, forward_x, forward_y, other->position, blip_color);
     }
     if (ctf_mode && !hud->objective_hud) {
         for (unsigned team = 0; team < HC_CTF_TEAMS; ++team)

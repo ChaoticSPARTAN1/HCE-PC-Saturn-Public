@@ -18,6 +18,7 @@ typedef struct {
     uint32_t bsp, count, streamed_pages, spill_bounds_used;
     int32_t bounds[6];
     void *spill_cache;
+    HcMapPortals portals;
 } HcSaturnPreparedMap;
 
 typedef HcSaturnPreparedMap HcSaturnMapRender;
@@ -26,7 +27,11 @@ typedef HcSaturnPreparedMap HcSaturnMapRender;
 typedef struct {
     HcBuffer storage;
     const HcVisibilityView *visibility;
+    const void *vis_data;
     uint32_t cluster;
+    uint8_t portal_valid;
+    uint8_t portal_cbytes;
+    uint8_t portal_reachable[16];
 } HcSaturnMapMaskCache;
 
 typedef struct {
@@ -34,6 +39,7 @@ typedef struct {
     const HcMapTable *materials;
     const HcCollisionWireView *collision;
     const HcVisibilityView *visibility;
+    const HcMapPortals *portals;
     uint32_t bsp;
     int32_t eye[3];
     HcSaturnMapRead read;

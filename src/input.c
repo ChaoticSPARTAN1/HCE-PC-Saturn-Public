@@ -80,7 +80,7 @@ static void directions(HcBindingMap *m,int move,int face) {
 }
 static void preset_map(HcBindingMap *m,HcPreset p) {
     memset(m,0,sizeof(*m));
-    if(p==HC_PRESET_DIGITAL_CLASSIC || p==HC_PRESET_3D_PRECISION) directions(m,1,0);
+    if(p==HC_PRESET_DIGITAL_CLASSIC) directions(m,1,0);
     directions(m,p==HC_PRESET_3D_PRECISION,1);
     bind(m,HC_BUTTON_R,0,HC_FIRE); bind(m,HC_BUTTON_L,0,HC_THROW_GRENADE);
     bind(m,HC_BUTTON_A,0,HC_JUMP); bind(m,HC_BUTTON_C,0,HC_MELEE);
@@ -93,7 +93,7 @@ static void preset_map(HcBindingMap *m,HcPreset p) {
     bind(m,HC_BUTTON_B,HC_BUTTON_START,HC_FLASHLIGHT);
     bind(m,HC_BUTTON_L,HC_BUTTON_START,HC_SCOREBOARD);
     bind(m,HC_BUTTON_START,0,HC_PAUSE);
-    if(p==HC_PRESET_3D_MOVE) {
+    if(p==HC_PRESET_3D_MOVE || p==HC_PRESET_3D_PRECISION) {
         bind(m,HC_BUTTON_UP,0,HC_RELOAD); bind(m,HC_BUTTON_UP,0,HC_USE);
         bind(m,HC_BUTTON_DOWN,0,HC_SWITCH_WEAPON);
         bind(m,HC_BUTTON_LEFT,0,HC_SWITCH_GRENADE); bind(m,HC_BUTTON_RIGHT,0,HC_ZOOM);

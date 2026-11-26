@@ -119,11 +119,11 @@ HcStatus hc_saturn_game_load(HcSaturnGame *game, const HcSaturnRuntimeMap *map,
     status = hc_tick_clock_init(&clock, config.rules->tick_hz, 1, now);
     /* Start gameplay time at the first observed input after loading. */
     if (status == HC_OK) status = hc_tick_clock_pause(&clock, now, 1);
-    if (status == HC_OK) status = hc_match_prepare_grenade_sites(&map->pickups, config.rules,
-        grenade_sites, HC_MATCH_GRENADE_SITES, &config.grenade_site_count);
+    if (status == HC_OK) status = hc_match_prepare_grenade_sites_for_variant(&map->pickups, config.rules,
+        config.variant, grenade_sites, HC_MATCH_GRENADE_SITES, &config.grenade_site_count);
     if (status == HC_OK) {
-        HcStatus ws = hc_match_prepare_weapon_sites(&map->pickups, config.rules,
-            weapon_sites, HC_MATCH_WEAPON_SITES, &config.weapon_site_count);
+        HcStatus ws = hc_match_prepare_weapon_sites_for_variant(&map->pickups, config.rules,
+            config.variant, weapon_sites, HC_MATCH_WEAPON_SITES, &config.weapon_site_count);
         if (ws == HC_MISSING_SOURCE) {
             config.weapon_site_count = 0;
         } else if (ws != HC_OK) {

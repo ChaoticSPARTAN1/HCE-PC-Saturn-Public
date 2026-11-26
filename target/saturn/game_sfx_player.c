@@ -1435,7 +1435,7 @@ void hc_saturn_grenade_audio_stop(HcSaturnGrenadeAudio *audio) {
 enum {
     FEEDBACK_SHIELD_SLOTS = 5,
     FEEDBACK_POWERUP_SLOTS = 3,
-    FEEDBACK_LOOP_CHANNEL = 13,
+    FEEDBACK_LOOP_CHANNEL = HC_SATURN_FEEDBACK_LOOP_CHANNEL,
     FEEDBACK_LOOP_NONE = 0,
     FEEDBACK_LOOP_LOW = 1,
     FEEDBACK_LOOP_DEPLETED = 2,
@@ -1752,8 +1752,9 @@ static bool play_feedback_oneshot(const HcSaturnFeedbackAudio *audio, unsigned s
         spatial_attenuate(position, sound.volume, &sound.volume, &sound.pan);
         if (!sound.volume) return false;
     }
-    /* Pick first idle channel without ever disturbing announcer (8) or shield loop (13). */
-    static const unsigned char candidates[] = { 11u, 10u, 9u, 12u, 7u, 6u };
+    /* Pick first idle channel without ever disturbing weapons/charge (0..6), vehicle (7),
+       announcer (8), or shield/respawn loop (13). */
+    static const unsigned char candidates[] = { 11u, 10u, 9u, 12u };
     for (unsigned i = 0u; i < sizeof(candidates); ++i) {
         const unsigned char ch = candidates[i];
         if (!jo_audio_is_channel_playing(ch)) {
@@ -1777,12 +1778,16 @@ HcStatus hc_saturn_feedback_audio_update(HcSaturnFeedbackAudio *audio, const HcM
     const unsigned humans = match->config.roster.humans <= HC_HUMANS ? match->config.roster.humans : HC_HUMANS;
 
     /* 1. Process discrete match events (powerups, shield hit, flesh blood splatter). */
+    bool respawn_triggered = false;
     if (events && events->items && events->count <= events->capacity) {
         bool hit_played = false;
         bool blood_played = false;
         for (size_t i = 0u; i < events->count; ++i) {
             const HcMatchEvent *ev = &events->items[i];
-            if (ev->kind == HC_MATCH_POWERUP_PICKUP) {
+            if (ev->kind == HC_MATCH_SPAWNED && ev->actor < humans &&
+                match->actors[ev->actor].kind == HC_HUMAN) {
+                respawn_triggered = true;
+            } else if (ev->kind == HC_MATCH_POWERUP_PICKUP) {
                 unsigned slot = HC_SATURN_FEEDBACK_CLIPS;
                 if (ev->pickup_kind == HC_PICKUP_HEALTH) slot = HC_FEEDBACK_PICKUP_HEALTH;
                 else if (ev->pickup_kind == HC_PICKUP_OVERSHIELD) slot = HC_FEEDBACK_PICKUP_OVERSHIELD;
@@ -1816,20 +1821,30 @@ HcStatus hc_saturn_feedback_audio_update(HcSaturnFeedbackAudio *audio, const HcM
     const int32_t max_shields = match->config.rules->biped.shields;
     if (max_shields <= 0) return HC_OK;
 
+    const unsigned tick_hz = match->config.rules->tick_hz ? match->config.rules->tick_hz : 30u;
     uint8_t desired = FEEDBACK_LOOP_NONE;
     bool start_recharge = false;
+    bool any_alive = false;
+    bool any_damaged_wait = false;
     for (unsigned eye = 0u; eye < humans; ++eye) {
         const HcMatchActor *a = &match->actors[eye];
         if (a->kind != HC_HUMAN || !a->alive) {
+            if (a->kind == HC_HUMAN && !a->alive && a->respawn_at > match->tick) {
+                const uint32_t rem = a->respawn_at - match->tick;
+                if (rem <= 3u * tick_hz && (rem % tick_hz) == 0u)
+                    respawn_triggered = true;
+            }
             audio->prev_alive[eye] = 0u;
             audio->prev_shields[eye] = 0;
             continue;
         }
+        any_alive = true;
+        if (a->shield_wait > 0u) any_damaged_wait = true;
         const bool was_alive = audio->prev_alive[eye] != 0u;
         const int32_t prev = was_alive ? audio->prev_shields[eye] : a->shields;
-        const bool recharging = was_alive && a->shields > prev && a->shields < max_shields;
-        const bool started_recharge = was_alive && prev < (max_shields / 4) && a->shields > prev;
-        if (started_recharge) start_recharge = true;
+        const bool recharging = was_alive && prev < max_shields && a->shields > prev &&
+                                a->shields <= max_shields && a->shield_wait == 0u;
+        if (recharging) start_recharge = true;
 
         if (a->shields <= 0) {
             desired = FEEDBACK_LOOP_DEPLETED;
@@ -1840,6 +1855,16 @@ HcStatus hc_saturn_feedback_audio_update(HcSaturnFeedbackAudio *audio, const HcM
         }
         audio->prev_alive[eye] = 1u;
         audio->prev_shields[eye] = a->shields;
+    }
+
+    /* If RESPAWN_CHANNEL (Ch 13) just preempted this channel, yield without cutting it off. */
+    if (respawn_triggered) {
+        audio->loop_mode = FEEDBACK_LOOP_NONE;
+        return HC_OK;
+    }
+    if ((audio->loop_mode == FEEDBACK_LOOP_DEPLETED || audio->loop_mode == FEEDBACK_LOOP_LOW) &&
+        !jo_audio_is_channel_playing(FEEDBACK_LOOP_CHANNEL)) {
+        audio->loop_mode = FEEDBACK_LOOP_NONE;
     }
 
     if (desired == FEEDBACK_LOOP_DEPLETED) {
@@ -1876,9 +1901,16 @@ HcStatus hc_saturn_feedback_audio_update(HcSaturnFeedbackAudio *audio, const HcM
             audio->loop_mode = FEEDBACK_LOOP_RECHARGE;
         }
     } else {
-        if (audio->loop_mode != FEEDBACK_LOOP_NONE) {
+        if (audio->loop_mode == FEEDBACK_LOOP_LOW || audio->loop_mode == FEEDBACK_LOOP_DEPLETED) {
             jo_audio_stop_channel(FEEDBACK_LOOP_CHANNEL);
             audio->loop_mode = FEEDBACK_LOOP_NONE;
+        } else if (audio->loop_mode == FEEDBACK_LOOP_RECHARGE) {
+            if (!any_alive || any_damaged_wait) {
+                jo_audio_stop_channel(FEEDBACK_LOOP_CHANNEL);
+                audio->loop_mode = FEEDBACK_LOOP_NONE;
+            } else if (!jo_audio_is_channel_playing(FEEDBACK_LOOP_CHANNEL)) {
+                audio->loop_mode = FEEDBACK_LOOP_NONE;
+            }
         }
     }
     return HC_OK;

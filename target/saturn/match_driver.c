@@ -104,9 +104,6 @@ HcStatus hc_saturn_match_driver_observe(HcSaturnMatchDriver *driver, const HcCap
         row[6] = car->motion.speed;
     }
 #endif
-#if defined(JO_COMPILE_WITH_AUDIO_SUPPORT) && defined(HC_SATURN_MATCH_VOICE)
-    hc_saturn_match_voice_service(driver->game.voice_audio);
-#endif
     for (size_t i = 0; i < menu.count; ++i) {
         const HcGameMenuEvent *event = &menu.events[i];
         if (event->result.command == HC_SESSION_LEAVE)

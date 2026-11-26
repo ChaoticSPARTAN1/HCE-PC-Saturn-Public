@@ -14,6 +14,7 @@ typedef struct {
     HcCollisionWireView collision;
     HcCollisionMaterials contact_materials;
     HcVisibilityView visibility;
+    HcMapPortals portals;
     HcMapTable materials, ladders, source_spawns;
     HcMapPickupTable pickups;
     const HcMatchSpawn *spawns;

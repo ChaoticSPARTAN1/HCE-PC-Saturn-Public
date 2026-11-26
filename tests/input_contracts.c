@@ -91,12 +91,18 @@ static void test_analog(void) {
         assert((int64_t)f.result.look_x*f.result.look_x+(int64_t)f.result.look_y*f.result.look_y<=
             (int64_t)HC_AXIS_ONE*HC_AXIS_ONE);
         if(preset==HC_PRESET_3D_PRECISION) {
-            assert(send(&f,HC_BUTTON_UP|HC_BUTTON_RIGHT)==HC_OK); consume(&f);
+            assert(send(&f,HC_BUTTON_Y|HC_BUTTON_Z)==HC_OK); consume(&f);
             assert(f.result.move_x>0 && f.result.move_y>0 && f.result.look_x>0 && f.result.look_y>0);
-            assert(!(f.result.held & (BIT(HC_RELOAD)|BIT(HC_USE)|BIT(HC_ZOOM))));
-            assert(send(&f,HC_BUTTON_DOWN|HC_BUTTON_LEFT)==HC_OK); consume(&f);
+            assert(send(&f,HC_BUTTON_B|HC_BUTTON_X)==HC_OK); consume(&f);
             assert(f.result.move_x<0 && f.result.move_y<0 && f.result.look_x>0 && f.result.look_y>0);
-            assert(!(f.result.held & (BIT(HC_SWITCH_WEAPON)|BIT(HC_SWITCH_GRENADE))));
+        }
+        if(preset!=HC_PRESET_DIGITAL_CLASSIC) {
+            assert(send(&f,HC_BUTTON_UP|HC_BUTTON_RIGHT)==HC_OK); consume(&f);
+            assert((f.result.held & (BIT(HC_RELOAD)|BIT(HC_ZOOM)))==(BIT(HC_RELOAD)|BIT(HC_ZOOM)));
+            assert(send(&f,HC_BUTTON_DOWN|HC_BUTTON_LEFT)==HC_OK); consume(&f);
+            assert((f.result.held & (BIT(HC_SWITCH_WEAPON)|BIT(HC_SWITCH_GRENADE)))==
+                   (BIT(HC_SWITCH_WEAPON)|BIT(HC_SWITCH_GRENADE)));
+            if(preset==HC_PRESET_3D_PRECISION) assert(!f.result.move_x && !f.result.move_y);
         }
         f.sample.stick_x=f.sample.stick_y=128;
         assert(send(&f,0)==HC_OK); consume(&f);
@@ -105,10 +111,12 @@ static void test_analog(void) {
         f.sample.trigger_r=90; assert(send(&f,0)==HC_OK); consume(&f); assert((f.result.held & BIT(HC_FIRE)) && !(f.result.pressed & BIT(HC_FIRE)));
         f.sample.trigger_r=80; assert(send(&f,HC_BUTTON_R)==HC_OK); consume(&f); assert(f.result.released & BIT(HC_FIRE));
         if(preset!=HC_PRESET_DIGITAL_CLASSIC) {
-            const uint32_t reload = preset==HC_PRESET_3D_MOVE ? HC_BUTTON_UP : HC_BUTTON_START|HC_BUTTON_A;
-            assert(send(&f,reload)==HC_OK); consume(&f); assert(f.result.pressed & BIT(HC_RELOAD));
+            assert(send(&f,HC_BUTTON_UP)==HC_OK); consume(&f); assert(f.result.pressed & BIT(HC_RELOAD));
             assert(send(&f,0)==HC_OK); f.request.use_intent=HC_INTENT_USE;
-            assert(send(&f,reload)==HC_OK); consume(&f); assert((f.result.pressed & BIT(HC_USE)) && !(f.result.held & BIT(HC_RELOAD)));
+            assert(send(&f,HC_BUTTON_UP)==HC_OK); consume(&f); assert((f.result.pressed & BIT(HC_USE)) && !(f.result.held & BIT(HC_RELOAD)));
+            assert(send(&f,0)==HC_OK);
+            assert(send(&f,HC_BUTTON_START|HC_BUTTON_A)==HC_OK); consume(&f); assert(f.result.pressed & BIT(HC_USE));
+            assert(send(&f,0)==HC_OK); f.request.use_intent=HC_INTENT_RELOAD;
         }
     }
     {
@@ -506,7 +514,7 @@ static void test_radial_wheel(void) {
             consume(&f);
             assert(send(&f, HC_BUTTON_UP) == HC_OK);
             consume(&f);
-            if (preset == HC_PRESET_3D_MOVE) assert(f.result.pressed == BIT(HC_RELOAD));
+            if (preset != HC_PRESET_DIGITAL_CLASSIC) assert(f.result.pressed == BIT(HC_RELOAD));
             else assert(f.result.move_y == HC_AXIS_ONE);
         }
     }

@@ -1,7 +1,9 @@
 #include "hc/visibility.h"
+#include "hc/map_bank.h"
 #include <assert.h>
 #include <string.h>
 static void put(uint8_t *p,uint32_t n) { p[0]=(uint8_t)(n>>24); p[1]=(uint8_t)(n>>16); p[2]=(uint8_t)(n>>8); p[3]=(uint8_t)n; }
+static void put16(uint8_t *p,uint16_t n) { p[0]=(uint8_t)(n>>8); p[1]=(uint8_t)n; }
 static void fixture(uint8_t *p) {
     const uint32_t header[]={1,7,3,6,4,1,6,64,80,96,128,164,160,1};
     const uint32_t members[]={0,2,1,2,3,4};
@@ -79,5 +81,64 @@ int main(void) {
     assert(hc_visibility_open(copy,146,&limits,scratch,1,&view)==HC_INTEGRITY);
     copy[145]=5; copy[83]=3;
     assert(hc_visibility_open(copy,146,&limits,scratch,1,&view)==HC_INTEGRITY);
+
+    /* Explicit cluster-bitset surface mask (HCV1 and HCV2). */
+    assert(hc_visibility_open(bytes,sizeof(bytes),&limits,scratch,1,&view)==HC_OK);
+    {
+        uint8_t cbits = 0x00u; /* empty cluster set -> only unowned surface 5 */
+        assert(hc_visibility_clusters_mask(&view,&cbits,1,scratch,1)==HC_OK && scratch[0]==0x20u);
+        cbits = 0x01u; /* cluster 0 -> surfaces 0,2 + always 5 = 0x25 */
+        assert(hc_visibility_clusters_mask(&view,&cbits,1,scratch,1)==HC_OK && scratch[0]==0x25u);
+        cbits = 0x05u; /* clusters 0,2 -> surfaces 0,2,3,4 + always 5 = 0x3d */
+        assert(hc_visibility_clusters_mask(&view,&cbits,1,scratch,1)==HC_OK && scratch[0]==0x3du);
+        assert(hc_visibility_clusters_mask(&view,&cbits,0,scratch,1)==HC_CAPACITY);
+        assert(hc_visibility_clusters_mask(&view,&cbits,1,scratch,0)==HC_CAPACITY);
+        assert(hc_visibility_clusters_mask(&view,scratch,1,scratch,1)==HC_INVALID_ARGUMENT);
+    }
+    copy[83]=255;
+    assert(hc_visibility_open(copy,146,&limits,scratch,1,&view)==HC_OK);
+    {
+        uint8_t cbits = 0x02u; /* cluster 1 -> surfaces 1,2 + always 5 = 0x26 */
+        assert(hc_visibility_clusters_mask(&view,&cbits,1,scratch,1)==HC_OK && scratch[0]==0x26u);
+    }
+
+    /* HCPT v1 cluster portals validation contract. */
+    {
+        /* 2 clusters, 1 portal, 2 portal_indices, 3 vertices = 28 + 8 + 8 + 4 + 18 = 66 bytes */
+        uint8_t pbuf[66];
+        HcMapEntry pentry = {HC_MAP_PORTALS, 0, 0, 1, 2048, sizeof(pbuf), 0, {0}};
+        HcMapPortals portals = {0};
+        memset(pbuf, 0, sizeof(pbuf));
+        memcpy(pbuf, "HCPT", 4);
+        put(pbuf + 4, 1);   /* version */
+        put(pbuf + 8, 0);   /* bsp */
+        put(pbuf + 12, 2);  /* cluster_count */
+        put(pbuf + 16, 1);  /* portal_count */
+        put(pbuf + 20, 3);  /* vertex_count */
+        put(pbuf + 24, 2);  /* portal_indices_count */
+        /* clusters at 28: c0={0,1}, c1={1,1} */
+        put16(pbuf + 28, 0); put16(pbuf + 30, 1);
+        put16(pbuf + 32, 1); put16(pbuf + 34, 1);
+        /* portals at 36: p0={front=0, back=1, first_vert=0, vert_count=3} */
+        put16(pbuf + 36, 0); put16(pbuf + 38, 1); put16(pbuf + 40, 0); put16(pbuf + 42, 3);
+        /* indices at 44: [0, 0] */
+        put16(pbuf + 44, 0); put16(pbuf + 46, 0);
+        /* vertices at 48: 3 * (int16 x,y,z) */
+        put16(pbuf + 48, 0); put16(pbuf + 50, 0); put16(pbuf + 52, 16);
+        put16(pbuf + 54, 32); put16(pbuf + 56, 0); put16(pbuf + 58, 16);
+        put16(pbuf + 60, 16); put16(pbuf + 62, 32); put16(pbuf + 64, 16);
+        pentry.crc32 = hc_map_crc32(pbuf, sizeof(pbuf));
+        assert(hc_map_portals_open(&pentry, pbuf, sizeof(pbuf), &portals) == HC_OK);
+        assert(portals.cluster_count == 2 && portals.portal_count == 1 &&
+               portals.vertex_count == 3 && portals.portal_indices_count == 2);
+        /* Bad portal endpoint must fail closed. */
+        put16(pbuf + 38, 2);
+        pentry.crc32 = hc_map_crc32(pbuf, sizeof(pbuf));
+        assert(hc_map_portals_open(&pentry, pbuf, sizeof(pbuf), &portals) == HC_INTEGRITY);
+        /* Non-incident cluster portal index must fail closed. */
+        put16(pbuf + 38, 65535);
+        pentry.crc32 = hc_map_crc32(pbuf, sizeof(pbuf));
+        assert(hc_map_portals_open(&pentry, pbuf, sizeof(pbuf), &portals) == HC_INTEGRITY);
+    }
     return 0;
 }

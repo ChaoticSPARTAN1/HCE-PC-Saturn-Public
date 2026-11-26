@@ -196,6 +196,7 @@ typedef struct {
     uint32_t respawn_period;
     uint16_t source_index;
     uint8_t kind, weapon;
+    uint8_t alt_kind, alt_weapon, alt_weight_q8, has_alt;
 } HcMatchWeaponSite;
 
 typedef struct {
@@ -360,6 +361,7 @@ typedef struct HcMatch {
     HcMatchFlag flags[HC_CTF_TEAMS];
     uint16_t team_score[HC_CTF_TEAMS];
     uint32_t tick, random;
+    uint8_t weapon_site_alt[(HC_MATCH_WEAPON_SITES + 7) / 8];
     uint8_t teleport_notice_wait;
     uint8_t phase, end_reason, winner, winning_team;
 #ifdef HC_MATCH_WARTHOGS
@@ -372,9 +374,15 @@ typedef struct HcMatch {
    the caller discards the destination on any failure. */
 HcStatus hc_match_prepare_grenade_sites(const HcMapPickupTable *, const HcMatchRules *,
     HcMatchGrenadeSite *, size_t capacity, size_t *count);
+HcStatus hc_match_prepare_grenade_sites_for_variant(const HcMapPickupTable *, const HcMatchRules *,
+    HcMatchVariant variant, HcMatchGrenadeSite *, size_t capacity, size_t *count);
 /* Resolve authored weapon and powerup pickup sites from map pickup tables. */
 HcStatus hc_match_prepare_weapon_sites(const HcMapPickupTable *, const HcMatchRules *,
     HcMatchWeaponSite *, size_t capacity, size_t *count);
+HcStatus hc_match_prepare_weapon_sites_for_variant(const HcMapPickupTable *, const HcMatchRules *,
+    HcMatchVariant variant, HcMatchWeaponSite *, size_t capacity, size_t *count);
+/* Query the active permutation (primary or alternate) at a weapon/powerup site. */
+void hc_match_weapon_site_current(const HcMatch *match, size_t index, uint8_t *kind, uint8_t *weapon);
 HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config);
 HcStatus hc_match_tick(HcMatch *match, const HcActions actions[HC_ACTORS], HcMatchEvents *events);
 HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatchEvents *events);

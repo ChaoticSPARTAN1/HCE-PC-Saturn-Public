@@ -495,7 +495,7 @@ static void draw_keyboard(const HcSaturnMenuAssets *assets, MenuSurface surface,
 static void draw_button_guide(const HcSaturnMenuAssets *assets, MenuSurface surface, const HcMenuState *menu) {
     static const char *const axes[] = {
         "STICK: MOVE    Y/B/X/Z: AIM",
-        "STICK: AIM    D-PAD: MOVE",
+        "STICK: AIM    Y/B/X/Z: MOVE",
         "D-PAD: MOVE    Y/B/X/Z: AIM"
     };
     unsigned preset = menu->profiles[menu->player].controls.preset;
@@ -508,9 +508,8 @@ static void draw_button_guide(const HcSaturnMenuAssets *assets, MenuSurface surf
     centered(assets, surface, 99, "START+A: RELOAD/USE    START+C: WEAPON", blue);
     centered(assets, surface, 114, "START+X: GRENADE TYPE    START+Y: ZOOM", blue);
     centered(assets, surface, 129, "START+Z: CROUCH  START+B: LIGHT  START+L: SCORE", blue);
-    if (preset == HC_PRESET_3D_PRECISION)
-        centered(assets, surface, 144, "Y/B/X/Z: ALTERNATE MOVE", blue);
     if (preset != HC_PRESET_DIGITAL_CLASSIC) {
+        centered(assets, surface, 144, "D-PAD: UP USE/RLD  DN WEP  L GREN  R ZOOM", gold);
         centered(assets, surface, 164, "3D PAD O MODE: ANALOG STICK", white);
         centered(assets, surface, 179, "STANDARD PAD OR + MODE: DIGITAL CLASSIC", muted);
         if (!menu->profiles[menu->player].controls.calibrated)

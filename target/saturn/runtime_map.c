@@ -1,6 +1,10 @@
 #include "runtime_map.h"
 #include <string.h>
 
+#ifdef __sh__
+#pragma GCC optimize("Os")
+#endif
+
 static void *reserve(HcBuffer *arena, size_t bytes) {
     size_t start;
 
@@ -112,6 +116,16 @@ static HcStatus read_world_tables(HcSaturnRuntimeMap *map, const HcSaturnDiscStr
     if (status != HC_OK) return status;
     if (map->visibility.bsp != 0 || map->visibility.leaves != map->collision.leaf_count ||
         map->visibility.surfaces != map->bank.triangles) return HC_INTEGRITY;
+
+    status = read_section(map, service, arena, HC_MAP_PORTALS, 0, &entry, &data);
+    if (status == HC_OK) {
+        status = hc_map_portals_open(&entry, data, entry.bytes, &map->portals);
+        if (status == HC_OK && (map->portals.bsp != 0 || map->portals.cluster_count != map->visibility.clusters))
+            status = HC_INTEGRITY;
+    } else if (status == HC_MISSING_SOURCE) {
+        status = HC_OK;
+    }
+    if (status != HC_OK) return status;
 
     status = read_section(map, service, arena, HC_MAP_MATERIALS, 0, &entry, &data);
     if (status != HC_OK) return status;
