@@ -1018,12 +1018,13 @@ __attribute__((optimize("Os"), noinline))
 HcStatus hc_collision_recover(const HcCollisionWireView *view, HcCollisionPoint origin,
     HcSweepBody body, int32_t distance, HcSweepScratch *scratch, HcCollisionPoint *out) {
     static const int32_t unit[3] = {HC_SWEEP_ONE, 46340, 37837};
-    /* Cardinals first (+Z, +-X, +-Y), then horizontal corners, then lifted diagonals. */
-    static const int8_t dirs[17][3] = {
+    /* Cardinals first (+Z, +-X, +-Y), then horizontal corners, lifted diagonals, and -Z overhang drop. */
+    static const int8_t dirs[18][3] = {
         {0, 0, 1}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0},
         {1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0},
         {1, 0, 1}, {-1, 0, 1}, {0, 1, 1}, {0, -1, 1},
-        {1, 1, 1}, {-1, 1, 1}, {1, -1, 1}, {-1, -1, 1}
+        {1, 1, 1}, {-1, 1, 1}, {1, -1, 1}, {-1, -1, 1},
+        {0, 0, -1}
     };
     const int fast_micro = distance <= 64;
     uint64_t best_distance = UINT64_MAX;
@@ -1040,7 +1041,7 @@ HcStatus hc_collision_recover(const HcCollisionWireView *view, HcCollisionPoint 
     status = hc_collision_sweep(view, origin, origin, (HcSweepBody){0, 0}, scratch, &hit);
     if (status != HC_OK || hit.hit) return status == HC_OK ? HC_NOT_READY : status;
 
-    for (unsigned d = 0; d < 17u; ++d) {
+    for (unsigned d = 0; d < 18u; ++d) {
         const int x = dirs[d][0], y = dirs[d][1], z = dirs[d][2];
         const unsigned axes = (unsigned)((x != 0) + (y != 0) + (z != 0));
         HcCollisionPoint candidate, near;

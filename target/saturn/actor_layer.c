@@ -844,7 +844,7 @@ static __attribute__((optimize("Os"))) HcStatus stage_opp_muzzle(
 
     const uint16_t fkey = (angle_idx == 4u)
         ? (actor_key < JO_VDP1_MAX_KEY ? (uint16_t)(actor_key + 1u) : actor_key)
-        : (actor_key > 0u ? (uint16_t)(actor_key - 1u) : 0u);
+        : (actor_key > 2u ? (uint16_t)(actor_key - 1u) : 2u);
     const uint16_t ctrl = (uint16_t)(JO_VDP1_CMD_SCALED_SPRITE |
                                      ((m->variant & 1u) ? JO_VDP1_H_FLIP : 0u));
     const jo_vdp1_command cmd = {
@@ -1276,6 +1276,10 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
     const jo_vdp1_window *window = &__jo_vdp1_windows[viewer];
     const int32_t height = match->config.rules->biped.height[0];
     const int32_t base_shields = match->config.rules->biped.shields;
+    const int32_t biped_radius = match->config.rules->biped.radius;
+    const int radius_jo = biped_radius > 0 ? (int)((biped_radius * 16 + 32768) >> 16) : 0;
+    int min_key = (int)(__jo_vdp1_near_z >> 16) + __jo_vdp1_depth_bias;
+    if (min_key < 2) min_key = 2;
     const HcCollisionPoint viewer_pos = match->actors[viewer].position;
     const uint16_t ref_h = layer->ref_height ? layer->ref_height : layer->height;
     const bool can_los = match->config.collision != NULL &&
@@ -1498,8 +1502,14 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
                     ? JO_VDP1_COLOR_CALC_HALF_TRANSPARENT : JO_VDP1_MESH;
         }
 
-        int key_raw = (int)depth + __jo_vdp1_depth_bias;
-        const uint16_t key = key_raw < 0 ? 0u : key_raw > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key_raw;
+        /* Depth-sort at the closer of feet vs head along view-Z minus physical capsule radius,
+           so downward pitch or oblique walls never occlude an exposed upper torso while
+           keeping genuinely occluded actors behind walls and behind 1P viewmodel/muzzle. */
+        const int32_t head_dz_jo = (int32_t)(((int64_t)(-matrix[5]) * (int64_t)(body_height * 16)) >> 32);
+        const int closer_depth = (head_dz_jo < 0) ? ((int)depth + (int)head_dz_jo) : (int)depth;
+        int key_raw = closer_depth - radius_jo + __jo_vdp1_depth_bias;
+        if (key_raw < min_key) key_raw = min_key;
+        const uint16_t key = key_raw > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key_raw;
         const uint16_t ctrl = (uint16_t)(JO_VDP1_CMD_SCALED_SPRITE | (h_flip ? JO_VDP1_H_FLIP : 0u));
 
         /* Dynamic Fresnel CLUT selection + 2-slice VDP1 bottom-to-top recharge wipe (v4). */

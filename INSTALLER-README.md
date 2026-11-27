@@ -6,7 +6,7 @@
 >
 > **Disclaimer:** This project is **not affiliated with, endorsed by, sponsored by, or supported by** SEGA Corporation, Microsoft Corporation, 343 Industries / Halo Studios, Bungie, or Gearbox Software. **Zero retail game IP, maps, textures, audio, BIOS files, or proprietary Sega SDK/firmware binaries are shipped in this repository.** Users must supply their own legally obtained backups to generate playable files locally. See [NOTICES.md](NOTICES.md).
 
-## Controller Layouts (RC v20)
+## Controller Layouts (RC v21)
 
 Both the **Saturn 3D Control Pad (`MK-80117`)** and **Standard 6-Button Control Pad (`MK-80116`)** are supported in Port 1 or Port 2 in any pairing, with per-player control presets in `OPTIONS` (regenerate via `python tools/render_controller_diagrams.py` whenever bindings change):
 

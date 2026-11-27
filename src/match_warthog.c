@@ -32,6 +32,24 @@ static HcStatus trace(const HcMatch *match, HcCollisionPoint from, HcCollisionPo
     return hc_collision_sweep(match->config.collision,from,to,body,match->config.collision_scratch,hit);
 }
 
+static int vehicle_floor_at(const HcMatch *match, HcCollisionPoint pos, int32_t *out_z)
+{
+    const int64_t top_raw = (int64_t)pos.z + HC_SWEEP_ONE / 2;
+    const int64_t bot_raw = (int64_t)pos.z - (int64_t)8 * HC_SWEEP_ONE;
+    if (top_raw > INT32_MAX || bot_raw < INT32_MIN) return 0;
+    const int32_t top_z = (int32_t)top_raw;
+    const int32_t bot_z = (int32_t)bot_raw;
+    HcSweepHit hit;
+    if (trace(match, (HcCollisionPoint){pos.x, pos.y, top_z},
+              (HcCollisionPoint){pos.x, pos.y, bot_z}, (HcSweepBody){0, 0}, &hit) != HC_OK || !hit.hit)
+        return 0;
+    if (out_z) {
+        const uint64_t span = (uint64_t)((int64_t)top_z - (int64_t)bot_z);
+        *out_z = top_z - (int32_t)((span * hit.fraction) >> 16);
+    }
+    return 1;
+}
+
 static HcCollisionPoint before_contact(HcCollisionPoint from, HcCollisionPoint to, uint32_t fraction)
 {
     if (fraction) --fraction;
@@ -314,6 +332,8 @@ static HC_MW_COLD HcStatus dismount_seat(HcMatch *match, HcMatchWarthog *car, Hc
         if (status != HC_OK) return status;
         if (!hit.hit || !hit.fraction || !hit.normal_valid || hit.normal[2] < biped->slope_normal) continue;
         HcCollisionPoint landing = before_contact(from,down,hit.fraction);
+        if (match->config.has_min_walkable_z && landing.z < match->config.min_walkable_z)
+            continue;
         status = trace(match,landing,landing,body,&hit);
         if (status != HC_OK) return status;
         if (hit.hit) continue;
@@ -676,6 +696,28 @@ HcStatus hc_match_vehicle_step(HcMatch *match, unsigned slot, const HcActions *a
             status = hc_vehicle_move(&car->motion, &car->source->chassis, &ctrl,
                 match->config.rules->tick_hz, match->config.collision, match->config.collision_scratch);
             if (status != HC_OK) return status;
+            if (vclass != HC_VCLASS_BANSHEE && vclass != HC_VCLASS_TURRET &&
+                match->config.has_min_walkable_z &&
+                car->motion.position.z < match->config.min_walkable_z + 2 * HC_SWEEP_ONE &&
+                (car->motion.position.x != prior.position.x || car->motion.position.y != prior.position.y)) {
+                const int32_t min_z = match->config.min_walkable_z;
+                int32_t new_gz = 0, prior_gz = 0;
+                const int has_new = vehicle_floor_at(match, car->motion.position, &new_gz);
+                if (!has_new || new_gz < min_z) {
+                    const int has_prior = vehicle_floor_at(match, prior.position, &prior_gz);
+                    const int moving_deeper = (!has_new && has_prior) ||
+                        (has_new && (has_prior ? (new_gz < prior_gz)
+                                               : (car->motion.position.z < prior.position.z)));
+                    if (moving_deeper) {
+                        /* Preserve driver steering yaw so vehicles can turn back toward shore cleanly. */
+                        const uint16_t steered_yaw = car->motion.yaw;
+                        car->motion = prior;
+                        car->motion.yaw = steered_yaw;
+                        car->motion.speed = 0;
+                        car->motion.strafe_vel = 0;
+                    }
+                }
+            }
             if ((car->motion.position.x != prior.position.x || car->motion.position.y != prior.position.y ||
                  car->motion.position.z != prior.position.z || car->motion.yaw != prior.yaw) &&
                 vehicles_overlap(match, car_index)) {

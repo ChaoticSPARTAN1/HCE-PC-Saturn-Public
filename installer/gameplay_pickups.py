@@ -643,7 +643,8 @@ def _render_frame_rgb555(opaque_tris, translucent_tris, bounds, *, slot, yaw_deg
     fit_w = max(1, min(avail_w, int(round(src_w * scale))))
     fit_h = max(1, min(avail_h, int(round(src_h * scale))))
     off_x = (dst_w - fit_w) // 2
-    off_y = (dst_h - fit_h) // 2
+    # Bottom-align inside the frame with pad safety margin to eliminate bottom transparent lift.
+    off_y = dst_h - pad - fit_h
 
     out = [0] * (dst_w * dst_h)
     opaque_count = 0
@@ -682,30 +683,62 @@ def _render_frame_rgb555(opaque_tris, translucent_tris, bounds, *, slot, yaw_deg
     return out
 
 
-def _world_extent_for_slot(slot, dst_w, dst_h, bounds):
-    """Derive proportional Q16.16 display dimensions from owned mod2 bounds with readable floor."""
+def _measure_opaque_bounds(decoded_frames, dst_w, dst_h, frames):
+    """Measure exact (min_x, max_x, min_y, max_y) of opaque pixels across all frames of a slot."""
+    min_x, max_x = dst_w, -1
+    min_y, max_y = dst_h, -1
+    frame_len = dst_w * dst_h
+    for f in range(frames):
+        base = f * frame_len
+        for py in range(dst_h):
+            row_off = base + py * dst_w
+            for px in range(dst_w):
+                if decoded_frames[row_off + px] & 0x8000:
+                    if px < min_x:
+                        min_x = px
+                    if px > max_x:
+                        max_x = px
+                    if py < min_y:
+                        min_y = py
+                    if py > max_y:
+                        max_y = py
+    if max_x < min_x or max_y < min_y:
+        raise SourceError("INTEGRITY", "Cooked pickup slot has zero opaque pixels")
+    return min_x, max_x, min_y, max_y
+
+
+def _world_extent_for_slot(slot, dst_w, dst_h, bounds, opaque_bounds=None):
+    """Derive retail-proportional Q16.16 display dimensions and exact pixel-grounded anchors."""
     (x0, x1), (y0, y1), (z0, z1) = bounds
     span = max(x1 - x0, y1 - y0, z1 - z0)
     if slot in (10, 11):
-        # Grenades: readable floor >= 0.18 wu
-        world_w = max(0.18, min(0.24, 0.11 + span * 1.45))
+        # Grenades: readable on 320x224 without oversizing (~0.18-0.20 wu)
+        world_w = max(0.18, min(0.22, 0.14 + span * 0.80))
     elif slot == 12:
-        # Health Pack
-        world_w = max(0.32, min(0.40, span * 1.60))
+        # Health Pack: ~0.24 wu (retail 0.200 wu)
+        world_w = max(0.22, min(0.28, span * 1.20))
     elif slot in (13, 14):
-        # Overshield & Active Camo powerups
-        world_w = max(0.38, min(0.48, span * 1.50))
+        # Overshield (~0.28 wu, retail 0.238) & Active Camo (~0.33 wu, retail 0.308)
+        world_w = max(0.26, min(0.35, 0.11 + span * 0.72))
     elif dst_w == 24:
         # Compact weapons (Pistol, Needler, Plasma Pistol)
-        world_w = max(0.30, min(0.40, 0.26 + span * 0.42))
+        world_w = max(0.24, min(0.32, 0.20 + span * 0.45))
     else:
-        # Long weapons (AR, Sniper, Rocket, Plasma Rifle, Shotgun, Fuel Rod, Flamethrower)
-        world_w = max(0.40, min(0.56, 0.32 + span * 0.42))
+        # Long weapons (AR, Sniper, Rocket, Plasma Rifle, Shotgun ~0.42 wu, Fuel Rod, Flamethrower)
+        world_w = max(0.34, min(0.54, 0.25 + span * 0.44))
     world_h = world_w * (dst_h / float(dst_w))
     w_q16 = fixed(world_w)
     h_q16 = fixed(world_h)
-    # Bottom-center anchor so sprites stand cleanly on/above floors.
-    return w_q16, h_q16, w_q16 // 2, h_q16
+    if opaque_bounds is not None:
+        px_min_x, px_max_x, _px_min_y, px_max_y = opaque_bounds
+        ax_q16 = int(round(world_w * (((px_min_x + px_max_x + 1.0) * 0.5) / float(dst_w)) * 65536.0))
+        ay_q16 = int(round(world_h * ((px_max_y + 1.0) / float(dst_h)) * 65536.0))
+        ax_q16 = max(0, min(w_q16, ax_q16))
+        ay_q16 = max(0, min(h_q16, ay_q16))
+    else:
+        ax_q16 = w_q16 // 2
+        ay_q16 = h_q16
+    return w_q16, h_q16, ax_q16, ay_q16
 
 
 def encode_pickup_bank(editions_slots):
@@ -1020,7 +1053,10 @@ def _cook_edition_slots(reader, definitions, *, edition, resources, palette, che
             raise SourceError("INTEGRITY", f"Pickup slot {slot} CLUT4 round-trip verification failed")
         clut = packed[:PICKUPS_CLUT_BYTES]
         pixels = packed[PICKUPS_CLUT_BYTES:]
-        w_q16, h_q16, ax_q16, ay_q16 = _world_extent_for_slot(slot, dst_w, dst_h, bounds)
+        opaque_bounds = _measure_opaque_bounds(decoded, dst_w, dst_h, frames)
+        w_q16, h_q16, ax_q16, ay_q16 = _world_extent_for_slot(
+            slot, dst_w, dst_h, bounds, opaque_bounds=opaque_bounds
+        )
 
         slot_items.append(
             PickupSlotData(
@@ -1053,6 +1089,7 @@ def _cook_edition_slots(reader, definitions, *, edition, resources, palette, che
                 "frames": frames,
                 "flags": base_flags | PICKUP_FLAG_PRESENT,
                 "model_bounds": [[round(a, 5), round(b, 5)] for a, b in bounds],
+                "opaque_bounds_px": list(opaque_bounds),
                 "world_extent_q16": [w_q16, h_q16, ax_q16, ay_q16],
                 "clut_sha256": _sha(clut),
                 "pixels_sha256": _sha(pixels),

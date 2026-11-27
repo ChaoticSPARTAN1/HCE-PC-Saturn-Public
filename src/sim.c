@@ -654,7 +654,8 @@ HC_SIM_COLD HcStatus hc_match_prepare_grenade_sites_for_variant(const HcMapPicku
             if (!seconds) seconds = 30;
             sites[used++] = (HcMatchGrenadeSite){
                 {pickup.position[0], pickup.position[1], pickup.position[2]},
-                (uint32_t)seconds * rules->tick_hz, (uint16_t)pickup.source_index, (uint8_t)type
+                (uint32_t)seconds * rules->tick_hz, (uint16_t)pickup.source_index, (uint8_t)type,
+                (uint8_t)((pickup.flags & 1u) != 0u)
             };
         }
     }
@@ -703,12 +704,13 @@ HC_SIM_COLD HcStatus hc_match_prepare_weapon_sites_for_variant(const HcMapPickup
         int seconds = pickup.spawn_time ? pickup.spawn_time : pickup.collection_spawn_time;
         if (seconds < 0 || !primary_weight) return HC_INTEGRITY;
         if (!seconds) seconds = 30;
-        uint8_t has_alt = alt_kind != HC_MATCH_NO_SLOT;
+        uint8_t has_alt = (uint8_t)(alt_kind != HC_MATCH_NO_SLOT);
+        uint8_t site_flags = (uint8_t)(has_alt | ((pickup.flags & 1u) ? HC_SITE_FLAG_LEVITATE : 0u));
         sites[used++] = (HcMatchWeaponSite){
             {pickup.position[0], pickup.position[1], pickup.position[2]},
             (uint32_t)seconds * rules->tick_hz, (uint16_t)pickup.source_index, kind, weapon,
             has_alt ? alt_kind : 0, has_alt ? alt_weapon : 0,
-            has_alt ? f32_alt_weight_q8(primary_weight, alt_weight) : 0, has_alt
+            has_alt ? f32_alt_weight_q8(primary_weight, alt_weight) : 0, site_flags
         };
     }
     *count = used;
@@ -720,6 +722,43 @@ HcStatus hc_match_prepare_weapon_sites(const HcMapPickupTable *table, const HcMa
     return hc_match_prepare_weapon_sites_for_variant(table, rules, HC_MODE_SLAYER, sites, capacity, count);
 }
 
+static HC_SIM_COLD HcStatus snap_point_to_floor(const HcCollisionWireView *collision, HcSweepScratch *scratch,
+                                                HcCollisionPoint *pos, int32_t up_margin, int32_t down_range) {
+    HcCollisionPoint top, bot;
+    HcSweepHit hit;
+    HcStatus status;
+    if (!point_add(*pos, (HcCollisionPoint){0, 0, up_margin}, &top) ||
+        !point_add(*pos, (HcCollisionPoint){0, 0, -down_range}, &bot))
+        return HC_OK;
+    status = hc_collision_sweep(collision, top, bot, (HcSweepBody){0, 0}, scratch, &hit);
+    if (status != HC_OK) return status;
+    if (hit.hit && hit.fraction > 0u) {
+        const uint64_t span = (uint64_t)(uint32_t)up_margin + (uint64_t)(uint32_t)down_range;
+        const uint32_t frac = hit.fraction - 1u;
+        pos->z = top.z - (int32_t)((span * frac) >> 16);
+    }
+    return HC_OK;
+}
+
+HC_SIM_COLD HcStatus hc_match_snap_pickups_to_floor(const HcCollisionWireView *collision,
+                                                    HcSweepScratch *scratch,
+                                                    HcMatchWeaponSite *weapons, size_t weapon_count,
+                                                    HcMatchGrenadeSite *grenades, size_t grenade_count) {
+    if (!collision || !scratch || (weapon_count && !weapons) || (grenade_count && !grenades))
+        return HC_INVALID_ARGUMENT;
+    for (size_t i = 0; i < weapon_count; ++i) {
+        if (weapons[i].has_alt & HC_SITE_FLAG_LEVITATE) continue;
+        HcStatus status = snap_point_to_floor(collision, scratch, &weapons[i].position, 3277, 131072);
+        if (status != HC_OK) return status;
+    }
+    for (size_t i = 0; i < grenade_count; ++i) {
+        if (grenades[i].levitate) continue;
+        HcStatus status = snap_point_to_floor(collision, scratch, &grenades[i].position, 3277, 131072);
+        if (status != HC_OK) return status;
+    }
+    return HC_OK;
+}
+
 void hc_match_weapon_site_current(const HcMatch *match, size_t index, uint8_t *kind, uint8_t *weapon) {
     if (!match || index >= match->config.weapon_site_count) {
         if (kind) *kind = HC_MATCH_NO_SLOT;
@@ -727,7 +766,7 @@ void hc_match_weapon_site_current(const HcMatch *match, size_t index, uint8_t *k
         return;
     }
     const HcMatchWeaponSite *site = &match->config.weapon_sites[index];
-    const int use_alt = site->has_alt &&
+    const int use_alt = (site->has_alt & HC_SITE_FLAG_HAS_ALT) &&
         ((match->weapon_site_alt[index >> 3] & (uint8_t)(1u << (index & 7u))) != 0);
     if (kind) *kind = use_alt ? site->alt_kind : site->kind;
     if (weapon) *weapon = use_alt ? site->alt_weapon : site->weapon;
@@ -756,6 +795,9 @@ HC_SIM_COLD HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config)
         config->grenade_site_count > HC_MATCH_GRENADE_SITES || (config->grenade_site_count && !config->grenade_sites) ||
         config->weapon_site_count > HC_MATCH_WEAPON_SITES || (config->weapon_site_count && !config->weapon_sites) ||
         config->hill_radius < 0 || config->hill_radius > MATCH_WORLD_BOUND ||
+        config->has_min_walkable_z > 1 || config->has_void_kill_z > 1 || config->void_ledge_guard > 1 ||
+        (config->has_min_walkable_z && match_magnitude(config->min_walkable_z) > MATCH_WORLD_BOUND) ||
+        (config->has_void_kill_z && match_magnitude(config->void_kill_z) > MATCH_WORLD_BOUND) ||
         config->weapon_primary >= HC_WEAPONS || config->weapon_secondary < -1 ||
         config->weapon_secondary >= HC_WEAPONS || config->weapon_secondary == config->weapon_primary ||
         !config->time_limit_ticks || !config->score_limit || config->pistol_auto > 1 ||
@@ -841,19 +883,19 @@ HC_SIM_COLD HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config)
     for (size_t i = 0; i < config->grenade_site_count; ++i) {
         const HcMatchGrenadeSite *site = &config->grenade_sites[i];
         if (site->grenade >= HC_GRENADES || !config->rules->grenades[site->grenade].maximum ||
-            !site->respawn_period || !in_world(site->position)) return HC_INTEGRITY;
+            !site->respawn_period || !in_world(site->position) || site->levitate > 1) return HC_INTEGRITY;
     }
     for (size_t i = 0; i < config->weapon_site_count; ++i) {
         const HcMatchWeaponSite *site = &config->weapon_sites[i];
         if (site->kind > HC_PICKUP_CAMO || !site->respawn_period || !in_world(site->position) ||
-            site->has_alt > 1)
+            (site->has_alt & ~(HC_SITE_FLAG_HAS_ALT | HC_SITE_FLAG_LEVITATE)))
             return HC_INTEGRITY;
         if (site->kind == HC_PICKUP_WEAPON &&
             (site->weapon >= HC_WEAPONS || !weapon_available(config, site->weapon)))
             return HC_INTEGRITY;
         if (site->kind != HC_PICKUP_WEAPON && !config->rules->powerups)
             return HC_MISSING_SOURCE;
-        if (site->has_alt) {
+        if (site->has_alt & HC_SITE_FLAG_HAS_ALT) {
             if (site->alt_kind > HC_PICKUP_CAMO) return HC_INTEGRITY;
             if (site->alt_kind == HC_PICKUP_WEAPON &&
                 (site->alt_weapon >= HC_WEAPONS || !weapon_available(config, site->alt_weapon)))
@@ -1126,6 +1168,208 @@ static HcStatus snap_to_floor(const HcMatch *match, HcCollisionPoint from, int32
     return HC_OK;
 }
 
+static HC_SIM_COLD int floor_height_at(const HcMatch *match, int32_t x, int32_t y,
+                                       int32_t top_z, int32_t bot_z, int32_t *out_z) {
+    HcCollisionPoint start = {x, y, top_z};
+    HcCollisionPoint end = {x, y, bot_z};
+    HcSweepHit hit;
+    if (top_z <= bot_z || !in_world(start) || !in_world(end)) return 0;
+    if (hc_collision_sweep(match->config.collision, start, end, (HcSweepBody){0, 0},
+                           match->config.collision_scratch, &hit) != HC_OK || !hit.hit)
+        return 0;
+    if (out_z) {
+        const uint64_t span = (uint64_t)((int64_t)top_z - (int64_t)bot_z);
+        *out_z = top_z - (int32_t)((span * hit.fraction) >> 16);
+    }
+    return 1;
+}
+
+static HC_SIM_COLD HcStatus try_grounded_axis_step(const HcMatch *match, HcCollisionPoint from,
+                                                   HcSweepBody body, int32_t dx, int32_t dy,
+                                                   HcCollisionPoint *out) {
+    HcCollisionPoint flat, landing;
+    HcSweepHit hit;
+    HcStatus status;
+    unsigned grounded = 0;
+    if (!dx && !dy) return HC_NOT_READY;
+    if (!point_add(from, (HcCollisionPoint){dx, dy, 0}, &flat)) return HC_CAPACITY;
+    status = hc_collision_sweep(match->config.collision, from, flat, body,
+                                match->config.collision_scratch, &hit);
+    if (status != HC_OK) return status;
+    if (!hit.hit) {
+        status = snap_to_floor(match, flat, body.radius, body, &landing, &grounded);
+        if (status == HC_OK) *out = landing;
+        return status;
+    }
+    if (!hit.normal_valid) return HC_NOT_READY;
+    return step_near_floor(match, from, flat, body, hit.plane, hit.normal_valid, out);
+}
+
+static HC_SIM_COLD HcStatus clamp_grounded_shoreline(const HcMatch *match, HcMatchActor *actor,
+                                                     HcSweepBody body, HcCollisionPoint *landing,
+                                                     int32_t rem_x, int32_t rem_y) {
+    const HcMatchConfig *config = &match->config;
+    if (!config->has_min_walkable_z || landing->z >= config->min_walkable_z ||
+        landing->z >= actor->position.z)
+        return HC_OK;
+    if (rem_x) {
+        HcCollisionPoint alt;
+        HcStatus status = try_grounded_axis_step(match, actor->position, body, rem_x, 0, &alt);
+        if (status != HC_OK && status != HC_NOT_READY) return status;
+        if (status == HC_OK && (alt.z >= config->min_walkable_z || alt.z >= actor->position.z)) {
+            *landing = alt;
+            actor->velocity.y = 0;
+            return HC_OK;
+        }
+    }
+    if (rem_y) {
+        HcCollisionPoint alt;
+        HcStatus status = try_grounded_axis_step(match, actor->position, body, 0, rem_y, &alt);
+        if (status != HC_OK && status != HC_NOT_READY) return status;
+        if (status == HC_OK && (alt.z >= config->min_walkable_z || alt.z >= actor->position.z)) {
+            *landing = alt;
+            actor->velocity.x = 0;
+            return HC_OK;
+        }
+    }
+    *landing = actor->position;
+    actor->velocity.x = 0;
+    actor->velocity.y = 0;
+    return HC_OK;
+}
+
+/* Returns handled == 1 if actor was kept grounded/clamped at a void ledge or shoreline drop. */
+static HC_SIM_COLD HcStatus guard_grounded_ledge(const HcMatch *match, HcMatchActor *actor,
+                                                 HcSweepBody body, HcCollisionPoint dest,
+                                                 int32_t rem_x, int32_t rem_y, int *handled) {
+    const HcMatchConfig *config = &match->config;
+    *handled = 0;
+    if (config->void_ledge_guard && config->has_void_kill_z) {
+        if (!floor_height_at(match, dest.x, dest.y, dest.z + body.radius, config->void_kill_z, NULL) &&
+            floor_height_at(match, actor->position.x, actor->position.y,
+                            actor->position.z + body.radius, config->void_kill_z, NULL)) {
+            const int32_t axes[2][2] = {{rem_x, 0}, {0, rem_y}};
+            for (unsigned a = 0; a < 2u; ++a) {
+                HcCollisionPoint alt;
+                HcStatus status;
+                if (!axes[a][0] && !axes[a][1]) continue;
+                status = try_grounded_axis_step(match, actor->position, body, axes[a][0], axes[a][1], &alt);
+                if (status != HC_OK && status != HC_NOT_READY) return status;
+                if (status == HC_OK &&
+                    floor_height_at(match, alt.x, alt.y, alt.z + body.radius, config->void_kill_z, NULL)) {
+                    actor->position = alt;
+                    if (a == 0u) actor->velocity.y = 0;
+                    else actor->velocity.x = 0;
+                    actor->velocity.z = 0;
+                    actor->grounded = 1;
+                    *handled = 1;
+                    return HC_OK;
+                }
+            }
+            actor->velocity = (HcCollisionPoint){0, 0, 0};
+            actor->grounded = 1;
+            *handled = 1;
+            return HC_OK;
+        }
+    }
+    if (config->has_min_walkable_z && dest.z < config->min_walkable_z + 2 * MATCH_ONE) {
+        const int32_t probe_bot = config->min_walkable_z - 8 * MATCH_ONE;
+        int32_t fz = 0;
+        int has_f = floor_height_at(match, dest.x, dest.y, dest.z + body.radius, probe_bot, &fz);
+        if (!has_f || (fz < config->min_walkable_z && fz < actor->position.z)) {
+            HcCollisionPoint landing = actor->position;
+            if (has_f) {
+                landing.z = fz;
+                HcStatus status = clamp_grounded_shoreline(match, actor, body, &landing, rem_x, rem_y);
+                if (status != HC_OK) return status;
+            } else {
+                /* Unsupported drop outside shallow shoreline: slide along X/Y or hold current position
+                   without fabricating an elevated landing Z above actor->position.z. */
+                landing.z = actor->position.z - 1;
+                HcStatus status = clamp_grounded_shoreline(match, actor, body, &landing, rem_x, rem_y);
+                if (status != HC_OK) return status;
+                if (landing.x == actor->position.x && landing.y == actor->position.y)
+                    landing = actor->position;
+            }
+            actor->position = landing;
+            actor->velocity.z = 0;
+            actor->grounded = 1;
+            *handled = 1;
+            return HC_OK;
+        }
+    }
+    return HC_OK;
+}
+
+static HC_SIM_COLD int clamp_airborne_bounds(const HcMatch *match, HcMatchActor *actor,
+                                             HcSweepBody body, HcCollisionPoint target,
+                                             HcCollisionPoint *remaining) {
+    const HcMatchConfig *config = &match->config;
+    if (config->void_ledge_guard && config->has_void_kill_z) {
+        if (!floor_height_at(match, target.x, target.y, target.z + body.radius, config->void_kill_z, NULL) &&
+            floor_height_at(match, actor->position.x, actor->position.y,
+                            actor->position.z + body.radius, config->void_kill_z, NULL)) {
+            HcCollisionPoint tx, ty;
+            if (remaining->x &&
+                point_add(actor->position, (HcCollisionPoint){remaining->x, 0, remaining->z}, &tx) &&
+                floor_height_at(match, tx.x, tx.y, tx.z + body.radius, config->void_kill_z, NULL)) {
+                remaining->y = 0;
+                actor->velocity.y = 0;
+                return 1;
+            }
+            if (remaining->y &&
+                point_add(actor->position, (HcCollisionPoint){0, remaining->y, remaining->z}, &ty) &&
+                floor_height_at(match, ty.x, ty.y, ty.z + body.radius, config->void_kill_z, NULL)) {
+                remaining->x = 0;
+                actor->velocity.x = 0;
+                return 1;
+            }
+            remaining->x = 0;
+            remaining->y = 0;
+            actor->velocity.x = 0;
+            actor->velocity.y = 0;
+            return 1;
+        }
+    }
+    if (config->has_min_walkable_z && target.z < config->min_walkable_z + 2 * MATCH_ONE) {
+        const int32_t probe_bot = config->min_walkable_z - 8 * MATCH_ONE;
+        int32_t end_fz = 0, cur_fz = 0;
+        const int end_has = floor_height_at(match, target.x, target.y,
+                                            target.z + body.radius, probe_bot, &end_fz);
+        if (!end_has || end_fz < config->min_walkable_z) {
+            const int cur_has = floor_height_at(match, actor->position.x, actor->position.y,
+                                                actor->position.z + body.radius, probe_bot, &cur_fz);
+            const int deeper = (!end_has && cur_has) || (end_has && (!cur_has || end_fz < cur_fz));
+            if (deeper) {
+                HcCollisionPoint tx, ty;
+                int32_t fz = 0;
+                if (remaining->x &&
+                    point_add(actor->position, (HcCollisionPoint){remaining->x, 0, remaining->z}, &tx) &&
+                    floor_height_at(match, tx.x, tx.y, tx.z + body.radius, probe_bot, &fz) &&
+                    (fz >= config->min_walkable_z || (cur_has && fz >= cur_fz))) {
+                    remaining->y = 0;
+                    actor->velocity.y = 0;
+                    return 1;
+                }
+                if (remaining->y &&
+                    point_add(actor->position, (HcCollisionPoint){0, remaining->y, remaining->z}, &ty) &&
+                    floor_height_at(match, ty.x, ty.y, ty.z + body.radius, probe_bot, &fz) &&
+                    (fz >= config->min_walkable_z || (cur_has && fz >= cur_fz))) {
+                    remaining->x = 0;
+                    actor->velocity.x = 0;
+                    return 1;
+                }
+                remaining->x = 0;
+                remaining->y = 0;
+                actor->velocity.x = 0;
+                actor->velocity.y = 0;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
     const HcMatchBipedRules *rules = &match->config.rules->biped;
     HcSweepBody body = body_for(match, actor);
@@ -1134,6 +1378,7 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
     const unsigned jumping = was_grounded && actor->velocity.z > 0;
     unsigned grounded = 0;
     unsigned recovered = 0;
+    unsigned bounds_clamped = 0;
 
     if (was_grounded && !jumping && (remaining.x || remaining.y)) {
         /* Horizontal-first grounded traversal: move flat or step adaptively up
@@ -1151,6 +1396,10 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
             HcCollisionPoint clear;
             status = hc_collision_recover(match->config.collision, actor->position, body, 64,
                 match->config.collision_scratch, &clear);
+            if (status == HC_NOT_READY) {
+                status = hc_collision_recover(match->config.collision, actor->position, body,
+                    body.radius, match->config.collision_scratch, &clear);
+            }
             recovered = 1;
             if (status == HC_OK) {
                 actor->position = clear;
@@ -1160,7 +1409,7 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
                     match->config.collision_scratch, &flat_hit);
                 if (status != HC_OK) return status;
             } else if (status == HC_NOT_READY) {
-                /* Capsule already overlaps solid at actor->position and cannot clear in 64 units;
+                /* Capsule already overlaps solid at actor->position and cannot clear within body.radius;
                    avoid redundant step_near_floor and duplicate recovery sweeps in the slide loop. */
                 actor->grounded = (uint8_t)(was_grounded && !jumping && remaining.z <= 0);
                 actor->velocity = (HcCollisionPoint){0, 0, 0};
@@ -1172,12 +1421,30 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
         if (!flat_hit.hit) {
             status = snap_to_floor(match, flat, body.radius, body, &landing, &grounded);
             if (status == HC_OK) {
+                if (match->config.void_ledge_guard && match->config.has_void_kill_z &&
+                    !floor_height_at(match, landing.x, landing.y, landing.z + body.radius,
+                                     match->config.void_kill_z, NULL) &&
+                    floor_height_at(match, actor->position.x, actor->position.y,
+                                    actor->position.z + body.radius, match->config.void_kill_z, NULL)) {
+                    int handled = 0;
+                    status = guard_grounded_ledge(match, actor, body, landing, remaining.x, remaining.y, &handled);
+                    if (status != HC_OK) return status;
+                    if (handled) return HC_OK;
+                }
+                status = clamp_grounded_shoreline(match, actor, body, &landing, remaining.x, remaining.y);
+                if (status != HC_OK) return status;
                 actor->position = landing;
                 actor->velocity.z = 0;
                 actor->grounded = 1;
                 return HC_OK;
             }
             if (status != HC_NOT_READY) return status;
+            {
+                int handled = 0;
+                status = guard_grounded_ledge(match, actor, body, flat, remaining.x, remaining.y, &handled);
+                if (status != HC_OK) return status;
+                if (handled) return HC_OK;
+            }
             /* Walked off a ledge or steep drop: accept horizontal progress and
                let gravity apply in the slide loop below. */
             actor->position = flat;
@@ -1202,6 +1469,9 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
                             if (!slope_hit.hit) {
                                 status = snap_to_floor(match, slope_end, body.radius, body, &landing, &grounded);
                                 if (status == HC_OK) {
+                                    status = clamp_grounded_shoreline(match, actor, body, &landing,
+                                                                      remaining.x, remaining.y);
+                                    if (status != HC_OK) return status;
                                     actor->position = landing;
                                     actor->velocity.z = 0;
                                     actor->grounded = 1;
@@ -1216,6 +1486,8 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
             status = step_near_floor(match, actor->position, flat, body,
                 flat_hit.plane, flat_hit.normal_valid, &landing);
             if (status == HC_OK) {
+                status = clamp_grounded_shoreline(match, actor, body, &landing, remaining.x, remaining.y);
+                if (status != HC_OK) return status;
                 actor->position = landing;
                 actor->velocity.z = 0;
                 actor->grounded = 1;
@@ -1252,12 +1524,30 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
                     if (!slid_hit.hit) {
                         status = snap_to_floor(match, slid_end, body.radius, body, &landing, &grounded);
                         if (status == HC_OK) {
+                            if (match->config.void_ledge_guard && match->config.has_void_kill_z &&
+                                !floor_height_at(match, landing.x, landing.y, landing.z + body.radius,
+                                                 match->config.void_kill_z, NULL) &&
+                                floor_height_at(match, actor->position.x, actor->position.y,
+                                                actor->position.z + body.radius, match->config.void_kill_z, NULL)) {
+                                int handled = 0;
+                                status = guard_grounded_ledge(match, actor, body, landing, hrem.x, hrem.y, &handled);
+                                if (status != HC_OK) return status;
+                                if (handled) return HC_OK;
+                            }
+                            status = clamp_grounded_shoreline(match, actor, body, &landing, hrem.x, hrem.y);
+                            if (status != HC_OK) return status;
                             actor->position = landing;
                             actor->velocity.z = 0;
                             actor->grounded = 1;
                             return HC_OK;
                         }
                         if (status != HC_NOT_READY) return status;
+                        {
+                            int handled = 0;
+                            status = guard_grounded_ledge(match, actor, body, slid_end, hrem.x, hrem.y, &handled);
+                            if (status != HC_OK) return status;
+                            if (handled) return HC_OK;
+                        }
                         actor->position = slid_end;
                         remaining.x = 0;
                         remaining.y = 0;
@@ -1283,19 +1573,37 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
             match->config.collision_scratch, &hit);
         if (status != HC_OK) return status;
         if (!hit.hit) {
-            actor->position = end;
-            break;
+            if (!bounds_clamped && (remaining.x || remaining.y) &&
+                clamp_airborne_bounds(match, actor, body, end, &remaining)) {
+                bounds_clamped = 1;
+                if (!remaining.x && !remaining.y && !remaining.z) break;
+                if (!point_add(actor->position, remaining, &end)) return HC_CAPACITY;
+                status = hc_collision_sweep(match->config.collision, actor->position, end, body,
+                    match->config.collision_scratch, &hit);
+                if (status != HC_OK) return status;
+                if (!hit.hit) {
+                    actor->position = end;
+                    break;
+                }
+            } else {
+                actor->position = end;
+                break;
+            }
         }
         if (!hit.normal_valid) {
             if (!recovered) {
-                /* Recover a sub-millimetre capsule overlap at a crease or rounded edge. */
+                /* Recover a capsule overlap at a crease, rounded edge, or overhang. */
                 HcCollisionPoint clear;
                 status = hc_collision_recover(match->config.collision, actor->position, body, 64,
                     match->config.collision_scratch, &clear);
+                if (status == HC_NOT_READY) {
+                    status = hc_collision_recover(match->config.collision, actor->position, body,
+                        body.radius, match->config.collision_scratch, &clear);
+                }
+                recovered = 1;
                 if (status == HC_OK && (clear.x != actor->position.x ||
                     clear.y != actor->position.y || clear.z != actor->position.z)) {
                     actor->position = clear;
-                    recovered = 1;
                     continue;
                 }
                 if (status != HC_OK && status != HC_NOT_READY) return status;
@@ -1311,6 +1619,8 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
             HcCollisionPoint flat = {end.x, end.y, actor->position.z}, landing;
             status = step_near_floor(match, actor->position, flat, body, UINT32_MAX, 0, &landing);
             if (status == HC_OK) {
+                status = clamp_grounded_shoreline(match, actor, body, &landing, remaining.x, remaining.y);
+                if (status != HC_OK) return status;
                 actor->position = landing;
                 actor->velocity.z = 0;
                 grounded = 1;
@@ -1322,6 +1632,11 @@ static HcStatus move_capsule(HcMatch *match, HcMatchActor *actor) {
         if (advanced.x || advanced.y || advanced.z) {
             HcSweepHit check;
             if (!point_add(actor->position, advanced, &contact)) return HC_CAPACITY;
+            if (!bounds_clamped && (advanced.x || advanced.y) &&
+                clamp_airborne_bounds(match, actor, body, contact, &remaining)) {
+                bounds_clamped = 1;
+                continue;
+            }
             status = hc_collision_sweep(match->config.collision, contact, contact, body,
                 match->config.collision_scratch, &check);
             if (status != HC_OK) return status;
@@ -1586,6 +1901,17 @@ static HcStatus move_actor(HcMatch *match, uint8_t slot, HcMatchActor *actor, co
     const uint8_t was_grounded = actor->grounded;
     const int32_t impact_vz = actor->velocity.z;
     HcStatus status = move_capsule(match, actor);
+    if (status == HC_OK && match->config.has_void_kill_z &&
+        actor->position.z < match->config.void_kill_z && events) {
+        int32_t lethal = actor->shields + actor->vitality;
+        if (lethal <= 0) lethal = MATCH_ONE;
+        const HcMatchDamage void_rules = {
+            .minimum = lethal, .maximum = lethal,
+            .flesh_modifier = MATCH_ONE, .shield_modifier = MATCH_ONE, .base = lethal
+        };
+        return apply_damage(match, slot, HC_MATCH_NO_SLOT, HC_MATCH_NO_SLOT,
+                            HC_MATCH_NO_SLOT, void_rules, MATCH_ONE, 0, events);
+    }
     if (actor->grounded) {
         actor->airborne_ticks = 0;
         actor->ladder_exit_x = actor->ladder_exit_y = 0;
@@ -2715,6 +3041,11 @@ static HcStatus spawn_dropped_weapon(HcMatch *match, HcCollisionPoint position,
         }
     }
     if (index >= HC_MATCH_DROPPED_WEAPONS) return HC_OK;
+    if (match->config.collision && match->config.collision_scratch) {
+        HcStatus snap = snap_point_to_floor(match->config.collision, match->config.collision_scratch,
+                                            &position, 3277, 262144);
+        if (snap != HC_OK) return snap;
+    }
     dropped.fire_wait = 0;
     dropped.reload_wait = 0;
     dropped.reload_phase = HC_RELOAD_NONE;
@@ -3065,7 +3396,13 @@ static HcStatus update_grenades(HcMatch *match, uint8_t slot, const HcMatchInput
         int32_t z = site->position.z - actor->position.z;
         if (z < -radius || z > radius ||
             (int64_t)x*x + (int64_t)y*y + (int64_t)z*z > (int64_t)radius*radius) continue;
-        HcStatus status = hc_collision_sweep(config->collision, actor->position, site->position,
+        HcCollisionPoint from_los = actor->position, to_los = site->position;
+        const int32_t lift = config->rules->biped.radius / 2;
+        if (lift > 0) {
+            (void)point_add(from_los, (HcCollisionPoint){0, 0, lift}, &from_los);
+            (void)point_add(to_los, (HcCollisionPoint){0, 0, lift}, &to_los);
+        }
+        HcStatus status = hc_collision_sweep(config->collision, from_los, to_los,
             (HcSweepBody){0, 0}, config->collision_scratch, &hit);
         if (status != HC_OK) return status;
         if (hit.hit) continue;
@@ -3111,6 +3448,11 @@ static int pickup_in_range(HcCollisionPoint from, HcCollisionPoint to, int32_t r
 static int pickup_reachable(const HcMatch *match, HcCollisionPoint from, HcCollisionPoint to, int32_t radius) {
     HcSweepHit hit;
     if (!pickup_in_range(from, to, radius)) return 0;
+    const int32_t lift = match->config.rules ? (match->config.rules->biped.radius / 2) : 0;
+    if (lift > 0) {
+        (void)point_add(from, (HcCollisionPoint){0, 0, lift}, &from);
+        (void)point_add(to, (HcCollisionPoint){0, 0, lift}, &to);
+    }
     return hc_collision_sweep(match->config.collision, from, to, (HcSweepBody){0, 0},
                               match->config.collision_scratch, &hit) == HC_OK && !hit.hit;
 }
@@ -3147,7 +3489,7 @@ static uint32_t next_site_respawn(uint32_t tick, uint32_t period) {
 
 static void advance_weapon_site(HcMatch *match, size_t index, const HcMatchWeaponSite *site) {
     match->weapon_available_at[index] = next_site_respawn(match->tick, site->respawn_period);
-    if (site->has_alt) {
+    if (site->has_alt & HC_SITE_FLAG_HAS_ALT) {
         uint8_t mask = (uint8_t)(1u << (index & 7u));
         if (site->alt_weight_q8 == 128u) {
             match->weapon_site_alt[index >> 3] ^= mask;
@@ -4301,6 +4643,7 @@ static HC_SIM_COLD uint16_t bot_find_waypoint(HcMatch *match, unsigned slot, HcC
         HcCollisionPoint delta = difference(destination, actor->position);
         uint64_t d2, score;
         if (index == bot->waypoint || match_magnitude(delta.z) > max_dz) continue;
+        if (match->config.has_min_walkable_z && destination.z < match->config.min_walkable_z) continue;
         d2 = squared_length(delta);
         if (d2 < min_d2) continue;
         HcCollisionPoint probe = destination;
@@ -4328,10 +4671,19 @@ static HC_SIM_COLD uint16_t bot_find_waypoint(HcMatch *match, unsigned slot, HcC
     }
     const unsigned max_checks = cand_count < 6u ? cand_count : 6u;
     for (unsigned k = 0; k < max_checks; ++k) {
-        HcCollisionPoint probe = match->config.spawns[cand_idx[k]].position;
+        const HcCollisionPoint dest = match->config.spawns[cand_idx[k]].position;
+        HcCollisionPoint probe = dest;
         probe.z += rules->eye_height[0];
-        if (bot_clear(match, camera, probe, (HcSweepBody){0, 0}))
-            return cand_idx[k];
+        if (!bot_clear(match, camera, probe, (HcSweepBody){0, 0})) continue;
+        if (match->config.has_void_kill_z) {
+            const int32_t mid_x = (actor->position.x + dest.x) / 2;
+            const int32_t mid_y = (actor->position.y + dest.y) / 2;
+            const int32_t mid_z = (actor->position.z + dest.z) / 2;
+            if (!floor_height_at(match, mid_x, mid_y, mid_z + rules->radius,
+                                 match->config.void_kill_z, NULL))
+                continue;
+        }
+        return cand_idx[k];
     }
     return UINT16_MAX;
 }
@@ -4342,27 +4694,46 @@ static HC_SIM_COLD uint16_t bot_open_heading(HcMatch *match, unsigned slot, uint
     HcSweepBody body = body_for(match, actor);
     HcCollisionPoint chest;
     const int sign = bot_strafe_dir(bot) ? -1 : 1;
-    const int offsets[6] = {0, 6144 * sign, -6144 * sign, 12288 * sign, -12288 * sign, 32768};
-    const int32_t distance = 2 * body.radius + body.radius / 2;
+    const int offsets[8] = {
+        0, 6144 * sign, -6144 * sign, 12288 * sign, -12288 * sign,
+        16384 * sign, -16384 * sign, 32768
+    };
+    const int32_t distance = 4 * body.radius;
     const int32_t safe_drop = 3 * body.height;
+    const int check_bounds = match->config.has_void_kill_z || match->config.has_min_walkable_z;
+    const int32_t floor_top_z = actor->position.z + body.height;
     uint16_t fallback = (uint16_t)(desired + 16384u);
     int have_fallback = 0;
     if (!point_add(actor->position, (HcCollisionPoint){0, 0, body.height / 2}, &chest))
         return desired;
-    /* Probe chest-height forward clearance + safe downward floor-support (up to 3*height so bots
-       freely drop off roofs/ledges); run lateral shoulder rays only on primary heading to avoid
-       doorway snags without multiplying BSP sweeps on fallback angles. */
-    for (unsigned i = 0; i < 6; ++i) {
+    /* Probe chest-height forward clearance + downward floor support from head height (so thin
+       uphill ramps are never shot under); check midpoint & ocean floor on bounded maps. */
+    for (unsigned i = 0; i < 8u; ++i) {
         uint16_t heading = (uint16_t)(desired + offsets[i]);
-        HcCollisionPoint end, floor_top, support;
+        HcCollisionPoint end, mid_pt, far_pt;
+        int32_t mid_fz = 0, far_fz = 0;
         HcCollisionPoint step = {(int32_t)((int64_t)match_cosine(heading) * distance / 32768),
             (int32_t)((int64_t)match_sine(heading) * distance / 32768), body.radius};
         if (!point_add(chest, step, &end)) continue;
         if (!bot_clear(match, chest, end, (HcSweepBody){0, 0})) continue;
-        if (!point_add(actor->position, (HcCollisionPoint){step.x, step.y, body.radius}, &floor_top) ||
-            !point_add(actor->position, (HcCollisionPoint){step.x, step.y, -safe_drop}, &support))
+        if (!point_add(actor->position, (HcCollisionPoint){step.x, step.y, 0}, &far_pt))
             continue;
-        if (bot_clear(match, floor_top, support, (HcSweepBody){0, 0})) continue;
+        if (check_bounds) {
+            if (!point_add(actor->position, (HcCollisionPoint){step.x / 2, step.y / 2, 0}, &mid_pt))
+                continue;
+            if (!floor_height_at(match, mid_pt.x, mid_pt.y, floor_top_z,
+                                 actor->position.z - safe_drop, &mid_fz))
+                continue;
+            if (match->config.has_min_walkable_z && mid_fz < match->config.min_walkable_z &&
+                mid_fz <= actor->position.z)
+                continue;
+        }
+        if (!floor_height_at(match, far_pt.x, far_pt.y, floor_top_z,
+                             actor->position.z - safe_drop, &far_fz))
+            continue;
+        if (match->config.has_min_walkable_z && far_fz < match->config.min_walkable_z &&
+            far_fz <= actor->position.z)
+            continue;
         if (i > 0u) return heading;
         if (!have_fallback) {
             fallback = heading;
@@ -4419,6 +4790,7 @@ static int bot_find_pickup(HcMatch *match, unsigned slot, HcCollisionPoint eye, 
         uint8_t cur_kind, cur_weapon;
         int useful = 0;
         if (match->weapon_available_at[i] > match->tick) continue;
+        if (config->has_min_walkable_z && site->position.z < config->min_walkable_z) continue;
         hc_match_weapon_site_current(match, i, &cur_kind, &cur_weapon);
         if (cur_kind == HC_PICKUP_HEALTH)
             useful = actor->vitality < rules->biped.vitality;
@@ -4458,6 +4830,7 @@ static int bot_find_pickup(HcMatch *match, unsigned slot, HcCollisionPoint eye, 
         const HcMatchGrenadeSite *site = &config->grenade_sites[i];
         if (match->grenade_available_at[i] > match->tick ||
             actor->grenades[site->grenade] >= rules->grenades[site->grenade].maximum) continue;
+        if (config->has_min_walkable_z && site->position.z < config->min_walkable_z) continue;
         HcCollisionPoint delta = difference(site->position, actor->position);
         if (delta.x <= -max_r || delta.x >= max_r || delta.y <= -max_r || delta.y >= max_r ||
             match_magnitude(delta.z) > max_dz) continue;
@@ -4480,10 +4853,17 @@ static int bot_find_pickup(HcMatch *match, unsigned slot, HcCollisionPoint eye, 
     for (unsigned k = 0; k < count; ++k) {
         HcCollisionPoint probe = top_pos[k];
         probe.z += rules->biped.eye_height[0] / 2;
-        if (bot_clear(match, eye, probe, (HcSweepBody){0, 0})) {
-            *out = top_pos[k];
-            return 1;
+        if (!bot_clear(match, eye, probe, (HcSweepBody){0, 0})) continue;
+        if (config->has_min_walkable_z) {
+            int32_t fz = 0;
+            if (!floor_height_at(match, top_pos[k].x, top_pos[k].y,
+                                 top_pos[k].z + rules->biped.radius,
+                                 config->min_walkable_z - 8 * MATCH_ONE, &fz) ||
+                fz < config->min_walkable_z)
+                continue;
         }
+        *out = top_pos[k];
+        return 1;
     }
     return 0;
 }
@@ -4960,6 +5340,32 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
         int32_t speed = tolerance ? HC_AXIS_ONE / 2 : HC_AXIS_ONE * 3 / 4;
         action.move_y = (int16_t)(match_cosine(direction) * speed / 32768);
         action.move_x = (int16_t)(-match_sine(direction) * speed / 32768);
+        if ((match->config.has_void_kill_z || match->config.has_min_walkable_z) &&
+            actor->grounded && (action.move_x || action.move_y)) {
+            const HcSweepBody body = body_for(match, actor);
+            const int32_t ahead = (MATCH_ONE * 3) / 5;
+            const int32_t safe_drop = 3 * body.height;
+            const HcCollisionPoint offset = {
+                (int32_t)((int64_t)match_cosine(bot->heading) * ahead / 32768),
+                (int32_t)((int64_t)match_sine(bot->heading) * ahead / 32768),
+                0
+            };
+            HcCollisionPoint probe;
+            int32_t hit_z = 0;
+            if (point_add(actor->position, offset, &probe)) {
+                int has_floor = floor_height_at(match, probe.x, probe.y,
+                    actor->position.z + body.height, actor->position.z - safe_drop, &hit_z);
+                if (!has_floor || (match->config.has_min_walkable_z &&
+                    hit_z < match->config.min_walkable_z && hit_z <= actor->position.z)) {
+                    action.pressed &= ~HC_ACTION_BIT(HC_JUMP);
+                    action.move_x = 0;
+                    action.move_y = 0;
+                    bot_flip_strafe_dir(bot);
+                    if (bot->refresh_tick > match->tick + 4u)
+                        bot->refresh_tick = match->tick + 4u;
+                }
+            }
+        }
     }
     return action;
 }

@@ -175,7 +175,7 @@ static uint8_t live_mask;
 #endif
 #ifndef HC_RENDER_PROBE_EFFECTS_LIVE_CONTROL
 #ifdef HC_RENDER_PROBE_COMBINED
-enum { LIVE_LAYER_PIXELS = 1360 };
+enum { LIVE_LAYER_PIXELS = 1332 };
 #else
 enum { LIVE_LAYER_PIXELS = 2048 };
 #endif
@@ -360,7 +360,7 @@ static bool geometry_cache_resident;
 static uint32_t geometry_cache_offset;
 static uint32_t geometry_projection_end;
 static void *geometry_cache_owned;
-enum { DEFERRED_PAD_CAPACITY = 48, DEFERRED_PAD_RUN_LIMIT = UINT16_MAX };
+enum { DEFERRED_PAD_CAPACITY = 8, DEFERRED_PAD_RUN_LIMIT = UINT16_MAX };
 typedef struct {
     uint16_t buttons;
     uint8_t family, mode, stick_x, stick_y, trigger_l, trigger_r;

@@ -28,7 +28,7 @@ typedef struct {
     int leading_width, baseline;
 } HcSaturnMenuAssets;
 
-enum { HC_SATURN_MATCH_MENU_FONT_BYTES = 8192 };
+enum { HC_SATURN_MATCH_MENU_FONT_BYTES = 7584 };
 
 typedef struct {
     jo_sound sounds[HC_SATURN_MENU_SOUNDS];

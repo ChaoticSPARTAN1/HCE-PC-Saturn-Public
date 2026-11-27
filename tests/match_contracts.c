@@ -3343,15 +3343,15 @@ static void track1_gameplay_contracts(HcMatchConfig config) {
 
         /* Slayer gets Pistol + 50/50 Powerup (no CTF Rocket, no CTF Frag). */
         assert(hc_match_prepare_weapon_sites(&ptable, &vrules, wsites, 8, &wcount) == HC_OK);
-        assert(wcount == 2 && wsites[0].weapon == HC_PISTOL && !wsites[0].has_alt);
-        assert(wsites[1].kind == HC_PICKUP_OVERSHIELD && wsites[1].has_alt == 1 &&
+        assert(wcount == 2 && wsites[0].weapon == HC_PISTOL && !(wsites[0].has_alt & HC_SITE_FLAG_HAS_ALT));
+        assert(wsites[1].kind == HC_PICKUP_OVERSHIELD && (wsites[1].has_alt & HC_SITE_FLAG_HAS_ALT) &&
                wsites[1].alt_kind == HC_PICKUP_CAMO && wsites[1].alt_weight_q8 == 128);
         assert(hc_match_prepare_grenade_sites(&ptable, &vrules, gsites, 8, &gcount) == HC_OK);
         assert(gcount == 0);
 
         /* CTF gets Rocket + 50/50 Powerup + Frag (no Slayer-only Pistol). */
         assert(hc_match_prepare_weapon_sites_for_variant(&ptable, &vrules, HC_MODE_CTF, wsites, 8, &wcount) == HC_OK);
-        assert(wcount == 2 && wsites[0].weapon == HC_ROCKET_LAUNCHER && wsites[1].has_alt == 1);
+        assert(wcount == 2 && wsites[0].weapon == HC_ROCKET_LAUNCHER && (wsites[1].has_alt & HC_SITE_FLAG_HAS_ALT));
         assert(hc_match_prepare_grenade_sites_for_variant(&ptable, &vrules, HC_MODE_CTF, gsites, 8, &gcount) == HC_OK);
         assert(gcount == 1 && gsites[0].grenade == HC_FRAG);
 
@@ -3377,6 +3377,397 @@ static void track1_gameplay_contracts(HcMatchConfig config) {
         assert(match.actors[0].camo_ticks > 0);
         hc_match_weapon_site_current(&match, 0, &cur_k, &cur_w);
         assert(cur_k == HC_PICKUP_OVERSHIELD);
+    }
+}
+
+static void put_plane(uint8_t *dst, int32_t nx, int32_t ny, int32_t nz, int32_t d) {
+    put_u32(dst + 0, (uint32_t)nx);
+    put_u32(dst + 4, (uint32_t)ny);
+    put_u32(dst + 8, (uint32_t)nz);
+    put_u32(dst + 12, (uint32_t)d);
+    put_u32(dst + 16, 0);
+    put_u32(dst + 20, 0);
+}
+
+/* 4-plane BSP:
+   x < 2: upper deck floor at z = 0
+   2 <= x < 5: lower deck floor at z = -2.5 wu
+   x >= 5: bottomless void (open all the way down past void_kill_z = -12 wu) */
+static void deck_void_fixture(uint8_t data[176], HcCollisionWireView *view) {
+    const uint32_t header[] = {1, 4, 4, 1, 32, 128, 176};
+    const uint32_t nodes[] = {
+        1, 1, 2,                                    /* node 0: x = 2 -> back: node 1, front: node 2 */
+        0, UINT32_MAX, UINT32_C(0x80000000),        /* node 1: z = 0 -> back: SOLID, front: LEAF */
+        3, 3, UINT32_C(0x80000000),                 /* node 2: x = 5 -> back: node 3, front: VOID LEAF */
+        2, UINT32_MAX, UINT32_C(0x80000000)         /* node 3: z = -2.5 -> back: SOLID, front: LEAF */
+    };
+    const HcCollisionWireLimits limits = {176, 4, 4, 1};
+    memset(data, 0, 176);
+    memcpy(data, "HCCL", 4);
+    for (unsigned i = 0; i < 7; ++i) put_u32(data + 4 + 4 * i, header[i]);
+    put_plane(data + 32 + 0 * 24, 0, 0, 1 << 30, 0);
+    put_plane(data + 32 + 1 * 24, 1 << 30, 0, 0, 2 * ONE);
+    put_plane(data + 32 + 2 * 24, 0, 0, 1 << 30, -(5 * ONE) / 2);
+    put_plane(data + 32 + 3 * 24, 1 << 30, 0, 0, 5 * ONE);
+    for (unsigned i = 0; i < 12; ++i) put_u32(data + 128 + 4 * i, nodes[i]);
+    assert(hc_collision_wire_open(data, 176, &limits, view) == HC_OK);
+}
+
+/* 1-plane sloped beach BSP: (7/25)*x + (24/25)*z = 1.92 wu.
+   x = 0 -> z = 2.00 wu (dry beach), x = 1.61 -> z = 1.53 wu (shoreline), x = 3.0 -> z = 1.125 wu (ocean). */
+static void beach_fixture(uint8_t data[68], HcCollisionWireView *view) {
+    const uint32_t header[] = {1, 1, 1, 1, 32, 56, 68};
+    const uint32_t nodes[] = {0, UINT32_MAX, UINT32_C(0x80000000)};
+    const HcCollisionWireLimits limits = {68, 1, 1, 1};
+    memset(data, 0, 68);
+    memcpy(data, "HCCL", 4);
+    for (unsigned i = 0; i < 7; ++i) put_u32(data + 4 + 4 * i, header[i]);
+    put_plane(data + 32, 300647711, 0, 1030792152, 125829);
+    for (unsigned i = 0; i < 3; ++i) put_u32(data + 56 + 4 * i, nodes[i]);
+    assert(hc_collision_wire_open(data, 68, &limits, view) == HC_OK);
+}
+
+/* 2-plane overhang corridor: solid below z = -1.0 wu, solid above z = +0.70 wu. */
+static void overhang_fixture(uint8_t data[104], HcCollisionWireView *view) {
+    const uint32_t header[] = {1, 2, 2, 1, 32, 80, 104};
+    const uint32_t nodes[] = {
+        0, UINT32_MAX, 1,                           /* z < -1.0: SOLID, else node 1 */
+        1, UINT32_C(0x80000000), UINT32_MAX         /* z < 0.70: LEAF, z > 0.70: SOLID ceiling */
+    };
+    const HcCollisionWireLimits limits = {104, 2, 2, 1};
+    memset(data, 0, 104);
+    memcpy(data, "HCCL", 4);
+    for (unsigned i = 0; i < 7; ++i) put_u32(data + 4 + 4 * i, header[i]);
+    put_plane(data + 32 + 0 * 24, 0, 0, 1 << 30, -ONE);
+    put_plane(data + 32 + 1 * 24, 0, 0, 1 << 30, (ONE * 7) / 10);
+    for (unsigned i = 0; i < 6; ++i) put_u32(data + 80 + 4 * i, nodes[i]);
+    assert(hc_collision_wire_open(data, 104, &limits, view) == HC_OK);
+}
+
+static void rc_v21_bounds_nav_and_pickups_contract(HcMatchConfig config) {
+    HcMatchRules rules = *config.rules;
+    HcMatch match;
+    HcActions controls[HC_ACTORS] = {{0}};
+    HcMatchEvent items[HC_MATCH_EVENT_CAPACITY];
+    HcMatchEvents events = {items, HC_MATCH_EVENT_CAPACITY, 0};
+
+    /* Guard compact struct sizes (zero growth on pickup sites and actor/vehicle structs). */
+    assert(sizeof(HcMatchGrenadeSite) == 20);
+    assert(sizeof(HcMatchWeaponSite) == 24);
+    assert(sizeof(HcMatchActor) <= 184);
+
+    /* 1. Void-ledge guard: allows 2.5 wu deck-to-deck drop, blocks void step-off & void jump,
+          and void_kill_z immediately kills actors falling past the threshold. */
+    {
+        uint8_t dv_data[176];
+        HcCollisionWireView dv_view;
+        deck_void_fixture(dv_data, &dv_view);
+        HcMatchSpawn dv_spawns[3] = {
+            {{ONE, 0, ONE / 8}, 0, 0},
+            {{(9 * ONE) / 2, 0, -(5 * ONE) / 2 + ONE / 8}, 1, 0},
+            {{7 * ONE, 0, -11 * ONE}, 2, 0}
+        };
+        HcMatchConfig dv_cfg = config;
+        dv_cfg.collision = &dv_view;
+        dv_cfg.spawns = dv_spawns;
+        dv_cfg.spawn_count = 3;
+        dv_cfg.roster = (HcRoster){1, 0, HC_GAMEPLAY};
+        dv_cfg.bots_enabled = 0;
+        dv_cfg.has_void_kill_z = 1;
+        dv_cfg.void_kill_z = -12 * ONE;
+        dv_cfg.void_ledge_guard = 1;
+        dv_cfg.time_limit_ticks = 600;
+
+        /* (a) 2.5 wu deck-to-deck drop (x = 1 -> x > 2) must succeed normally! */
+        assert(hc_match_begin(&match, &dv_cfg) == HC_OK);
+        memset(controls, 0, sizeof(controls));
+        for (unsigned t = 0; t < 10; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].grounded);
+        controls[0].move_y = HC_AXIS_ONE;
+        for (unsigned t = 0; t < 45; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].alive && match.actors[0].position.x > 2 * ONE &&
+               match.actors[0].position.z < -2 * ONE && match.actors[0].position.z > -3 * ONE);
+
+        /* (b) Walking diagonally (+X, +Y) into bottomless void at x = 5 must slide along +Y,
+               never cross x = 5, and stay grounded! */
+        match.actors[0].position = (HcCollisionPoint){(9 * ONE) / 2, 0, -(5 * ONE) / 2 + ONE / 64};
+        match.actors[0].velocity = (HcCollisionPoint){0, 0, 0};
+        match.actors[0].yaw = 0;
+        match.actors[0].grounded = 1;
+        controls[0] = (HcActions){.move_y = HC_AXIS_ONE, .move_x = -HC_AXIS_ONE};
+        for (unsigned t = 0; t < 30; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].alive && match.actors[0].grounded &&
+               match.actors[0].position.x <= 5 * ONE && match.actors[0].position.y > ONE);
+
+        /* (c) Jumping toward bottomless void at x = 5 must clamp outward X and land back on deck! */
+        match.actors[0].position = (HcCollisionPoint){5 * ONE - ONE / 8, 0, -(5 * ONE) / 2 + ONE / 64};
+        match.actors[0].velocity = (HcCollisionPoint){0, 0, 0};
+        match.actors[0].yaw = 0;
+        match.actors[0].grounded = 1;
+        for (unsigned t = 0; t < 30; ++t) {
+            controls[0] = (HcActions){.move_y = HC_AXIS_ONE, .pressed = (t == 0) ? HC_ACTION_BIT(HC_JUMP) : 0};
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        }
+        assert(match.actors[0].alive && match.actors[0].position.x <= 5 * ONE &&
+               match.actors[0].position.z >= -(5 * ONE) / 2 - ONE / 8);
+
+        /* (d) void_kill_z immediately kills an actor falling below -12 wu (even with full shields). */
+        match.actors[0].position = (HcCollisionPoint){7 * ONE, 0, -12 * ONE + ONE / 64};
+        match.actors[0].velocity = (HcCollisionPoint){0, 0, -ONE / 4};
+        match.actors[0].grounded = 0;
+        match.actors[0].shields = rules.biped.shields;
+        match.actors[0].vitality = rules.biped.vitality;
+        controls[0] = (HcActions){0};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(!match.actors[0].alive);
+        unsigned saw_void_death = 0;
+        for (size_t e = 0; e < events.count; ++e)
+            if (events.items[e].kind == HC_MATCH_DIED && events.items[e].target == 0 &&
+                events.items[e].actor == HC_MATCH_NO_SLOT)
+                saw_void_death = 1;
+        assert(saw_void_death == 1);
+    }
+
+    /* 2. min_walkable_z (Death Island shoreline): human walk + uphill escape, airborne bunny-hop,
+          bots (waypoint & offshore pickup skip), and ground vehicle vs Banshee + dismount guard. */
+    {
+        uint8_t b_data[68];
+        HcCollisionWireView b_view;
+        beach_fixture(b_data, &b_view);
+        const int32_t shore_z = 100270; /* 1.53 wu */
+        HcMatchSpawn b_spawns[4] = {
+            {{0, 0, 2 * ONE + ONE / 8}, 0, 0},              /* Dry beach (z ~ 2.00) */
+            {{ONE / 2, 0, 2 * ONE}, 1, 0},                  /* Near shore (z ~ 1.85) */
+            {{-ONE, 2 * ONE, 2 * ONE + ONE / 2}, 2, 0},     /* Inland dry spawn (z ~ 2.29) */
+            {{3 * ONE, 0, ONE + ONE / 4}, 3, 32768}         /* Offshore deep-water spawn (z ~ 1.125) */
+        };
+        HcMatchConfig b_cfg = config;
+        b_cfg.collision = &b_view;
+        b_cfg.spawns = b_spawns;
+        b_cfg.spawn_count = 4;
+        b_cfg.roster = (HcRoster){1, 0, HC_GAMEPLAY};
+        b_cfg.bots_enabled = 0;
+        b_cfg.has_min_walkable_z = 1;
+        b_cfg.min_walkable_z = shore_z;
+        b_cfg.time_limit_ticks = 600;
+
+        /* (a) Human grounded walk diagonally into ocean: stops at shoreline and slides along +Y. */
+        assert(hc_match_begin(&match, &b_cfg) == HC_OK);
+        memset(controls, 0, sizeof(controls));
+        for (unsigned t = 0; t < 15; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].grounded);
+        controls[0] = (HcActions){.move_y = HC_AXIS_ONE, .move_x = -HC_AXIS_ONE};
+        for (unsigned t = 0; t < 50; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].position.z >= shore_z && match.actors[0].position.y > ONE);
+
+        /* (b) Human placed below min_walkable_z walking uphill (-X) must climb back freely! */
+        match.actors[0].position = (HcCollisionPoint){2 * ONE + ONE / 2, 0, (127 * ONE) / 100 + ONE / 8};
+        match.actors[0].velocity = (HcCollisionPoint){0, 0, 0};
+        match.actors[0].grounded = 0;
+        controls[0] = (HcActions){0};
+        for (unsigned t = 0; t < 15; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        const int32_t start_z = match.actors[0].position.z;
+        assert(start_z < shore_z);
+        controls[0] = (HcActions){.move_y = -HC_AXIS_ONE}; /* -X is uphill */
+        for (unsigned t = 0; t < 40; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].position.z >= shore_z && match.actors[0].position.z > start_z);
+
+        /* (c) Human airborne bunny-hop toward ocean must NOT jump deep past min_walkable_z! */
+        match.actors[0].position = (HcCollisionPoint){ONE + ONE / 4, 0, (164 * ONE) / 100 + ONE / 16};
+        match.actors[0].velocity = (HcCollisionPoint){0, 0, 0};
+        match.actors[0].grounded = 0;
+        controls[0] = (HcActions){0};
+        for (unsigned t = 0; t < 15; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].grounded && match.actors[0].position.z >= shore_z);
+        for (unsigned t = 0; t < 60; ++t) {
+            controls[0] = (HcActions){.move_y = HC_AXIS_ONE, .pressed = (t % 12u == 0u) ? HC_ACTION_BIT(HC_JUMP) : 0};
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        }
+        assert(match.actors[0].position.z >= shore_z);
+
+        /* (d) Bot avoids offshore spawns/pickups and never walks into ocean below min_walkable_z! */
+        {
+            HcMatchRules brules = rules;
+            brules.pickup_radius = ONE / 2;
+            const HcMatchWeaponSite offshore_site[1] = {
+                {.position = {3 * ONE, 0, (115 * ONE) / 100}, .respawn_period = 60,
+                 .source_index = 48, .kind = HC_PICKUP_WEAPON, .weapon = HC_PISTOL}
+            };
+            HcMatchConfig bot_cfg = b_cfg;
+            bot_cfg.rules = &brules;
+            bot_cfg.roster = (HcRoster){1, 1, HC_GAMEPLAY};
+            bot_cfg.bots_enabled = 1;
+            bot_cfg.bot_difficulty = HC_SKILL_NORMAL;
+            bot_cfg.weapon_sites = offshore_site;
+            bot_cfg.weapon_site_count = 1;
+            assert(hc_match_begin(&match, &bot_cfg) == HC_OK);
+            memset(controls, 0, sizeof(controls));
+            for (unsigned t = 0; t < 90; ++t) {
+                assert(hc_match_tick(&match, controls, &events) == HC_OK);
+                assert(match.bots[1].waypoint != 3); /* Must never select offshore spawn #3! */
+            }
+            assert(match.actors[1].position.z >= shore_z);
+        }
+
+#ifdef HC_MATCH_WARTHOGS
+        /* (e) Ground vehicle (Warthog) clamped at shoreline; Banshee flies freely over ocean,
+               and dismount_seat rejects dismounting over deep water below min_walkable_z! */
+        {
+            HcMatchWarthogSource hog_src = {
+                .chassis = make_chassis_rules(HC_VCLASS_WARTHOG),
+                .mount = {0, 0, ONE / 3}, .camera = {-2 * ONE, 0, ONE}, .radius = ONE / 2
+            };
+            HcMatchWarthogSource ban_src = {
+                .chassis = make_chassis_rules(HC_VCLASS_BANSHEE),
+                .mount = {0, 0, ONE / 3}, .camera = {-2 * ONE, 0, ONE}, .radius = ONE / 2
+            };
+            HcMatchConfig v_cfg = b_cfg;
+            v_cfg.roster = (HcRoster){1, 0, HC_GAMEPLAY};
+            assert(hc_match_begin(&match, &v_cfg) == HC_OK);
+            assert(hc_match_warthog_add(&match, 300, (HcCollisionPoint){ONE / 2, 0, 2 * ONE + ONE / 8}, 0, &hog_src) == HC_OK);
+            match.warthogs[0].driver = 0;
+            controls[0] = (HcActions){.move_y = HC_AXIS_ONE};
+            for (unsigned t = 0; t < 60; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            /* Ground vehicle must never drive far out into deep ocean (x <= ~2.0 wu). */
+            assert(match.warthogs[0].motion.position.x < 2 * ONE + ONE / 4);
+
+            /* Banshee is exempt from ground-vehicle shoreline clamp and flies over ocean (x > 3 wu). */
+            assert(hc_match_begin(&match, &v_cfg) == HC_OK);
+            assert(hc_match_warthog_add(&match, 301, (HcCollisionPoint){ONE / 2, 0, 2 * ONE + ONE / 2}, 0, &ban_src) == HC_OK);
+            match.warthogs[0].driver = 0;
+            controls[0] = (HcActions){.move_y = HC_AXIS_ONE};
+            for (unsigned t = 0; t < 60; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            assert(match.warthogs[0].motion.position.x > 3 * ONE);
+
+            /* Attempting to dismount Banshee over deep ocean (floor z < min_walkable_z) must be rejected! */
+            match.warthogs[0].motion.position = (HcCollisionPoint){3 * ONE + ONE / 2, 0, ONE + ONE / 2};
+            match.actors[0].position = match.warthogs[0].motion.position;
+            controls[0] = (HcActions){.pressed = HC_ACTION_BIT(HC_USE)};
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            assert(hc_match_vehicle_occupant(&match, 0, NULL) == &match.warthogs[0]);
+        }
+#endif
+    }
+
+    /* 3. Overhang / capsule recovery: downward -Z recovery drops capsule clear of ceiling overhang. */
+    {
+        uint8_t oh_data[104];
+        HcCollisionWireView oh_view;
+        overhang_fixture(oh_data, &oh_view);
+        const HcSweepBody body = {rules.biped.radius, rules.biped.height[0]}; /* r=0.20, h=0.75 */
+        /* Feet at z = +0.05 wu -> head at +0.80 wu overlaps ceiling at +0.70 wu by 0.10 wu (> 64). */
+        const HcCollisionPoint stuck = {0, 0, ONE / 20};
+        HcCollisionPoint clear = stuck;
+        assert(hc_collision_recover(&oh_view, stuck, body, 64, config.collision_scratch, &clear) == HC_NOT_READY);
+        assert(hc_collision_recover(&oh_view, stuck, body, body.radius, config.collision_scratch, &clear) == HC_OK);
+        assert(clear.z < stuck.z);
+        HcSweepHit check;
+        assert(hc_collision_sweep(&oh_view, clear, clear, body, config.collision_scratch, &check) == HC_OK && !check.hit);
+
+        /* In live simulation, actor starting with head overlapping overhang recovers cleanly via move_capsule! */
+        HcMatchSpawn oh_spawn[1] = {{{0, 0, -ONE / 2}, 0, 0}};
+        HcMatchConfig oh_cfg = config;
+        oh_cfg.collision = &oh_view;
+        oh_cfg.spawns = oh_spawn;
+        oh_cfg.spawn_count = 1;
+        oh_cfg.roster = (HcRoster){1, 0, HC_GAMEPLAY};
+        oh_cfg.bots_enabled = 0;
+        assert(hc_match_begin(&match, &oh_cfg) == HC_OK);
+        match.actors[0].position = stuck;
+        match.actors[0].grounded = 0;
+        controls[0] = (HcActions){.move_y = HC_AXIS_ONE};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(match.actors[0].position.z < stuck.z && match.actors[0].position.x > 0);
+    }
+
+    /* 4. Non-levitating pickup floor snapping + levitate flag preservation + dropped weapon snap. */
+    {
+        HcMatchRules prules = rules;
+        HcMatchPowerupRules ppow = {
+            .overshield_ticks = 10, .camo_ticks = 10,
+            .overshield_amount = 50 * ONE, .health_pack_amount = 50 * ONE,
+            .health_datum = 0x1111u, .overshield_datum = 0x2222u, .camo_datum = 0x3333u
+        };
+        prules.powerups = &ppow;
+        prules.pickup_radius = ONE / 2;
+        prules.weapons[HC_PISTOL].weapon_datum = 0x5555u;
+        prules.grenades[HC_FRAG] = (HcMatchGrenadeRules){0x7777u, ONE / 10, 4, 0};
+        prules.grenades[HC_PLASMA_GRENADE] = (HcMatchGrenadeRules){0x8888u, ONE / 10, 4, 0};
+
+        /* 5 pickups: 0=floating non-lev weap, 1=floating lev powerup, 2=sunken non-lev weap,
+                      3=floating non-lev frag, 4=floating lev plasma */
+        uint8_t pbuf[5 * HC_MAP_PICKUP_BYTES] = {0};
+        uint8_t ibuf[5 * HC_MAP_ITEM_BYTES] = {0};
+        const int32_t zs[5] = {5 * ONE / 4, 5 * ONE / 4, -ONE / 50, ONE, ONE};
+        const uint32_t flags[5] = {0u, 1u, 0u, 0u, 1u};
+        const uint32_t datums[5] = {0x5555u, 0x2222u, 0x5555u, 0x7777u, 0x8888u};
+        const uint32_t classes[5] = {
+            UINT32_C(0x77656170), UINT32_C(0x65716970), UINT32_C(0x77656170),
+            UINT32_C(0x65716970), UINT32_C(0x65716970)
+        };
+        for (unsigned i = 0; i < 5; ++i) {
+            uint8_t *p = pbuf + i * HC_MAP_PICKUP_BYTES;
+            uint8_t *it = ibuf + i * HC_MAP_ITEM_BYTES;
+            put_u32(p + 0, (uint32_t)(ONE));
+            put_u32(p + 4, 0);
+            put_u32(p + 8, (uint32_t)zs[i]);
+            put_u32(p + 12, i);
+            put_u32(p + 16, flags[i]);
+            put_u32(p + 20, i + 1u);
+            put_u32(p + 24, i);
+            put_u32(p + 28, 1);
+            put_u16(p + 36, 10);
+            put_u16(p + 40, 12); /* ALL_GAMES */
+            put_u16(p + 48, HC_MAP_PICKUP_SLAYER);
+            put_u32(it + 0, i + 1u);
+            put_u32(it + 4, 0);
+            put_u32(it + 8, datums[i]);
+            put_u32(it + 12, classes[i]);
+            put_u32(it + 16, UINT32_C(0x3f800000));
+        }
+        HcMapPickupTable ptable = {pbuf, ibuf, 5, 5};
+        HcMatchWeaponSite wsites[4];
+        HcMatchGrenadeSite gsites[4];
+        size_t wcount = 0, gcount = 0;
+        assert(hc_match_prepare_weapon_sites(&ptable, &prules, wsites, 4, &wcount) == HC_OK && wcount == 3);
+        assert(hc_match_prepare_grenade_sites(&ptable, &prules, gsites, 4, &gcount) == HC_OK && gcount == 2);
+        assert(!(wsites[0].has_alt & HC_SITE_FLAG_LEVITATE));
+        assert((wsites[1].has_alt & HC_SITE_FLAG_LEVITATE) != 0);
+        assert(!(wsites[2].has_alt & HC_SITE_FLAG_LEVITATE));
+        assert(gsites[0].levitate == 0 && gsites[1].levitate == 1);
+
+        assert(hc_match_snap_pickups_to_floor(config.collision, config.collision_scratch,
+                                              wsites, wcount, gsites, gcount) == HC_OK);
+        /* Non-levitating floating & sunken sites snap onto z = 0 floor; levitating stay untouched! */
+        assert(wsites[0].position.z >= 0 && wsites[0].position.z <= 64);
+        assert(wsites[1].position.z == 5 * ONE / 4);
+        assert(wsites[2].position.z >= 0 && wsites[2].position.z <= 64);
+        assert(gsites[0].position.z >= 0 && gsites[0].position.z <= 64);
+        assert(gsites[1].position.z == ONE);
+
+        /* Mid-air dropped weapon snaps down onto collision floor. */
+        HcMatchConfig dcfg = config;
+        dcfg.rules = &prules;
+        dcfg.roster = (HcRoster){2, 0, HC_GAMEPLAY};
+        dcfg.bots_enabled = 0;
+        dcfg.weapon_sites = wsites;
+        dcfg.weapon_site_count = wcount;
+        dcfg.grenade_sites = gsites;
+        dcfg.grenade_site_count = gcount;
+        assert(hc_match_begin(&match, &dcfg) == HC_OK);
+        match.actors[1].position = (HcCollisionPoint){2 * ONE, 0, 2 * ONE};
+        match.actors[1].shields = 0;
+        match.actors[1].vitality = 10 * ONE;
+        match.projectiles[0] = (HcMatchProjectile){
+            .position = {ONE, 0, 2 * ONE + ONE / 2}, .velocity = {2 * ONE, 0, 0},
+            .range_left = 4 * ONE, .owner_generation = match.actors[0].generation,
+            .active = 1, .owner = 0, .weapon = HC_PISTOL
+        };
+        memset(controls, 0, sizeof(controls));
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(!match.actors[1].alive);
+        assert(match.dropped_weapons[0].active);
+        assert(match.dropped_weapons[0].position.z >= 0 && match.dropped_weapons[0].position.z <= 64);
     }
 }
 
@@ -3423,6 +3814,7 @@ int main(void) {
     flesh_hit_los_and_vehicle_visual_contract(config);
     combat_responsiveness_and_grenade_fallback_contract(config);
     track1_gameplay_contracts(config);
+    rc_v21_bounds_nav_and_pickups_contract(config);
 #ifdef HC_MATCH_WARTHOGS
     vehicle_multiclass_contract(config);
 #endif
@@ -3567,8 +3959,8 @@ int main(void) {
         assert(events.items[0].kind == HC_MATCH_TELEPORTED && match.actors[0].position.x == 2*ONE);
     }
     {
-        const HcMatchGrenadeSite sites[] = {{{0, 0, ONE/8}, 3, 4, HC_FRAG},
-                                            {{0, 0, ONE/8}, 5, 9, HC_PLASMA_GRENADE}};
+        const HcMatchGrenadeSite sites[] = {{{0, 0, ONE/8}, 3, 4, HC_FRAG, 0},
+                                            {{0, 0, ONE/8}, 5, 9, HC_PLASMA_GRENADE, 0}};
         rules.pickup_radius = ONE/2;
         rules.grenades[HC_FRAG] = (HcMatchGrenadeRules){1, ONE/10, 2, 1};
         rules.grenades[HC_PLASMA_GRENADE] = (HcMatchGrenadeRules){2, ONE/10, 2, 0};

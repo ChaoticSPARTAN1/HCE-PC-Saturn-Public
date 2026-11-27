@@ -190,7 +190,13 @@ typedef struct {
 } HcMatchRules;
 
 typedef struct { HcCollisionPoint position; uint8_t available; } HcMatchPortalLanding;
-typedef struct { HcCollisionPoint position; uint32_t respawn_period; uint16_t source_index; uint8_t grenade; } HcMatchGrenadeSite;
+enum { HC_SITE_FLAG_HAS_ALT = 1u, HC_SITE_FLAG_LEVITATE = 2u };
+typedef struct {
+    HcCollisionPoint position;
+    uint32_t respawn_period;
+    uint16_t source_index;
+    uint8_t grenade, levitate;
+} HcMatchGrenadeSite;
 typedef struct {
     HcCollisionPoint position;
     uint32_t respawn_period;
@@ -231,6 +237,8 @@ typedef struct {
     size_t weapon_site_count;
     HcCollisionPoint hill_position;
     int32_t hill_radius;
+    int32_t min_walkable_z, void_kill_z;
+    uint8_t has_min_walkable_z, has_void_kill_z, void_ledge_guard;
 } HcMatchConfig;
 
 enum { HC_MATCH_SHIELD_HIT = 1, HC_MATCH_SHIELD_DEPLETED = 2, HC_MATCH_FLESH_HIT = 4 };
@@ -381,6 +389,10 @@ HcStatus hc_match_prepare_weapon_sites(const HcMapPickupTable *, const HcMatchRu
     HcMatchWeaponSite *, size_t capacity, size_t *count);
 HcStatus hc_match_prepare_weapon_sites_for_variant(const HcMapPickupTable *, const HcMatchRules *,
     HcMatchVariant variant, HcMatchWeaponSite *, size_t capacity, size_t *count);
+/* Snap non-levitating pickup sites down onto the collision floor. */
+HcStatus hc_match_snap_pickups_to_floor(const HcCollisionWireView *collision,
+    HcSweepScratch *scratch, HcMatchWeaponSite *weapons, size_t weapon_count,
+    HcMatchGrenadeSite *grenades, size_t grenade_count);
 /* Query the active permutation (primary or alternate) at a weapon/powerup site. */
 void hc_match_weapon_site_current(const HcMatch *match, size_t index, uint8_t *kind, uint8_t *weapon);
 HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config);

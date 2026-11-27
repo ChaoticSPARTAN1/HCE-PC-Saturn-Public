@@ -1303,7 +1303,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         objects.append(obj)
     run(cc, "-m2", "-mb", "-c", engine / "start.S", "-o", out / "start.o")
     elf = out / "scene.elf"
-    link_opt = ["-Os", "-fno-inline-small-functions"] if combined_menu else []
+    link_opt = ["-Os", "-fno-inline-small-functions", "-fno-ipa-cp-clone"] if combined_menu else []
     run(cc, "-m2", "-mb", "-flto", *link_opt, "-nostartfiles",
         "-Wl,-T," + str(dep / "Compiler/COMMON/jo.linker"),
         "-Wl,-Map," + str(out / "scene.map"), "-Wl,-e,___Start", out / "start.o", *objects, "-o", elf)

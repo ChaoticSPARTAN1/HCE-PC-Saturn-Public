@@ -17,7 +17,8 @@ enum {
     HC_SATURN_PICKUP_SLOT_CAMO = 14,
     HC_SATURN_PICKUP_MAX_VRAM_BYTES = 9600,
     HC_SATURN_PICKUP_MAX_SOLO = 24,
-    HC_SATURN_PICKUP_MAX_SPLIT = 16
+    HC_SATURN_PICKUP_MAX_SPLIT = 16,
+    HC_SATURN_PICKUP_LOS_WORDS = 6
 };
 
 enum {
@@ -46,7 +47,13 @@ typedef struct {
     int end_sprite;
     uint8_t edition;
     bool ready;
-    uint8_t pad[2];
+    uint8_t los_ready_mask;
+    uint8_t pad;
+    HcCollisionPoint los_eye[HC_VIEWS];
+    uint32_t los_valid[HC_VIEWS][HC_SATURN_PICKUP_LOS_WORDS];
+    uint32_t los_vis[HC_VIEWS][HC_SATURN_PICKUP_LOS_WORDS];
+    uint32_t los_tick[HC_VIEWS];
+    const void *los_collision;
 } HcSaturnPickupLayer;
 
 /* Query exact VDP1 VRAM bytes (<= 9,600 B) and Jo sprite ID count (1) for PICKUPS.HCP. */
@@ -64,9 +71,9 @@ HcStatus hc_saturn_pickups_close(HcSaturnPickupLayer *layer);
 /* Override VDP1 command-list headroom ceiling (e.g. PROBE_COMMAND_CAPACITY). */
 void hc_saturn_pickups_set_command_budget(HcSaturnPickupLayer *layer, uint32_t command_budget);
 
-/* Stage depth-sorted, distance-culled, nearest-first map pickups (weapon sites,
-   health/overshield/camo powerups, grenade sites, and dropped weapons) for one view. */
-HcStatus hc_saturn_pickups_stage(const HcSaturnPickupLayer *layer, const HcMatch *match,
+/* Stage depth-sorted, distance-culled, BSP-LOS-occluded, nearest-first map pickups
+   (weapon sites, health/overshield/camo powerups, grenade sites, and dropped weapons). */
+HcStatus hc_saturn_pickups_stage(HcSaturnPickupLayer *layer, const HcMatch *match,
                                  uint8_t view, HcCollisionPoint camera,
                                  uint8_t split_screen, unsigned *staged_count);
 

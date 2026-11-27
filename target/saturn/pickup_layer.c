@@ -2,6 +2,7 @@
 
 #include <string.h>
 #include "disc_io.h"
+#include "hc/collision_sweep.h"
 #include "hc/map_bank.h"
 #include "scene_transaction.h"
 
@@ -13,8 +14,11 @@
 #define HC_PICKUP_OS
 #endif
 
-_Static_assert(sizeof(HcSaturnPickupLayer) <= 512u,
-               "HcSaturnPickupLayer must stay under 512 bytes in High WRAM .bss");
+_Static_assert(sizeof(HcSaturnPickupLayer) <= 600u,
+               "HcSaturnPickupLayer must stay within High WRAM .bss budget");
+_Static_assert(HC_MATCH_WEAPON_SITES + HC_MATCH_GRENADE_SITES + HC_MATCH_DROPPED_WEAPONS <=
+               HC_SATURN_PICKUP_LOS_WORDS * 32u,
+               "Pickup LOS bitset must cover all pickup sites");
 _Static_assert(HC_DISC_SECTOR_BYTES == 2048u,
                "Sector shift arithmetic assumes 2048-byte CD sectors");
 
@@ -33,14 +37,23 @@ enum {
     CULL_WEAPON_SQ_Q8 = (uint32_t)CULL_WEAPON_Q8 * (uint32_t)CULL_WEAPON_Q8,
     CULL_GRENADE_SQ_Q8 = (uint32_t)CULL_GRENADE_Q8 * (uint32_t)CULL_GRENADE_Q8,
     /* Floor lift offsets in Q16.16 Halo world units. */
-    LIFT_GROUND_Q16 = 5243,  /* +0.08 wu */
-    LIFT_POWERUP_Q16 = 11796 /* +0.18 wu */
+    LIFT_GROUND_Q16 = 655,   /* +0.01 wu */
+    LIFT_POWERUP_Q16 = 1311, /* +0.02 wu */
+    /* Per-view BSP LOS occlusion cache thresholds. */
+    LOS_MOVE_THRESHOLD_Q16 = 12288u, /* 0.1875 wu Manhattan distance */
+    LOS_TTL_TICKS = 16u,
+    LOS_CLEAR_FRACTION = 65024u,     /* 99.22%: blocks thin-wall bleed */
+    LOS_PROBE_BUDGET = 6u,           /* Max BSP LOS sweeps per view/frame */
+    LOS_PROBE_BUDGET_BOOT = 16u,     /* Initial visibility warm-up budget */
+    LOS_PROBE_MIN_HALF_H_Q16 = 4096, /* 0.0625 wu */
+    LOS_SITE_GRENADE_BASE = HC_MATCH_WEAPON_SITES,
+    LOS_SITE_DROP_BASE = HC_MATCH_WEAPON_SITES + HC_MATCH_GRENADE_SITES
 };
 
-/* Smooth 16-entry hover bob offset in Q16.16 (+/-0.035 wu) for Overshield & Active Camo. */
+/* Subtle 16-entry hover bob offset in Q16.16 (+/-0.0075 wu) for Overshield & Active Camo. */
 static const int16_t k_powerup_bob_q16[16] = {
-        0,   878,  1622,  2119,  2294,  2119,  1622,   878,
-        0,  -878, -1622, -2119, -2294, -2119, -1622,  -878
+        0,   188,   348,   455,   492,   455,   348,   188,
+        0,  -188,  -348,  -455,  -492,  -455,  -348,  -188
 };
 
 typedef struct {
@@ -349,10 +362,49 @@ static bool within_cull_q8(HcCollisionPoint pos, HcCollisionPoint camera,
     return dsq <= max_sq_q8;
 }
 
-static void try_insert_pickup(const HcSaturnPickupLayer *layer, const int32_t matrix[12],
+static uint32_t point_manhattan(HcCollisionPoint a, HcCollisionPoint b)
+{
+    const uint32_t dx = a.x >= b.x ? (uint32_t)a.x - (uint32_t)b.x : (uint32_t)b.x - (uint32_t)a.x;
+    const uint32_t dy = a.y >= b.y ? (uint32_t)a.y - (uint32_t)b.y : (uint32_t)b.y - (uint32_t)a.y;
+    const uint32_t dz = a.z >= b.z ? (uint32_t)a.z - (uint32_t)b.z : (uint32_t)b.z - (uint32_t)a.z;
+    return dx + dy + dz;
+}
+
+static bool pickup_bsp_visible(HcSaturnPickupLayer *layer, const HcMatch *match,
+                               uint8_t view, unsigned site_id,
+                               HcCollisionPoint camera, HcCollisionPoint probe,
+                               unsigned *los_budget)
+{
+    if (!match->config.collision || !match->config.collision_scratch)
+        return true;
+    const bool use_cache = site_id < (unsigned)LOS_SITE_DROP_BASE;
+    const unsigned word = site_id >> 5u;
+    const uint32_t bit = 1u << (site_id & 31u);
+    if (use_cache && (layer->los_valid[view][word] & bit))
+        return (layer->los_vis[view][word] & bit) != 0u;
+    if (use_cache && *los_budget == 0u)
+        return (layer->los_vis[view][word] & bit) != 0u;
+    if (*los_budget > 0u) --(*los_budget);
+
+    HcSweepHit hit = {0};
+    const HcStatus st = hc_collision_sweep(match->config.collision, camera, probe,
+                                           (HcSweepBody){0, 0},
+                                           match->config.collision_scratch, &hit);
+    const bool visible = (st != HC_OK) || !hit.hit || hit.fraction >= LOS_CLEAR_FRACTION;
+    if (use_cache) {
+        layer->los_valid[view][word] |= bit;
+        if (visible) layer->los_vis[view][word] |= bit;
+        else layer->los_vis[view][word] &= ~bit;
+    }
+    return visible;
+}
+
+static void try_insert_pickup(HcSaturnPickupLayer *layer, const HcMatch *match, uint8_t view,
+                              unsigned site_id, const int32_t matrix[12],
                               const jo_vdp1_window *window, HcCollisionPoint camera,
                               HcCollisionPoint pos, uint8_t slot, uint32_t tick, uint8_t phase,
-                              PickupCandidate *nearest, unsigned *count, unsigned cap)
+                              PickupCandidate *nearest, unsigned *count, unsigned cap,
+                              unsigned *los_budget)
 {
     if (slot >= HC_SATURN_PICKUP_SLOTS) return;
     const HcSaturnPickupSlot *s = &layer->slots[slot];
@@ -389,6 +441,13 @@ static void try_insert_pickup(const HcSaturnPickupLayer *layer, const int32_t ma
 
     unsigned cnt = *count;
     if (cnt == cap && depth >= nearest[cnt - 1u].depth) return;
+
+    int32_t half_vis_h = s->extent.anchor_y >> 1;
+    if (half_vis_h < LOS_PROBE_MIN_HALF_H_Q16) half_vis_h = LOS_PROBE_MIN_HALF_H_Q16;
+    const HcCollisionPoint probe = { pos.x, pos.y, pos.z + half_vis_h };
+    if (!pickup_bsp_visible(layer, match, view, site_id, camera, probe, los_budget))
+        return;
+
     unsigned ins = (cnt < cap) ? cnt++ : (cap - 1u);
     while (ins && depth < nearest[ins - 1u].depth) {
         nearest[ins] = nearest[ins - 1u];
@@ -407,7 +466,7 @@ static void try_insert_pickup(const HcSaturnPickupLayer *layer, const int32_t ma
     *count = cnt;
 }
 
-HC_PICKUP_OS HcStatus hc_saturn_pickups_stage(const HcSaturnPickupLayer *layer, const HcMatch *match,
+HC_PICKUP_OS HcStatus hc_saturn_pickups_stage(HcSaturnPickupLayer *layer, const HcMatch *match,
                                               uint8_t view, HcCollisionPoint camera,
                                               uint8_t split_screen, unsigned *staged_count)
 {
@@ -433,6 +492,28 @@ HC_PICKUP_OS HcStatus hc_saturn_pickups_stage(const HcSaturnPickupLayer *layer, 
     unsigned count = 0u;
     const uint32_t tick = match->tick;
 
+    /* Maintain compact per-view BSP LOS cache (invalidates on >0.25 wu move or >=15 ticks). */
+    const void *col_data = match->config.collision ? match->config.collision->data : NULL;
+    if (layer->los_collision != col_data) {
+        layer->los_collision = col_data;
+        layer->los_ready_mask = 0u;
+        memset(layer->los_valid, 0, sizeof(layer->los_valid));
+        memset(layer->los_vis, 0, sizeof(layer->los_vis));
+    }
+    const uint8_t view_bit = (uint8_t)(1u << view);
+    const bool cold_view = !(layer->los_ready_mask & view_bit) || tick == 0u;
+    if (cold_view ||
+        point_manhattan(camera, layer->los_eye[view]) > LOS_MOVE_THRESHOLD_Q16 ||
+        tick < layer->los_tick[view] ||
+        (tick - layer->los_tick[view]) >= LOS_TTL_TICKS) {
+        layer->los_eye[view] = camera;
+        layer->los_tick[view] = tick;
+        layer->los_ready_mask |= view_bit;
+        memset(layer->los_valid[view], 0, sizeof(layer->los_valid[view]));
+        if (cold_view) memset(layer->los_vis[view], 0, sizeof(layer->los_vis[view]));
+    }
+    unsigned los_budget = cold_view ? (unsigned)LOS_PROBE_BUDGET_BOOT : (unsigned)LOS_PROBE_BUDGET;
+
     /* 1. Authored map weapon & powerup pickup sites (disappear on pickup, return on respawn). */
     if (match->config.weapon_sites && match->config.weapon_site_count) {
         size_t n = match->config.weapon_site_count;
@@ -452,8 +533,9 @@ HC_PICKUP_OS HcStatus hc_saturn_pickups_stage(const HcSaturnPickupLayer *layer, 
             } else if (site_kind == HC_PICKUP_CAMO) {
                 slot = HC_SATURN_PICKUP_SLOT_CAMO;
             }
-            try_insert_pickup(layer, matrix, window, camera, site->position, slot,
-                              tick, (uint8_t)((i * 3u) & 15u), nearest, &count, cap);
+            try_insert_pickup(layer, match, view, (unsigned)i, matrix, window, camera,
+                              site->position, slot, tick, (uint8_t)((i * 3u) & 15u),
+                              nearest, &count, cap, &los_budget);
         }
     }
 
@@ -467,8 +549,9 @@ HC_PICKUP_OS HcStatus hc_saturn_pickups_stage(const HcSaturnPickupLayer *layer, 
             uint8_t slot = HC_SATURN_PICKUP_SLOTS;
             if (site->grenade == HC_FRAG) slot = HC_SATURN_PICKUP_SLOT_FRAG;
             else if (site->grenade == HC_PLASMA_GRENADE) slot = HC_SATURN_PICKUP_SLOT_PLASMA;
-            try_insert_pickup(layer, matrix, window, camera, site->position, slot,
-                              tick, 0u, nearest, &count, cap);
+            try_insert_pickup(layer, match, view, (unsigned)LOS_SITE_GRENADE_BASE + (unsigned)i,
+                              matrix, window, camera, site->position, slot, tick, 0u,
+                              nearest, &count, cap, &los_budget);
         }
     }
 
@@ -477,9 +560,13 @@ HC_PICKUP_OS HcStatus hc_saturn_pickups_stage(const HcSaturnPickupLayer *layer, 
         const HcMatchDroppedWeapon *drop = &match->dropped_weapons[i];
         if (!drop->active || tick >= drop->despawn_at) continue;
         if (drop->weapon.id >= HC_WEAPONS) continue;
-        try_insert_pickup(layer, matrix, window, camera, drop->position, drop->weapon.id,
-                          tick, 0u, nearest, &count, cap);
+        try_insert_pickup(layer, match, view, (unsigned)LOS_SITE_DROP_BASE + i,
+                          matrix, window, camera, drop->position, drop->weapon.id,
+                          tick, 0u, nearest, &count, cap, &los_budget);
     }
+
+    int min_key = (int)(__jo_vdp1_near_z >> 16) + __jo_vdp1_depth_bias;
+    if (min_key < 2) min_key = 2;
 
     unsigned emitted = 0u;
     for (unsigned i = 0u; i < count; ++i) {
@@ -500,9 +587,12 @@ HC_PICKUP_OS HcStatus hc_saturn_pickups_stage(const HcSaturnPickupLayer *layer, 
             .xa = c->x0, .ya = c->y0,
             .xc = c->x1, .yc = c->y1
         };
-        const int key = (int)c->depth + __jo_vdp1_depth_bias;
-        HcStatus st = hc_saturn_scene_append(&cmd,
-            key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
+        /* Bias confirmed-LOS grounded pickups slightly closer so large floor quads never overdraw them,
+           while clamping >= min_key (>= 2) so 1P viewmodel (0) and muzzle flash (1) always win. */
+        int key_raw = (int)c->depth + __jo_vdp1_depth_bias - 2;
+        if (key_raw < min_key) key_raw = min_key;
+        const uint16_t key = key_raw > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key_raw;
+        HcStatus st = hc_saturn_scene_append(&cmd, key);
         if (st != HC_OK) return st;
         ++emitted;
     }

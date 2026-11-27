@@ -1,4 +1,4 @@
-"""Generate hardware-accurate Sega Saturn controller layout diagrams (RC v20).
+"""Generate hardware-accurate Sega Saturn controller layout diagrams (RC v21).
 
 Outputs clean, zero-metadata PNG diagrams for:
   - assets/ui/controller-mk80117-3d-pad.png    (3D Control Pad / MK-80117)
@@ -365,7 +365,7 @@ def draw_header_and_footer(canvas: Image.Image, title: str, subtitle: str, badge
     # Footer bar
     d.rectangle([0, (H - 34) * SCALE, SW, SH], fill=(6, 12, 22, 235))
     d.line([(0, (H - 34) * SCALE), (SW, (H - 34) * SCALE)], fill=(44, 88, 132, 200), width=SCALE)
-    foot = "HCE+PC-Saturn Homebrew (RC v20)  |  Both controllers supported in Port 1 or Port 2 in any pairing  |  Per-player presets in OPTIONS"
+    foot = "HCE+PC-Saturn Homebrew (RC v21)  |  Both controllers supported in Port 1 or Port 2 in any pairing  |  Per-player presets in OPTIONS"
     d.text((28 * SCALE, (H - 25) * SCALE), foot, font=f_foot, fill=(136, 174, 206, 255))
     canvas.alpha_composite(ov)
 
@@ -414,7 +414,7 @@ def render_mk80117(out_path: Path) -> None:
         img,
         "SATURN 3D CONTROL PAD  (MK-80117)",
         "Analog 3D Thumbpad  +  D-Pad Quick Actions (Both Presets)  +  Analog L/R Triggers  +  8-Wedge Radial Wheel",
-        "RC v20  •  ANALOG + DIGITAL",
+        "RC v21  •  ANALOG + DIGITAL",
     )
 
     cx, cy = 700.0, 382.0
@@ -647,7 +647,7 @@ def render_mk80116(out_path: Path) -> None:
         img,
         "SATURN STANDARD 6-BUTTON PAD  (MK-80116)",
         "Classic Model-2 Ergonomic Layout  +  Dedicated Combat Buttons  +  8-Wedge Quick-Select Radial Wheel",
-        "RC v20  •  6-BUTTON DIGITAL",
+        "RC v21  •  6-BUTTON DIGITAL",
     )
 
     cx, cy = 700.0, 384.0

@@ -6,9 +6,9 @@
 #include "weapon_impact_layer.h"
 
 enum {
-    IMPACT_LAYERS = 10,
+    IMPACT_LAYERS = 6,
     IMPACT_FRAMES = 30,
-    DECAL_LAYERS = 10,
+    DECAL_LAYERS = 6,
     MAX_VISIBLE_DECALS = 3,
     MAX_VISIBLE_DECALS_SPLIT = 2,
     MAX_VISIBLE_IMPACTS = 6,

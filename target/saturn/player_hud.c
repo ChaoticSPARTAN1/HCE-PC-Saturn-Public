@@ -63,7 +63,6 @@ typedef struct {
     uint16_t waypoint_pixels[HC_HUMANS][WAYPOINT_EDGE * WAYPOINT_EDGE];
     jo_vdp1_window waypoints[HC_HUMANS], visible_waypoints[HC_HUMANS];
     ScoreList score[HC_HUMANS];
-    uint8_t score_coverage[HC_HUMANS][SCORE_HEIGHT][(SCORE_WIDTH + 7) / 8];
     jo_vdp1_window scores[HC_HUMANS], visible_scores[HC_HUMANS];
     uint32_t score_seconds[HC_HUMANS], score_revision[HC_HUMANS];
     uint16_t drawn[HC_HUMANS][HUD_REGIONS];
@@ -154,25 +153,15 @@ static void score_pixel(void *context, int x, int y, uint16_t color, unsigned al
     const unsigned g = div255((color >> 5 & 31u) * alpha);
     const unsigned b = div255((color >> 10 & 31u) * alpha);
     destination->target[(unsigned)y * JO_VDP2_WIDTH + x] = JO_COLOR_SATURN_RGB(r,g,b);
-    plane.score_coverage[destination->eye][y][(unsigned)x / 8] |= 1u << (x & 7);
 }
 
 static void copy_score(const jo_vdp1_window *clip, unsigned eye, bool clear) {
     if (clip->right < clip->left) return;
-    volatile uint16_t *target = (volatile uint16_t *)JO_VDP2_VRAM_A0 + (unsigned)clip->top * JO_VDP2_WIDTH + clip->left;
     if (clear) {
-        for (unsigned row = 0; row < SCORE_HEIGHT; ++row) {
-            uint8_t *coverage = plane.score_coverage[eye][row];
-            for (unsigned group = 0; group < (SCORE_WIDTH + 7) / 8; ++group) {
-                const unsigned mask = coverage[group];
-                if (!mask) continue;
-                coverage[group] = 0;
-                for (unsigned bit = 0; bit < 8; ++bit)
-                    if (mask & (1u << bit)) target[row * JO_VDP2_WIDTH + group * 8 + bit] = 0;
-            }
-        }
+        copy_region(clip, NULL, false);
         return;
     }
+    volatile uint16_t *target = (volatile uint16_t *)JO_VDP2_VRAM_A0 + (unsigned)clip->top * JO_VDP2_WIDTH + clip->left;
     const ScoreList *score = &plane.score[eye];
     ScoreDestination destination = {target, eye};
     for (unsigned i = 0; i < score->count; ++i) {
@@ -1115,7 +1104,6 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_plane(const HcSat
     }
     memset(plane.painted, 0, sizeof(plane.painted));
     memset(plane.drawn, 0, sizeof(plane.drawn));
-    memset(plane.score_coverage, 0, sizeof(plane.score_coverage));
     plane.waypoint_dirty = 0;
     plane.score_dirty = 0;
     plane.damage_dirty = 0;

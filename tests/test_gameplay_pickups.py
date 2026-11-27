@@ -29,6 +29,8 @@ from installer.gameplay_pickups import (
     PICKUPS_TABLE_OFFSET,
     PICKUPS_VERSION,
     PickupSlotData,
+    _measure_opaque_bounds,
+    _world_extent_for_slot,
     build_pickup_sprite_bundle,
     encode_pickup_bank,
     render_pickup_preview_png,
@@ -168,6 +170,35 @@ class PickupBankPackingTests(unittest.TestCase):
             self.assertGreater(w, 0)
             self.assertGreater(h, 0)
 
+    def test_pixel_grounded_anchors_and_retail_powerup_sizing(self):
+        # Simulate a 40x24 weapon sprite with opaque pixels on rows [10..22], cols [2..37].
+        w, h = 40, 24
+        pixels = [0] * (w * h)
+        c = rgb555(180, 180, 190)
+        for py in range(10, 23):
+            for px in range(2, 38):
+                pixels[py * w + px] = c
+        ob = _measure_opaque_bounds(pixels, w, h, 1)
+        self.assertEqual(ob, (2, 37, 10, 22))
+        ww, wh, ax, ay = _world_extent_for_slot(6, w, h, ((0.0, 0.388), (0.0, 0.030), (0.0, 0.082)), ob)
+        self.assertGreaterEqual(ax, 0)
+        self.assertLessEqual(ax, ww)
+        self.assertGreaterEqual(ay, 0)
+        self.assertLessEqual(ay, wh)
+        vis_bottom_wu = (wh / 65536.0) * ((ob[3] + 1.0) / float(h))
+        self.assertAlmostEqual(ay / 65536.0, vis_bottom_wu, delta=0.001)
+        # Retail-proportional Shotgun (~0.42 wu), Health Pack (~0.24 wu), Overshield (<=0.31), Camo (<=0.36).
+        self.assertAlmostEqual(ww / 65536.0, 0.42, delta=0.03)
+        hp_w, hp_h, _, _ = _world_extent_for_slot(12, 24, 24, ((0.0, 0.16), (0.0, 0.20), (0.0, 0.08)))
+        self.assertLessEqual(hp_h / 65536.0, 0.28)
+        self.assertAlmostEqual(hp_w / 65536.0, 0.24, delta=0.02)
+        os_w, os_h, _, _ = _world_extent_for_slot(13, 32, 32, ((0.0, 0.238), (0.0, 0.238), (0.0, 0.238)))
+        self.assertLessEqual(os_h / 65536.0, 0.31)
+        self.assertGreaterEqual(os_w / 65536.0, 0.26)
+        cm_w, cm_h, _, _ = _world_extent_for_slot(14, 32, 32, ((0.0, 0.308), (0.0, 0.308), (0.0, 0.307)))
+        self.assertLessEqual(cm_h / 65536.0, 0.36)
+        self.assertGreaterEqual(cm_w / 65536.0, 0.30)
+
 
 class PickupCLayerContractTests(unittest.TestCase):
     def test_c_constants_and_vdp1_discipline(self):
@@ -195,6 +226,12 @@ class PickupCLayerContractTests(unittest.TestCase):
             "HC_PICKUP_HEALTH",
             "HC_PICKUP_OVERSHIELD",
             "HC_PICKUP_CAMO",
+            "LIFT_GROUND_Q16 = 655",
+            "LIFT_POWERUP_Q16 = 1311",
+            "hc_collision_sweep",
+            "LOS_CLEAR_FRACTION",
+            "los_valid",
+            "los_vis",
         ):
             self.assertIn(sym, c_text)
 
@@ -305,7 +342,9 @@ class OwnedSourceCookIntegrationTests(unittest.TestCase):
             self.assertEqual(summary["jo_sprites_per_edition"], 1)
 
             # Verify retail Halo CE swapped powerup model resolution via eqip.model dependency!
-            for ed in ("xbox", "pc"):
+            bank_bytes = bank_path.read_bytes()
+            _, _, _, _, _, xb_off, pc_off, _, _ = PICKUPS_HEADER.unpack_from(bank_bytes, 0)
+            for ed_idx, (ed, slab_off) in enumerate((("xbox", xb_off), ("pc", pc_off))):
                 slots = {row["slot"]: row for row in report["editions"][ed]["slots"]}
                 self.assertEqual(slots[13]["tag_path"], "powerups\\over shield")
                 self.assertEqual(slots[13]["model_path"], "powerups\\active camoflage\\active camoflage")
@@ -313,12 +352,42 @@ class OwnedSourceCookIntegrationTests(unittest.TestCase):
                 self.assertEqual(slots[14]["model_path"], "powerups\\over shield\\over shield")
                 self.assertEqual(slots[12]["tag_path"], "powerups\\health pack")
                 self.assertEqual(slots[12]["model_path"], "powerups\\healthpack\\healthpack")
-                # Check readable world dimensions floor.
+                # Check retail-proportional world extents (no oversized powerups).
                 self.assertGreaterEqual(slots[10]["world_extent_q16"][0], fixed(0.18))
                 self.assertGreaterEqual(slots[11]["world_extent_q16"][0], fixed(0.18))
-                self.assertGreaterEqual(slots[0]["world_extent_q16"][0], fixed(0.30))
-                self.assertGreaterEqual(slots[13]["world_extent_q16"][0], fixed(0.35))
-                self.assertGreaterEqual(slots[14]["world_extent_q16"][0], fixed(0.35))
+                self.assertGreaterEqual(slots[0]["world_extent_q16"][0], fixed(0.24))
+                self.assertLessEqual(slots[12]["world_extent_q16"][1], fixed(0.28))
+                self.assertLessEqual(slots[13]["world_extent_q16"][1], fixed(0.31))
+                self.assertLessEqual(slots[14]["world_extent_q16"][1], fixed(0.36))
+
+                # Verify tight bottom-anchor alignment on every present cooked frame in PICKUPS.HCP.
+                for slot_idx in range(PICKUPS_SLOTS):
+                    ent_off = PICKUPS_TABLE_OFFSET + (ed_idx * PICKUPS_SLOTS + slot_idx) * PICKUPS_ENTRY.size
+                    w, h, frames, flags, c_div8, p_div8, ww, wh, ax, ay = PICKUPS_ENTRY.unpack_from(
+                        bank_bytes, ent_off
+                    )
+                    if not (flags & PICKUP_FLAG_PRESENT):
+                        continue
+                    self.assertGreaterEqual(ax, 0)
+                    self.assertLessEqual(ax, ww)
+                    self.assertGreaterEqual(ay, 0)
+                    self.assertLessEqual(ay, wh)
+                    clut = bank_bytes[slab_off + c_div8 * 8 : slab_off + c_div8 * 8 + PICKUPS_CLUT_BYTES]
+                    frame_bytes = (w * h) // 2
+                    for f in range(frames):
+                        pix = bank_bytes[
+                            slab_off + p_div8 * 8 + f * frame_bytes : slab_off + p_div8 * 8 + (f + 1) * frame_bytes
+                        ]
+                        decoded = decode_clut4(clut + pix, width=w, height=h)
+                        opaque_ys = [py for py in range(h) for px in range(w) if decoded[py * w + px] & 0x8000]
+                        self.assertTrue(opaque_ys)
+                        vis_bottom_wu = (wh / 65536.0) * ((max(opaque_ys) + 1.0) / float(h))
+                        anchor_y_wu = ay / 65536.0
+                        self.assertLessEqual(
+                            abs(anchor_y_wu - vis_bottom_wu),
+                            0.02,
+                            f"{ed} slot {slot_idx} frame {f}: anchor_y={anchor_y_wu:.4f} vs vis_bottom={vis_bottom_wu:.4f}",
+                        )
 
             self.assertFalse(report["editions"]["xbox"]["slots"][8]["present"])
             self.assertTrue(report["editions"]["pc"]["slots"][8]["present"])

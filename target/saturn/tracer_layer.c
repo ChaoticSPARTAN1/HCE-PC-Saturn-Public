@@ -22,7 +22,7 @@ typedef char hc_tracer_atlas_size_check[(TRACER_WIDTH == 32 && TRACER_HEIGHT == 
 enum {
     ONE = 65536,
     SUBPIXEL = 4,
-    PAINT_LIMIT = 4,
+    PAINT_LIMIT = 2,
     BALLISTIC_RIBBON_LIMIT = 8,
     MAX_TRACE_HALF_WIDTH_PX = 3,
     HCPF_HEADER_BYTES = 16,

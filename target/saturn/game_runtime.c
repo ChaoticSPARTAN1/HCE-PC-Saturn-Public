@@ -114,6 +114,25 @@ HcStatus hc_saturn_game_load(HcSaturnGame *game, const HcSaturnRuntimeMap *map,
         .variant = match_variant_from_menu(launch->game_variant, options->mode),
         .weapon_sites = weapon_sites
     };
+    switch (options->map) {
+    case 5: /* damnation */
+    case 12: /* boardingaction */
+        config.has_void_kill_z = 1;
+        config.void_kill_z = -12 * 65536;
+        config.void_ledge_guard = 1;
+        break;
+    case 16: /* gephyrophobia */
+        config.has_void_kill_z = 1;
+        config.void_kill_z = -30 * 65536;
+        config.void_ledge_guard = 1;
+        break;
+    case 17: /* deathisland */
+        config.has_min_walkable_z = 1;
+        config.min_walkable_z = 100270;
+        break;
+    default:
+        break;
+    }
     if (config.mode == HC_GAME_CTF && (!config.ctf_bases || !config.source_spawns.count))
         return hc_saturn_game_load_failed(game,generation,HC_MISSING_SOURCE);
     status = hc_tick_clock_init(&clock, config.rules->tick_hz, 1, now);
@@ -129,6 +148,10 @@ HcStatus hc_saturn_game_load(HcSaturnGame *game, const HcSaturnRuntimeMap *map,
         } else if (ws != HC_OK) {
             status = ws;
         }
+    }
+    if (status == HC_OK) {
+        status = hc_match_snap_pickups_to_floor(config.collision, config.collision_scratch,
+            weapon_sites, config.weapon_site_count, grenade_sites, config.grenade_site_count);
     }
     if (status == HC_OK) status = hc_match_begin(next_ptr, &config);
     if (status == HC_OK) status = prepare_landings(&config, landings);
