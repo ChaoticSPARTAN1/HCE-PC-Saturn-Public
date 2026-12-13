@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import struct
+import zlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +17,29 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class HillBankTests(unittest.TestCase):
+    def test_editions_and_fail_closed_checks(self):
+        from installer.gameplay_ctf_flags import _hill_pack
+        from tools.build_saturn_render_scene import validate_hill_bank
+        import struct
+        frames = [struct.pack(">16H", 0, c, *([0]*14)) + bytes([17]*384)
+                  for c in (0x8111, 0x8222)]
+        data = _hill_pack([frame*24 for frame in frames])
+        validate_hill_bank(data, _sha(data))
+        for address in (0, 7, 8, 12, 25, 2048, 12287, 12288, 21000, 22527):
+            changed = bytearray(data)
+            changed[address] ^= 1
+            with self.assertRaises(SourceError):
+                validate_hill_bank(changed, _sha(changed))
+        with self.assertRaises(SourceError):
+            validate_hill_bank(data, "0"*64)
+        with self.assertRaises(SourceError):
+            _hill_pack([frames[0]*24])
+        empty = _hill_pack([bytes(9984), frames[1]*24])
+        with self.assertRaises(SourceError):
+            validate_hill_bank(empty, _sha(empty))
 
 
 class BuildCombinedPlaytestTests(unittest.TestCase):
@@ -48,6 +73,7 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
         separate_impact_folder=False,
         tamper_vehicle_map_sha=False,
         tamper_muzzle_source_sha=False,
+        objective_schema=None,
     ):
         assets = self.base / name
         assets.mkdir()
@@ -82,6 +108,12 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
             "resident": {"file": "MATCHVOX.HCV", "sha256": vox_sha},
             "stream": {"file": "MATCHANN.HVA", "sha256": ann_sha},
         })
+
+        if objective_schema:
+            _, flag_sha = self._write_file(assets, "ctf-flags/CTFFLAG.HCF", b"flag-bank")
+            add_manifest("ctf-flags/MANIFEST.json", {
+                "schema": objective_schema, "file": "CTFFLAG.HCF", "sha256": flag_sha,
+            })
 
         _, act_sha = self._write_file(assets, "actor-colors/ACTORCOL.HCC", b"actorcol-bytes")
         _, ded_sha = self._write_file(assets, "actor-colors/ACTORDED.HCC", b"actorded-bytes")
@@ -223,6 +255,7 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
                 "proj_fx": False,
                 "shield_fx": False,
                 "ctf_flags": False,
+                "hill_fx": False,
                 "all_weapons": True,
             },
         )
@@ -262,6 +295,7 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
                 "proj_fx": False,
                 "shield_fx": False,
                 "ctf_flags": False,
+                "hill_fx": False,
                 "all_weapons": True,
             },
         )
@@ -298,6 +332,7 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
                 "proj_fx": False,
                 "shield_fx": False,
                 "ctf_flags": False,
+                "hill_fx": False,
                 "all_weapons": False,
             },
         )
@@ -341,6 +376,19 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
             self._run_build(assets, expected, menu, "bad-plasma", plasma_enabled=True)
         self.assertEqual(err.exception.code, "INTEGRITY")
 
+    def test_stale_objectives_require_repreparation(self):
+        for version in (1, 2, 3, 4):
+            name = f"objectives-{version}"
+            args = self._build_cook(name, objective_schema=f"saturn-ctf-flag-sprites-v{version}")
+            if version < 4:
+                with self.assertRaisesRegex(SourceError, "Prepare game assets again") as err:
+                    self._run_build(*args, name + "-disc")
+                self.assertEqual(err.exception.code, "MISSING_SOURCE")
+            else:
+                result, captured, _ = self._run_build(*args, name + "-disc")
+                self.assertTrue(result["features"]["ctf_flags"])
+                self.assertEqual(captured["kwargs"]["ctf_flags_sha"], _sha(b"flag-bank"))
+
     def test_integrity_and_package_mismatches_fail_closed(self):
         assets, expected, menu = self._build_cook("tampered-sites", tamper_vehicle_map_sha=True)
         with self.assertRaises(SourceError) as err:
@@ -365,12 +413,16 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
         self.assertFalse((self.base / "bad-package-disc").exists())
 
 class ObjectiveBankTests(unittest.TestCase):
-    def test_two_editions_reject_corrupt_or_crossed_objectives(self):
-        from tools.build_saturn_render_scene import validate_objective_bank
-        import struct
-        import zlib
-        bank = bytearray(25 * 2048)
-        struct.pack_into(">4sIII", bank, 0, b"HCFL", 3, 24, len(bank))
+    @staticmethod
+    def _checksums(bank, index):
+        entry = 1832 + index * 16
+        start, size = struct.unpack_from(">2I", bank, entry)
+        struct.pack_into(">2I", bank, entry + 8, zlib.crc32(bank[start:start + 2048]),
+                         zlib.crc32(bank[start + 2048:start + size]))
+
+    def _bank(self):
+        bank = bytearray((25 + 8 * 6) * 2048)
+        struct.pack_into(">4sIII", bank, 0, b"HCFL", 4, 24, len(bank))
         for edition in range(2):
             struct.pack_into(">I", bank, 1824 + 4 * edition, zlib.crc32(bytes(400)))
         for index in range(24):
@@ -379,14 +431,70 @@ class ObjectiveBankTests(unittest.TestCase):
             struct.pack_into(">4H4i3I", bank, 16 + index * 36, *divmod(index, 12),
                              8, 8, *geometry, start, 128,
                              zlib.crc32(bank[start:start + 128]))
+        for index in range(8):
+            start = (25 + index * 6) * 2048
+            struct.pack_into(">2I", bank, 1832 + index * 16, start, 6 * 2048)
+            fp_count = 64 if index == 0 else 20
+            struct.pack_into(">4s14H", bank, start, b"SWG1", index, fp_count, 6, 7, 16, 4,
+                             5, 24, 32, 5, 9600 + 7 * 40, 0, 0, 0)
+            struct.pack_into(">Q", bank, start + 144, 1 << (fp_count - 1))
+            struct.pack_into(">5H", bank, start + 160, 1, 4, 7, 11, 15)
+            for tile in range(25):
+                struct.pack_into(">6h", bank, start + 176 + tile * 12, -512, 768, 256, 0, 0, -256)
+            for sample in range(7):
+                offset = 9600 + sample * 40
+                y = (112 if index & 1 else 224) - 64
+                struct.pack_into(">8H", bank, start + 32 + sample * 16,
+                                 1 + 3 * sample, offset // 8, 8, 2, 200, y, 120, 64)
+                struct.pack_into(">16H8s", bank, start + 2048 + offset, 0, *([0x8001] * 15), bytes([17] * 8))
+            self._checksums(bank, index)
+        return bank
+
+    def test_two_editions_reject_corrupt_or_crossed_objectives(self):
+        from tools.build_saturn_render_scene import validate_objective_bank
+        bank = self._bank()
         validate_objective_bank(bank)
-        for offset in (7, 11, 16, 16 + 2 * 36 + 3, 16 + 5 * 36 + 27, 1024, 1828, 16 + 9 * 36 + 23, 24 * 2048):
+        for offset in (7, 11, 16, 16 + 2 * 36 + 3, 16 + 5 * 36 + 27, 1024, 1828, 16 + 9 * 36 + 23,
+                       24 * 2048, 1832, 1836, 1840, 1844, 1960, 2047, 25 * 2048, 26 * 2048, -1):
             changed = bank.copy()
             changed[offset] ^= 1
             with self.assertRaises(SourceError):
                 validate_objective_bank(changed)
         with self.assertRaises(SourceError):
             validate_objective_bank(bank[:-1])
+
+    def test_swing_integrity_after_recalculating_checksums(self):
+        from tools.build_saturn_render_scene import validate_objective_bank
+        bank = self._bank()
+        start = 31 * 2048  # First split-screen block.
+        for offset, value in (
+            (0, 0), (4, 2), (6, 65), (8, 20), (10, 6), (12, 4), (14, 16), (16, 6),
+            (18, 23), (20, 16), (22, 4), (24, 9879), (26, 1),
+            (32, 4), (34, 1199), (36, 168), (36, 9), (38, 3), (38, 130), (40, 201),
+            (42, 49), (44, 0), (46, 0), (128, 20), (144, 1), (152, 1),
+            (162, 1), (168, 16), (170, 1), (176, -513), (178, 769), (180, -257),
+            (474, 257), (476, 1), (2046, 1), (2048 + 9600, 1), (2048 + 9630, 0),
+            (2048 + 9880, 1),
+        ):
+            with self.subTest(offset=offset, value=value):
+                changed = bank.copy()
+                struct.pack_into(">h", changed, start + offset, value)
+                self._checksums(changed, 1)
+                with self.assertRaises(SourceError):
+                    validate_objective_bank(changed)
+        texels = start + 2048 + 9600 + 32
+        bank[texels:texels + 8] = bytes(8)
+        self._checksums(bank, 1)
+        with self.assertRaises(SourceError):
+            validate_objective_bank(bank)
+
+    def test_not_enough_swing_data_and_trailing_sector(self):
+        from tools.build_saturn_render_scene import validate_objective_bank
+        bank = self._bank()
+        for changed in (bank[:25 * 2048], bank[:-2048], bank + bytes(2048)):
+            struct.pack_into(">I", changed, 12, len(changed))
+            with self.assertRaises(SourceError):
+                validate_objective_bank(changed)
 
 
 if __name__ == "__main__":

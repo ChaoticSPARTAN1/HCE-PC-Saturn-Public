@@ -120,6 +120,9 @@ static void check_projection(void)
             depth[j]=n<8 ? (j==0 ? 1 : 255) : 1+seed%255u;
         }
         if (n%7u==0u) { c[3]=c[2]; depth[3]=depth[2]; }
+        if ((n%5u)==0u) {
+            for (unsigned j=0;j<4;++j) depth[j]=(n%10u) ? 255 : 1;
+        }
         for (unsigned side=32;side<=64;side*=2)
         for (unsigned shape=16;shape<=64;shape*=2) {
             if (side==32 && shape!=32) continue;
@@ -151,10 +154,18 @@ static void check_projection(void)
 
 static void check_near_coordinates(void)
 {
-    uint8_t src[2048], result[512];
+    uint8_t src[2048], result[512], guarded[1026];
     for (unsigned i=0;i<2048;++i) src[i]=(uint8_t)((i*137u)^(i>>3));
     uint32_t seed=112;
     for (unsigned n=0;n<1024;++n) {
+        /* Dense, empty, isolated and alternating rows all use the same
+           independent per-pixel reference, including reversed V spans. */
+        if (n>=512u) for (unsigned j=0;j<512;++j) {
+            unsigned row=j>>4;
+            unsigned mask=(n>>1)%4u==0 ? 0u : (n>>1)%4u==1 ? 0x55555555u :
+                          (n>>1)%4u==2 ? 1u<<((n>>3)&31u) : 0xf000001fu;
+            src[j]=((mask>>row)&1u) ? (uint8_t)(j*137u^(j>>3)) : 0;
+        }
         const unsigned quad=n&1;
         HcSaturnPatchCoordinate c[4];
         for (unsigned j=0;j<4;++j) {
@@ -191,6 +202,25 @@ static void check_near_coordinates(void)
         assert(center[2]==256);
         plane.vertex[0][0]=INT16_MIN;
         assert(!hc_crop_center(&plane,packed,quad,center));
+        if (!quad) for (unsigned hint=16;hint<=64;hint*=4) {
+            unsigned width=hint==64 ? 64 : 32, height=2048/width;
+            guarded[0]=0x5a; guarded[1025]=0xa5;
+            hc_saturn_world_clip_long_triangle(src,c,guarded+1,hint);
+            assert(guarded[0]==0x5a && guarded[1025]==0xa5);
+            for (unsigned y=0;y<height;++y) for (unsigned x=0;x<width;++x) {
+                unsigned u=2*x+1,v=2*y+1,r=2*width-u,d=2*height-v;
+                const unsigned w[]={r*d,u*d,u*v,r*v};
+                unsigned b=0,t=0;
+                for (unsigned j=0;j<4;++j) { b+=w[j]*c[j].b; t+=w[j]*c[j].c; }
+                unsigned denom=1048576u-t;
+                unsigned sx=denom ? 64*b/denom : 0, sy=64*t/1048576u;
+                if (sx>=64) sx=63;
+                if (sy>=64) sy=63;
+                unsigned got=guarded[1+y*width/2+x/2]>>((x&1)?0:4);
+                unsigned want=src[sy*32+sx/2]>>((sx&1)?0:4);
+                assert((got&15)==(want&15));
+            }
+        }
         for (unsigned side=32;side<=64;side*=2) {
             if (side==64) hc_saturn_world_clip_close64(src,c,result,quad);
             else hc_saturn_world_clip_near32(src,c,result,quad);
@@ -214,6 +244,26 @@ static void check_near_coordinates(void)
 
 int main(void)
 {
+    /* Light selection is independent of admission order. A stronger
+       attachment behind a wall must not hide a weaker one in front. */
+    {
+        const HcSurfaceLamp a = {{0,0,-128},{245,232,175},1};
+        const HcSurfaceLamp b = {{0,0,64},{21,255,15},2};
+        const HcSurfaceLamp c = {{0,0,96},{248,86,236},4};
+        const HcSurfaceLamp first[] = {a,b,c}, reverse[] = {c,b,a};
+        const int8_t normal[] = {0,0,127};
+        unsigned x[3], y[3];
+        assert(!hc_surface_energy(first,0,normal,x) && !(x[0]|x[1]|x[2]));
+        assert(!hc_surface_energy(first,1,normal,x));
+        assert(hc_surface_energy(first,2,normal,x)==2);
+        for (unsigned i=0;i<3;i++) assert(x[i]==127*64*b.rgb[i]);
+        assert(hc_surface_energy(first,3,normal,x)==6);
+        assert(hc_surface_energy(reverse,3,normal,y)==6);
+        for (unsigned i=0;i<3;i++) {
+            assert(x[i]==127*(64*b.rgb[i]+96*c.rgb[i]));
+            assert(x[i]==y[i]);
+        }
+    }
     /* A missed short pulse gets one shared sample, then follows source
        time. A moving attachment and an old event must never reappear. */
     assert(hc_light_gain(0, 0, false, 7) == 256);

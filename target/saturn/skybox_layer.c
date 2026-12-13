@@ -79,8 +79,9 @@ uint16_t hc_sky_paint_pixel(const jo_vdp1_window *w, int x, int y)
     return palette[(col & 1u) ? pair & 255u : pair >> 8] | 0x8000u;
 }
 
-/* Match the normal half-transparent pass over VDP1. Where the destination
-   is clear, add the luminous CLUT texel to the underlying panorama. */
+/* These luminous sprites have additive source materials. Keep half of
+   the source energy on RGB foreground, but never halve the scene itself.
+   Overlapping flash cores must preserve the panorama from the first pass. */
 __attribute__((optimize("Os"))) HcStatus hc_sky_paint_glow(void *context, const jo_vdp1_window *w)
 {
     const HcSkyGlow *g = context;
@@ -112,19 +113,16 @@ __attribute__((optimize("Os"))) HcStatus hc_sky_paint_glow(void *context, const 
             }
             const unsigned index = (packed >> (12u - 4u * (sx & 3u))) & 15u;
             if (!index) continue;
-            const unsigned ink = lut[index];
+            unsigned ink = lut[index];
             if (!(ink & 0x7fffu)) continue;
             volatile uint16_t *dst = fb + 512u * (unsigned)y + x;
             const unsigned old = *dst;
-            if (old) {
-                if (old & 0x8000u)
-                    *dst = (uint16_t)(0x8000u | (((old & 0x7bdeu) + (ink & 0x7bdeu)) >> 1));
-                continue;
-            }
-            const unsigned sky = hc_sky_paint_pixel(w,x,y);
-            unsigned r = (sky & 31u) + (ink & 31u);
-            unsigned green = (sky & 992u) + (ink & 992u);
-            unsigned b = (sky & 31744u) + (ink & 31744u);
+            if (old && !(old & 0x8000u)) continue;
+            const unsigned base = old ? old : hc_sky_paint_pixel(w,x,y);
+            if (old) ink = (ink & 0x7bdeu) >> 1;
+            unsigned r = (base & 31u) + (ink & 31u);
+            unsigned green = (base & 992u) + (ink & 992u);
+            unsigned b = (base & 31744u) + (ink & 31744u);
             *dst = (uint16_t)(0x8000u | (r > 31u ? 31u : r) |
                     (green > 992u ? 992u : green) | (b > 31744u ? 31744u : b));
         }
@@ -404,7 +402,7 @@ void hc_saturn_skybox_update(unsigned views, const uint16_t yaws[HC_VIEWS],
 void hc_saturn_skybox_vblank(void)
 {
     if (!sky_active) return;
-    if (sky_dirty && (!sky_pending_tag || hc_render_published_tag >= sky_pending_tag)) {
+    if (sky_dirty && hc_saturn_scene_on_next_scan(sky_pending_tag)) {
         sky_views = sky_staged_views;
         for (unsigned v = 0u; v < sky_views; ++v)
             sky_windows[v] = sky_staged_windows[v];

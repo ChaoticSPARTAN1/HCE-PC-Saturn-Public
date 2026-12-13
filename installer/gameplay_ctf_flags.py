@@ -2,12 +2,16 @@
 
 from contextlib import nullcontext
 import hashlib
+import math
 import json
 import os
 from pathlib import Path
 import struct
 import zlib
 
+from .objective_first_person import export_melee
+from .objective_third_person import bake_objective_third_person
+from .objective_motion import motion_block
 from .build_sources import _catalogue
 from .cache_reader import Budget, CacheReader, ReadLimits, SourceError
 from .gameplay_actor_colors import ACTOR_PATH, objective_grips
@@ -193,6 +197,7 @@ def _first_person(reader, definitions, name, pc, palette, check, weapons):
     actors = [graph for graph, b in bindings if b["role"] == "animation graph" and b["object_path"] == ACTOR_PATH]
     if len(actors) != 1:
         raise SourceError("MISSING_SOURCE", "Original multiplayer actor animation graph is ambiguous")
+    motion = {}
     views = {}
     grips = {}
     for weapon in weapons:
@@ -208,6 +213,7 @@ def _first_person(reader, definitions, name, pc, palette, check, weapons):
         weapons_fp = values["first person weapons"]
         if len(weapons_fp) != 1 or not weapons_fp[0]["values"]["animations"]:
             raise SourceError("MISSING_SOURCE", "Original first-person objective idle slot is absent")
+        motion[weapon.datum] = export_melee(graph, binding, models, materials, arm, reader, check)
         clip = weapons_fp[0]["values"]["animations"][0]["values"]["animation"]
         if not 0 <= clip < len(values["animations"]) or values["animations"][clip]["values"]["name"] != "first-person idle":
             raise SourceError("INTEGRITY", "Original objective idle clip differs")
@@ -233,7 +239,7 @@ def _first_person(reader, definitions, name, pc, palette, check, weapons):
                 "clip": clip, "clip_name": "first-person idle", "frame": 0,
                 "hand_pixels": sum(raster.is_arm), "weapon_pixels": sum(raster.is_weapon),
                 **trace, **evidence}
-    return views, grips
+    return views, grips, motion
 
 
 def _append_sprite(bank, evidence, eid, slot, sprite, source):
@@ -281,6 +287,54 @@ def _raster(pole, image, top, bottom, width):
     return (w,h),pixels,world
 
 
+def _hill_frames(reader, definitions, shader, resources, palette, check):
+    from .gameplay_teleporter_fx import _shader_sampler, _quantize_clut4, _rgb555
+    kind = definitions.fourcc_struct(shader.group)
+    blend, = struct.unpack("<H", reader.read(shader.address + fields(definitions, kind)["framebuffer blend function"][0], 2))
+    if (shader.name != r"scenery\hilltop\shaders\hilltop" or shader.group_name not in ("sotr", "schi")
+            or definitions.enums["FramebufferBlendFunction"]["options"][blend:blend+1] != ["add"]):
+        raise SourceError("UNSUPPORTED_FORMAT", "Unrecognized multiplayer hill shader or blend mode")
+    sample, meta = _shader_sampler(reader, definitions, shader, resources, palette, 24, check, hill=True)
+    frames = bytearray()
+    # The additive pass uses RGB independently of alpha. VDP1 averages with
+    # the destination, so compensate for its half-source term and leave
+    # black texels transparent. Keep color ratios when a channel saturates.
+    for frame in range(24):
+        check()
+        pixels = []
+        for y in range(24):
+            for x in range(32):
+                samples = [sample(1-(x+u)/32, (y+v)/24, frame)
+                           for u in (.25, .75) for v in (.25, .75)]
+                r, g, b = (sum(p[channel] for p in samples)*.25 for channel in range(3))
+                peak = max(r, g, b)
+                # The destination is averaged with the source. Convert
+                # linear light to display space before compensating for that
+                # half-source factor. Scale RGB together to retain hue and
+                # preserve zero coverage outside the authored readout.
+                gain = min(1.0, 2.0 * math.sqrt(peak)) / peak if peak > 0.0 else 0.0
+                pixels.append(_rgb555(r*gain, g*gain, b*gain) if peak >= 1/31 else 0)
+        lut, data, count = _quantize_clut4(pixels, 32, 24)
+        if not count or len(data) != 416 or len(lut) != 16:
+            raise SourceError("INTEGRITY", "Invalid hill shader frame")
+        if data[:32] != struct.pack(">16H", *lut):
+            raise SourceError("INTEGRITY", "Hill palette mismatch")
+        frames.extend(data)
+    if len(frames) != 9984 or frames[:416] == frames[416:832]:
+        raise SourceError("INTEGRITY", "Hill animation is missing")
+    meta.update(cache_sha256=reader.sha256, blend="add", frames=24, frame_bytes=416, sha256=_sha(frames))
+    return bytes(frames), meta
+
+
+def _hill_pack(rows):
+    if len(rows) != 2 or any(len(x) != 9984 for x in rows):
+        raise SourceError("INTEGRITY", "Missing hill animation edition")
+    return (struct.pack(">4sIII", b"HHL1", 9984, *(zlib.crc32(x) for x in rows)).ljust(2048, b"\0") +
+            b"".join(x.ljust(10240, b"\0") for x in rows))
+
+
+
+
 def build_ctf_flag_bundle(*, catalogue, definitions, output, palette, cancel=None, progress=None):
     """Build private retail-derived objective sprites for both editions."""
     sources = _catalogue(catalogue)
@@ -298,6 +352,9 @@ def build_ctf_flag_bundle(*, catalogue, definitions, output, palette, cancel=Non
     bank = bytearray(2048)
     evidence = []
     grip_receipts = []
+    swings = []
+    motion_receipts = []
+    hill_frames, hill_sources = [], []
     for eid,(edition,name) in enumerate(FLAG_SOURCES):
         budget.check(stage="cook-ctf-flags",map=name)
         source = sources[edition+":"+name]
@@ -308,6 +365,7 @@ def build_ctf_flag_bundle(*, catalogue, definitions, output, palette, cancel=Non
         count,address,_,kind = _block(reader,definitions,globals_.address,"Globals","multiplayer information")
         if count != 1:
             raise SourceError("INTEGRITY", "Original multiplayer flag binding is ambiguous")
+        hill = _tag(reader,definitions,address,kind,"hill shader")
         weapon = _tag(reader,definitions,address,kind,"flag")
         ball = _tag(reader,definitions,address,kind,"ball")
         if ball.group_name != "weap" or ball.name != r"weapons\ball\ball":
@@ -327,6 +385,9 @@ def build_ctf_flag_bundle(*, catalogue, definitions, output, palette, cancel=Non
         context = (PcBitmapResources(pc["path"],expected_sha256=pc["sha256"],cancel=check) if pc else nullcontext(None))
         ground = []
         with context as resources:
+            animation, shader = _hill_frames(reader, definitions, hill, resources, palette, check)
+            hill_frames.append(animation)
+            hill_sources.append(shader)
             markers,pole,source_model = _objective_model(
                 reader,definitions,model,resources,palette,check,{"flag top","flag bottom"})
             for team,field in enumerate(("red flag shader","blue flag shader")):
@@ -347,7 +408,14 @@ def build_ctf_flag_bundle(*, catalogue, definitions, output, palette, cancel=Non
                            "markers":markers,**source_model})
 
         budget.check(stage="cook-ctf-flags", map=name)
-        views, grips = _first_person(reader, definitions, name, pc, palette, check, (weapon, ball))
+        views, grips, motion = _first_person(reader, definitions, name, pc, palette, check, (weapon, ball))
+        poses = bake_objective_third_person(reader, definitions, name, edition, pc, palette, check)
+        for kind, tag in (("flag", weapon), ("ball", ball)):
+            for height in (224, 112):
+                check()
+                block, receipt = motion_block(len(swings), height, motion[tag.datum], poses[kind])
+                swings.append(block)
+                motion_receipts.append({"edition": edition, "map": name, "weapon": tag.name, **receipt})
         for slot, tag in enumerate((weapon, weapon, ball)):
             size, pixels, extent = ground[slot]
             if slot == BALL_SLOT:
@@ -373,18 +441,25 @@ def build_ctf_flag_bundle(*, catalogue, definitions, output, palette, cancel=Non
         bank[start:start+400] = grip_table
         struct.pack_into(">I", bank, 1824 + eid*4, zlib.crc32(grip_table))
         grip_receipts.append({"edition": edition, "map": name, **receipt})
-    if len(evidence) != 24 or len(bank) > 384*1024:
+    for group, block in enumerate(swings):
+        struct.pack_into(">4I", bank, 1832 + group*16, len(bank), len(block),
+                         zlib.crc32(block[:2048]), zlib.crc32(block[2048:]))
+        bank.extend(block)
+    if len(swings) != 8 or len(evidence) != 24 or len(bank) > 768*1024:
         raise SourceError("CAPACITY", "Objective bank exceeds the disc layout")
-    HEADER.pack_into(bank,0,b"HCFL",3,len(evidence),len(bank))
-    report = {"schema":"saturn-ctf-flag-sprites-v3","file":FILENAME,"sha256":_sha(bank),"bytes":len(bank),
+    HEADER.pack_into(bank,0,b"HCFL",4,len(evidence),len(bank))
+    report = {"schema":"saturn-ctf-flag-sprites-v4","file":FILENAME,"sha256":_sha(bank),"bytes":len(bank),
               "bitmap_resource_sha256":sources["pc:bitmaps"]["sha256"],"grips":grip_receipts,
-              "rows":evidence,"cooker_sha256":_sha(Path(__file__).read_bytes()),
+              "rows":evidence,"melee":motion_receipts,"cooker_sha256":_sha(Path(__file__).read_bytes()),
               "limitations":["Static cloth at original attachments with RGB555 alpha test.",
-                             "Third-person objectives are camera-facing at the animated hand marker.",
+                             "Idle objectives face the camera. Melee uses sampled source poses and grip rotations.",
                              "First-person idle frame zero with source hands. Flag cloth is above the view.",
-                             "Moving and melee viewmodel clips, cloth physics and full shader effects remain open."]}
+                             "Moving viewmodel clips, cloth physics and full shader effects remain open."]}
+    hill_bank = _hill_pack(hill_frames)
+    report["hill"] = {"file":"HILL.HFX", "bytes":len(hill_bank), "sha256":_sha(hill_bank),
+                      "sources":hill_sources}
     stage.mkdir(parents=True)
-    for filename,data in ((FILENAME,bank),("MANIFEST.json",(json.dumps(report,sort_keys=True,indent=2)+"\n").encode())):
+    for filename,data in ((FILENAME,bank),("HILL.HFX",hill_bank),("MANIFEST.json",(json.dumps(report,sort_keys=True,indent=2)+"\n").encode())):
         path = stage/filename
         with path.open("xb") as stream:
             stream.write(data)

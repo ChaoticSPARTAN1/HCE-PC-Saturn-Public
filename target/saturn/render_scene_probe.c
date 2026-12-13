@@ -1365,11 +1365,17 @@ static __attribute__((optimize("Os"), noinline)) HcStatus selective_texture_budg
     (void)header;
 #endif
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
+#ifdef HC_RENDER_HILL
+    if (interactive.game.session.launch.game_variant == HC_MENU_GAME_KOTH) {
+        sprite_ids++;
+        sprite_bytes+=HC_HILL_BYTES;
+    }
+#endif
     const bool oddball = interactive.game.session.launch.game_variant == HC_MENU_GAME_ODDBALL;
     if (options->mode == HC_GAME_CTF || oddball) {
         size_t flag_bytes;
         MAP_LOAD_CHECK(hc_saturn_ctf_flags_budget(edition,oddball,active_views > 1u,header,&flag_bytes));
-        sprite_ids += oddball ? 2u : HC_CTF_TEAMS + 1u;
+        sprite_ids += oddball ? 3u : HC_CTF_TEAMS + 2u;
         sprite_bytes += flag_bytes;
     }
 #endif
@@ -3091,6 +3097,13 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
 #endif
 #ifdef HC_RENDER_PROBE_ACTORS
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
+#ifdef HC_RENDER_HILL
+    if (interactive.game.match.config.variant==HC_MODE_KOTH) {
+        HcStatus hill_status=hc_saturn_hill_open(&ctf_flags,edition,
+            (HcBuffer){actor_scratch,actor_scratch_bytes,0});
+        if (hill_status!=HC_OK) return hill_status;
+    }
+#endif
     const unsigned objective_count = hc_saturn_objective_count(&interactive.game.match.config);
     if (objective_count) {
         HcStatus flag_status = hc_saturn_ctf_flags_open(&ctf_flags,edition,objective_count == 1u,active_views > 1u,
@@ -3115,7 +3128,7 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
                                      (HcBuffer){actor_scratch,actor_scratch_bytes,0});
         if (actor_status != HC_OK) return actor_status;
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
-        if (ctf_flags.ready) {
+        if (ctf_flags.ready && objective_count) {
             if (!actors.is_shared_clut4) return HC_MISSING_SOURCE;
             actors.objectives = &ctf_flags;
         }
@@ -3321,6 +3334,14 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
     else light_space.capacity = 0;
     hc_relief_load(map_bank.map_index,patch_bank.patches,&light_space);
     if (vm_expansion) vm_expansion->used = light_space.used;
+#endif
+#ifdef HC_RENDER_PROBE_MATCH_AUDIO
+    if (vm_expansion) {
+        weapon_audio.action_humans = config->roster.humans;
+        HcStatus action_status = hc_saturn_action_cache_open(&weapon_audio,vm_expansion,
+                                                           map_bank.map_index,config->weapon_primary);
+        if (action_status != HC_OK) return action_status;
+    }
 #endif
     const HcSaturnDiscStream vm_stream = {NULL, service_viewmodel_disc, NULL, 4u};
     HcStatus viewmodel_status = hc_saturn_viewmodels_open_banded(
@@ -4174,8 +4195,11 @@ static HcSeatReticle seat_reticle(const HcMatchWarthog *car, HcVehicleSeat seat)
 }
 #endif
 
-static HcStatus world_view(unsigned int view)
+static HcStatus world_view(unsigned int view, const jo_camera *prepared_camera)
 {
+#ifndef HC_RENDER_PROBE_INTERACTIVE
+    (void)prepared_camera;
+#endif
 #ifndef HC_RENDER_PROBE_MAP
     jo_fixed native_matrix[12];
     int32_t checked_matrix[12];
@@ -4198,7 +4222,8 @@ static HcStatus world_view(unsigned int view)
     jo_3d_window(8, y, 311, y + height-1, 32000, 160, y + height/2-1);
     jo_3d_window_clip(true);
 #ifdef HC_RENDER_PROBE_INTERACTIVE
-    require(hc_saturn_match_driver_camera(&interactive,(uint8_t)view,&camera));
+    if (prepared_camera) camera=*prepared_camera;
+    else require(hc_saturn_match_driver_camera(&interactive,(uint8_t)view,&camera));
 #else
     for (unsigned int i = 0; i < 3; ++i) {
         camera.viewpoint[i] = world_cameras[view].position[i];
@@ -4421,6 +4446,11 @@ static HcStatus world_view(unsigned int view)
     require(hc_saturn_vehicles_stage(&interactive.game.match,view,source_eye,&staged_vehicles[view]));
 #endif
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
+#ifdef HC_RENDER_HILL
+    if (ctf_flags.ready && interactive.game.match.config.variant==HC_MODE_KOTH) {
+        require_or_capacity(hc_saturn_hill_stage(&ctf_flags,&interactive.game.match,view,active_command_budget));
+    } else
+#endif
     if (ctf_flags.ready) {
         uint32_t flag_mask;
         require(hc_saturn_ctf_flags_stage(&ctf_flags,&interactive.game.match,(uint8_t)view,&flag_mask));
@@ -4683,14 +4713,18 @@ static __attribute__((optimize("Os"), noinline)) HcStatus draw_scene(void)
 #endif
 #endif
 #if defined(HC_RENDER_PROBE_SKYBOX) && defined(HC_RENDER_PROBE_INTERACTIVE)
+    /* The sky and geometry consume the same post-simulation pose. Capture
+       each successful seat trace once and discard it at frame end. */
+    jo_camera frame_cameras[HC_VIEWS];
+    unsigned prepared_mask=0;
     uint16_t sky_yaws[HC_VIEWS] = {0, 0};
     int16_t sky_pitches[HC_VIEWS] = {0, 0};
     if (interactive.game.session.phase != HC_SESSION_MENU && hc_saturn_skybox_active()) {
         for (unsigned int v = 0; v < active_views && v < HC_VIEWS; ++v) {
-            jo_camera cam;
-            if (hc_saturn_match_driver_camera(&interactive, (uint8_t)v, &cam) == HC_OK)
-                hc_saturn_skybox_angles_from_camera(&cam, &sky_yaws[v], &sky_pitches[v]);
-            else {
+            if (hc_saturn_match_driver_camera(&interactive, (uint8_t)v, &frame_cameras[v]) == HC_OK) {
+                hc_saturn_skybox_angles_from_camera(&frame_cameras[v], &sky_yaws[v], &sky_pitches[v]);
+                prepared_mask |= 1u << v;
+            } else {
                 sky_yaws[v] = interactive.game.match.actors[v].yaw;
                 sky_pitches[v] = interactive.game.match.actors[v].pitch;
             }
@@ -4708,7 +4742,11 @@ static __attribute__((optimize("Os"), noinline)) HcStatus draw_scene(void)
         hc_render_frame_phase = 3 + view;
 #endif
         const uint32_t start = hc_render_profile_time();
-        status = world_view(view);
+        const jo_camera *prepared_camera=NULL;
+#if defined(HC_RENDER_PROBE_SKYBOX) && defined(HC_RENDER_PROBE_INTERACTIVE)
+        if (view<HC_VIEWS && (prepared_mask & (1u << view))) prepared_camera=&frame_cameras[view];
+#endif
+        status = world_view(view,prepared_camera);
         if (status != HC_OK) return status;
         hc_render_profile_add(HC_PROFILE_VIEW0+view,start);
 #ifdef HC_SATURN_MATCH_VOICE_STREAM

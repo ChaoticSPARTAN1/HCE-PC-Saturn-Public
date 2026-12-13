@@ -83,12 +83,17 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
         with announcer.open("rb") as stream:
             if stream.read(16) != struct.pack(">4sIII", b"HCVA", 1, len(QUALIFIED_MAPS), len(STREAM_CUES)):
                 raise SourceError("MISSING_SOURCE", "Objective audio changed. Choose Prepare game assets again.")
+    hill_fx = hill_hash = None
     ctf_flags = ctf_flags_hash = None
     if announcer and player_hud_enabled and "ctf-flags/MANIFEST.json" in reports:
-        ctf_manifest = component("ctf-flags", ("saturn-ctf-flag-sprites-v3", "saturn-ctf-flag-sprites-v2", "saturn-ctf-flag-sprites-v1", "saturn-ctf-flags-v1"))
-        if ctf_manifest["schema"] != "saturn-ctf-flag-sprites-v3":
-            raise SourceError("MISSING_SOURCE", "This preparation lacks held flags and skulls. Choose Prepare game assets again.")
+        ctf_manifest = component("ctf-flags", (
+            "saturn-ctf-flag-sprites-v4", "saturn-ctf-flag-sprites-v3",
+            "saturn-ctf-flag-sprites-v2", "saturn-ctf-flag-sprites-v1", "saturn-ctf-flags-v1"))
+        if ctf_manifest["schema"] != "saturn-ctf-flag-sprites-v4":
+            raise SourceError("MISSING_SOURCE", "This preparation lacks flag and skull melee animations. Choose Prepare game assets again.")
         ctf_flags, ctf_flags_hash = bank("ctf-flags", ctf_manifest, "CTFFLAG.HCF")
+        if "hill" in ctf_manifest:
+            hill_fx, hill_hash = bank("ctf-flags", ctf_manifest["hill"], "HILL.HFX")
     actor_receipt = component("actor-colors", ("saturn-actor-color-sprites-v1", "saturn-actor-color-sprites-v4"))
     actors, actors_hash = bank("actor-colors", actor_receipt, "ACTORCOL.HCC")
     deaths, deaths_hash = (bank("actor-colors", actor_receipt["death"], "ACTORDED.HCC")
@@ -222,6 +227,7 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
         sound_pack=sound, sound_sha=sound_hash, voice_pack=voice, voice_sha=voice_hash,
         announcer_pack=announcer, announcer_sha=announcer_hash,
         ctf_flags_pack=ctf_flags, ctf_flags_sha=ctf_flags_hash,
+        hill_pack=hill_fx, hill_sha=hill_hash,
         combined_shotgun=shotgun_ok, combined_sniper=sniper_ok,
         all_weapons=bool(sniper_ok),
         teleporter_pack=teleporter_pack, teleporter_sha=teleporter_sha,
@@ -267,6 +273,7 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
             "proj_fx": bool(proj_fx_pack),
             "shield_fx": bool(shield_fx_pack),
             "ctf_flags": bool(ctf_flags),
+            "hill_fx": bool(hill_fx),
             "all_weapons": bool(sniper_ok),
             **({"pickups": True} if pickups_pack else {}),
         },

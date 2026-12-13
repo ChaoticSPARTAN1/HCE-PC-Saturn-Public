@@ -622,7 +622,7 @@ def _record_measured_rgb(measured, rgb_t):
     measured["old_truncated_rgb555_sum"] += sum(_expand5(v >> 3) for v in rgb_t)
 
 
-def _eval_transparent_patch_colors(spec, poly_uv, measured):
+def _eval_transparent_patch_colors(spec, poly_uv, measured, *, glass_size=(WIDTH, HEIGHT)):
     """Sample a 16x8 CLUT4 patch for owned sgla / sotr / schi / scex surfaces."""
     kind = spec[0]
     sampler = _quad_pixels if len(poly_uv) == 4 else _pixels
@@ -631,29 +631,33 @@ def _eval_transparent_patch_colors(spec, poly_uv, measured):
     if kind == "sgla":
         _, diff_plane, refl_plane, bg_tint, refl_tint, dscale = spec
         diff_uv = [(u * dscale, v * dscale) for u, v in poly_uv]
-        diff_it = sampler(diff_plane, diff_uv, wrap=True, linear=True)
-        refl_it = sampler(refl_plane, poly_uv, wrap=True, linear=True) if refl_plane else None
-        for idx, dp in enumerate(diff_it):
-            rp = next(refl_it) if refl_it else (48, 48, 48, 255)
-            row, col = divmod(idx, WIDTH)
-            if dp[3] >= 64:
-                rgb_t = tuple(
-                    min(255, max(0, round(dp[c] + (rp[c] * 0.45 + 24.0) * refl_tint[c] * 0.35)))
-                    for c in range(3)
-                )
-                colors.append(_nearest555(rgb_t))
-                _record_measured_rgb(measured, rgb_t)
-            elif (row & 1) == 0 and (col & 1) == 0:
-                rgb_t = tuple(
-                    min(255, max(0, round(
-                        dp[c] * 0.45 + (rp[c] * 0.55 + 72.0) * (bg_tint[c] * 0.65 + refl_tint[c] * 0.35)
-                    )))
-                    for c in range(3)
-                )
-                colors.append(_nearest555(rgb_t))
-                _record_measured_rgb(measured, rgb_t)
-            else:
+        # A texture-space checkerboard expands to opaque bars on nearby
+        # panes. Estimate the transmitted area from the diffuse alpha.
+        # For the resulting number of opaque texels, the strongest source
+        # samples minimize squared coverage error in the one-bit mask.
+        pw, ph = glass_size
+        samples = pw * ph
+        weight = [0] * samples
+        channel = [[0, 0, 0] for _ in range(samples)]
+        for pos, rgba in enumerate(sampler(diff_plane, diff_uv, wrap=True, linear=True,
+                                           patch_size=(4 * pw, 4 * ph))):
+            y, x = divmod(pos, 4 * pw)
+            dest = (y // 4) * pw + x // 4
+            weight[dest] += rgba[3]
+            for c in range(3):
+                channel[dest][c] += rgba[c] * rgba[3]
+        count = (sum(weight) + 2040) // 4080
+        keep = set(sorted(range(samples), key=weight.__getitem__, reverse=True)[:count])
+        refl_it = sampler(refl_plane, poly_uv, wrap=True, linear=True, patch_size=glass_size) if refl_plane else None
+        for i, alpha in enumerate(weight):
+            rp = next(refl_it) if refl_it else None
+            if i not in keep or not alpha:
                 colors.append(0)
+                continue
+            rgb_t = tuple(min(255, (channel[i][c] + alpha // 2) // alpha
+                              + (round(rp[c] * refl_tint[c]) if rp else 0)) for c in range(3))
+            colors.append(_nearest555(rgb_t))
+            _record_measured_rgb(measured, rgb_t)
         return colors
 
     if kind == "emissive-opaque":
@@ -1274,7 +1278,7 @@ def cook_render_data(*, catalogue, source_build, map_build, definitions, output,
               "vista_cooker_sha256": _sha(Path(__file__).with_name("vista_mask.py").read_bytes()),
               "quad_merge_cooker_sha256": _sha(Path(__file__).with_name("quad_merge.py").read_bytes()),
               "source_mips": source_mips,
-              "recipe": ("Retained opaque base mip by UV footprint. " if source_mips else "") + "Source-rational base repeat and lightmap clamp, RGB8 multiply, zero-only base alpha test, Timberland tree bump alpha rounded to 1-bit, fixed Xbox two-pass lightmap plus RGB self-illumination modulated by base at retained mip zero, nearest RGB555, deterministic 14-color lookup",
+              "recipe": ("Retained opaque base mip by UV footprint. " if source_mips else "") + "Source-rational base repeat and lightmap clamp, RGB8 multiply, zero-only base alpha test, Timberland tree bump alpha rounded to 1-bit, source glass opacity integrated at 4x4, fixed Xbox two-pass lightmap plus RGB self-illumination modulated by base at retained mip zero, nearest RGB555, deterministic 14-color lookup",
               "open": ["Original material composition, gamma, remaining shader classes and detail/sky/lens-flare passes",
                        "Native complete-scene texture residency and read scheduling", "Physical hardware performance"]}
     write(staging / "RENDER_BUILD.json", (json.dumps(result, sort_keys=True, indent=2) + "\n").encode())

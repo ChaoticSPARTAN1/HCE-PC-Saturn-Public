@@ -108,6 +108,9 @@ typedef struct {
     uint32_t clip_offsets[HC_SATURN_WEAPON_CLIPS];
     HcSaturnWeaponCue fire[HC_WEAPONS], plasma[HC_SATURN_PLASMA_EXTRA_CUES];
     HcSaturnWeaponCue shotgun[HC_SATURN_SHOTGUN_EXTRA_CUES];
+    uint32_t action_base;
+    uint16_t action_stride;
+    uint8_t action_slots, action_humans;
     HcSaturnWeaponCue rocket_detonate;
     HcSaturnWeaponCue shotgun_pump;
     HcSaturnWeaponCue needler_detonate, needler_supercombine, fuel_rod_detonate, plasma_rifle_overheat;
@@ -131,6 +134,7 @@ HcStatus hc_saturn_match_sfx_plan(uint16_t weapons, bool plasma_charge, bool str
 HcStatus hc_saturn_weapon_audio_prepare(HcSaturnWeaponAudio *, const HcSaturnSfxPlayer *, uint16_t weapons);
 HcStatus hc_saturn_weapon_audio_prepare_range(HcSaturnWeaponAudio *, const HcSaturnSfxPlayer *,
                                               uint16_t weapons, uint32_t pcm_begin, uint32_t pcm_end);
+HcStatus hc_saturn_action_cache_open(HcSaturnWeaponAudio *, HcBuffer *, unsigned, unsigned);
 HcStatus hc_saturn_weapon_audio_events(HcSaturnWeaponAudio *, const HcMatchEvents *);
 /* Loop and pitch-modulate the seated vehicle's engine/turret cue on a protected SCSP channel. */
 void hc_saturn_vehicle_audio_tick(HcSaturnWeaponAudio *audio, const HcMatch *match, unsigned viewer_slot);

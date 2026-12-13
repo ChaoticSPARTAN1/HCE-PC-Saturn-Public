@@ -297,11 +297,15 @@ HC_RESAMPLE_INLINE void project_grid(const uint8_t *src, unsigned u[5][5], unsig
        Halve the node scale once so the pixel loop retains Q26 offsets.
        16 selects tall, 64 selects wide and 32 keeps the square footprint. */
     const unsigned sx=width==64 ? 32u : 16u, sy=width==16 ? 32u : 16u;
-    if (width!=32)
-        for (unsigned y=0;y<5;++y) for (unsigned x=0;x<5;++x) {
-            u[y][x]>>=1;
-            v[y][x]>>=1;
-        }
+    /* Carry U three bits higher so the inner loop can use a 24-bit
+       shift on SH-2. The packed row offset needs a 16-bit shift with
+       V raised by one bit. The extra precision is only a change of
+       units after rounding, and every weighted coordinate fits in Q29. */
+    const unsigned reduce=width!=32;
+    for (unsigned y=0;y<5;++y) for (unsigned x=0;x<5;++x) {
+        u[y][x]=(u[y][x]>>reduce)<<3;
+        v[y][x]=(v[y][x]>>reduce)<<(side==64);
+    }
     for (unsigned y=0;y<4;++y) for (unsigned t=1;t<sy;t+=2) {
         unsigned lu=(sy-t)*u[y][0]+t*u[y+1][0];
         unsigned lv=(sy-t)*v[y][0]+t*v[y+1][0];
@@ -313,15 +317,15 @@ HC_RESAMPLE_INLINE void project_grid(const uint8_t *src, unsigned u[5][5], unsig
             for (unsigned n=0;n<sx/4;++n) {
                 unsigned hi,lo;
                 if (side==64) {
-                    unsigned p=src[((k>>15)&2016u)+(h>>21)];
-                    hi=(h&1048576u) ? p<<4 : p&240u;
+                    unsigned p=src[((k>>16)&2016u)+(h>>24)];
+                    hi=(h&8388608u) ? p<<4 : p&240u;
                     h+=dh;k+=dk;
-                    unsigned q=src[((k>>15)&2016u)+(h>>21)];
-                    lo=(h&1048576u) ? q&15u : q>>4;
+                    unsigned q=src[((k>>16)&2016u)+(h>>24)];
+                    lo=(h&8388608u) ? q&15u : q>>4;
                 } else {
-                    hi=src[((k>>16)&992u)+(h>>21)]<<4;
+                    hi=src[((k>>16)&992u)+(h>>24)]<<4;
                     h+=dh;k+=dk;
-                    lo=src[((k>>16)&992u)+(h>>21)];
+                    lo=src[((k>>16)&992u)+(h>>24)];
                 }
                 *out++=(uint8_t)(hi|lo);
                 h+=dh;k+=dk;
@@ -338,11 +342,21 @@ void hc_saturn_world_clip_projective(const uint8_t *src, const HcSaturnPatchCoor
                                       uint8_t *out, unsigned side, const uint8_t depth[4], unsigned width)
 {
     unsigned u[5][5],v[5][5];
+    const int flat=depth[0]==depth[1] && depth[0]==depth[2] && depth[0]==depth[3];
     for (unsigned y=0;y<=4;++y) for (unsigned x=0;x<=4;++x) {
         if (!((x|y)&3u)) {
             const unsigned j=y ? (3u-x/4u) : x/4u;
             u[y][x]=c[j].b==128 ? 262143u : (unsigned)c[j].b<<11;
             v[y][x]=c[j].c==128 ? 262143u : (unsigned)c[j].c<<11;
+            continue;
+        }
+        if (flat) {
+            /* The common depth cancels and the four weights sum to 16. */
+            unsigned a=(4-x)*(4-y), b=x*(4-y), d=(4-x)*y, e=x*y;
+            unsigned s=(a*c[0].b+b*c[1].b+e*c[2].b+d*c[3].b)<<7;
+            unsigned t=(a*c[0].c+b*c[1].c+e*c[2].c+d*c[3].c)<<7;
+            u[y][x]=s<262144u ? s : 262143u;
+            v[y][x]=t<262144u ? t : 262143u;
             continue;
         }
         const unsigned a=(4-x)*(4-y)*depth[0], b=x*(4-y)*depth[1];
@@ -374,6 +388,24 @@ HC_RESAMPLE_INLINE void sample_near_triangle(const uint8_t *src,
         sample_patch(src,c,out,32,32,128,side,side,shift);
         return;
     }
+    /* Prefix counts let us prove an entire output row is index zero.
+       Inspect the actual packed pixels, independent of material or palette. */
+    uint8_t counts[33];
+    uint32_t local[128];
+    if (side==32) {
+        /* The bank aligns each 16-byte row. Batch its reads and gather
+           from this local copy instead of hitting cartridge RAM per texel. */
+        counts[0]=0;
+#if defined(__sh__)
+        src=__builtin_assume_aligned(src,4);
+#endif
+        for (unsigned j=0;j<32;++j) {
+            uint32_t *p=local+4*j;
+            __builtin_memcpy(p,src+16*j,16);
+            counts[j+1]=(uint8_t)(counts[j]+((p[0]|p[1]|p[2]|p[3])!=0));
+        }
+        src=(const uint8_t *)local;
+    }
     for (unsigned y=1;y<64;y+=2u) {
         unsigned a=64u-y;
         unsigned lb=a*c[0].b+y*c[3].b, rb=a*c[1].b+y*c[2].b;
@@ -381,6 +413,16 @@ HC_RESAMPLE_INLINE void sample_near_triangle(const uint8_t *src,
         int h=(int)((63u*lb+rb)*side);
         int v=(int)(63u*lc+rc);
         int dv=2*((int)rc-(int)lc);
+        if (side==32) {
+            /* The V interpolation is linear along a row. Check the first
+               and last pixel centers, inclusive, in either winding. */
+            unsigned u0=(unsigned)v>>14, u1=(lc+63u*rc)>>14;
+            unsigned first=u0<u1 ? u0 : u1, last=u0<u1 ? u1 : u0;
+            if (counts[first]==counts[last+1]) {
+                for (unsigned i=0;i<16;++i) *out++=0;
+                continue;
+            }
+        }
         int span=524288-v;
 #if defined(__sh__)
         int column=jo_int_div(h,span);
@@ -406,6 +448,17 @@ HC_RESAMPLE_INLINE void sample_near_triangle(const uint8_t *src,
             }
         }
     }
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O2"),noinline))
+#endif
+void hc_saturn_world_clip_long_triangle(const uint8_t *src, const HcSaturnPatchCoordinate c[4],
+                                       uint8_t *out, unsigned hint)
+{
+    /* Both shapes have 2048 texels. Row scaling is therefore the same
+       for either orientation, even when the apex is duplicated. */
+    sample_patch(src,c,out,hint==64 ? 64u : 32u,hint==64 ? 32u : 64u,128,64,64,14);
 }
 
 #if defined(__GNUC__) && !defined(__clang__)

@@ -32,7 +32,9 @@ typedef enum {
 
 /* Tag-derived mounted vehicle weapon parameters. Missing/unready rules fail closed. */
 typedef struct {
-    HcCollisionPoint muzzle;
+    /* Absolute bind points in vehicle-local forward, left, up coordinates. */
+    HcCollisionPoint muzzle, muzzle_extra[2];
+    HcCollisionPoint yaw_pivot, pitch_pivot;
     uint32_t interval_q16;
     int32_t velocity, range, gravity, radius;
     int32_t damage_min, damage_max, damage_base;
@@ -42,7 +44,7 @@ typedef struct {
     uint8_t pellets;
     uint8_t explosive;
     uint8_t weapon_id;
-    uint8_t ready;
+    uint8_t ready, muzzle_count;
 } HcVehicleWeaponRules;
 
 typedef struct {
@@ -69,6 +71,7 @@ typedef struct {
     uint8_t driver;
     uint8_t gunner;
     uint8_t passenger;
+    uint8_t primary_muzzle, secondary_muzzle;
     uint32_t primary_wait_q16;
     uint32_t secondary_wait_q16;
     uint32_t cooldown_tick;
@@ -88,7 +91,7 @@ typedef struct {
     uint8_t fired_secondary;
     uint8_t weapon_id;
     uint8_t splattered_mask;
-    HcCollisionPoint muzzle_origin;
+    HcCollisionPoint primary_origin, secondary_origin;
 } HcVehicleStepResult;
 
 struct HcMatch;

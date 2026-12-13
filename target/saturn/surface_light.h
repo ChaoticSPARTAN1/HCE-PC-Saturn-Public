@@ -21,6 +21,42 @@ static inline unsigned hc_light_gain(unsigned age, unsigned duration, bool first
     return ((duration - age) << 8) / duration;
 }
 
+/* Each source has its own world direction. Reject the back side per
+   normal before summing, including where a bolt overlaps a muzzle.
+   At most four pulses plus the co-located quickflash contribute.
+   Even 5 * 3 * 128 * 128 * 255 * 31 fits an unsigned 32-bit product. */
+typedef struct {
+    int direction[3];
+    unsigned rgb[3], slots;
+} HcSurfaceLamp;
+
+static inline unsigned hc_surface_energy(const HcSurfaceLamp *lamps, unsigned count,
+                                         const int8_t normal[3], unsigned energy[3])
+{
+    unsigned slots = 0;
+    energy[0] = energy[1] = energy[2] = 0;
+    if (!count) return 0;
+    if (count == 1) {
+        const int *d = lamps->direction;
+        int dot = normal[0]*d[0] + normal[1]*d[1] + normal[2]*d[2];
+        if (dot <= 0) return 0;
+        energy[0] = (unsigned)dot * lamps->rgb[0];
+        energy[1] = (unsigned)dot * lamps->rgb[1];
+        energy[2] = (unsigned)dot * lamps->rgb[2];
+        return lamps->slots;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const int *d = lamps[i].direction;
+        int dot = normal[0]*d[0] + normal[1]*d[1] + normal[2]*d[2];
+        if (dot <= 0) continue;
+        slots |= lamps[i].slots;
+        energy[0] += (unsigned)dot * lamps[i].rgb[0];
+        energy[1] += (unsigned)dot * lamps[i].rgb[1];
+        energy[2] += (unsigned)dot * lamps[i].rgb[2];
+    }
+    return slots;
+}
+
 /* Map the center of a cropped VDP1 strip back to the source surface.
    Triangles carry barycentric B,C. Quads carry bilinear U,V. The maximum
    sum of weights is 2^16 and vertex magnitudes never exceed 32767. */

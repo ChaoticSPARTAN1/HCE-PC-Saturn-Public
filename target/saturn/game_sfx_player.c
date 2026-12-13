@@ -214,7 +214,7 @@ typedef enum {
     UPLOAD_FULL_16 = 0,
     UPLOAD_HALF_16 = 1,
     UPLOAD_HALF_8 = 2,
-    UPLOAD_COMPACT_8 = 3
+    UPLOAD_COMPACT_8 = 3, UPLOAD_ACTION_8 = 4
 } SfxUploadMode;
 
 typedef struct {
@@ -289,13 +289,19 @@ static HcStatus upload_sound_mode(const HcSaturnSfxPlayer *player, const HcGameS
         if (!s) {
             status = hc_audio_pcm_header_open(sec_buf, HC_GAME_SFX_SECTOR, binding->bytes, &clip);
             if (status != HC_OK) return status;
-            if (mode == UPLOAD_COMPACT_8 && clip.channels == 1 && clip.sample_rate >= 8000u) {
+            if ((mode == UPLOAD_COMPACT_8 || mode == UPLOAD_ACTION_8) && clip.channels == 1 && clip.sample_rate >= 8000u) {
+                uint32_t rate = 8000u;
+                if (mode == UPLOAD_ACTION_8 && clip.frames) {
+                    const uint32_t limit = (uint32_t)(((uint64_t)(capacity & ~1u) * clip.sample_rate) / clip.frames);
+                    if (limit < rate) rate = limit;
+                    if (rate < 4500u) return HC_CAPACITY;
+                }
                 eff = UPLOAD_COMPACT_8;
-                out_bytes = (uint32_t)(((uint64_t)clip.frames * 8000u + clip.sample_rate / 2u) / clip.sample_rate);
+                out_bytes = (uint32_t)(((uint64_t)clip.frames * rate + clip.sample_rate / 2u) / clip.sample_rate);
                 out_bytes = (out_bytes + 1u) & ~UINT32_C(1);
                 if (!out_bytes || out_bytes > 65535u || out_bytes > capacity) return HC_CAPACITY;
                 ds = (PowerupDownsampler){
-                    .dest = dest, .src_rate = clip.sample_rate, .dst_rate = 8000u, .out_limit = out_bytes
+                    .dest = dest, .src_rate = clip.sample_rate, .dst_rate = rate, .out_limit = out_bytes
                 };
             } else if (mode == UPLOAD_HALF_8 && clip.channels == 1) {
                 eff = UPLOAD_HALF_8;
@@ -355,7 +361,7 @@ static HcStatus upload_sound_mode(const HcSaturnSfxPlayer *player, const HcGameS
     if (~crc != binding->crc32) return HC_INTEGRITY;
     if (eff == UPLOAD_COMPACT_8) {
         powerup_ds_flush(&ds);
-        sound->sample_rate = 8000u;
+        sound->sample_rate = (unsigned short)ds.dst_rate;
         sound->mode = JoSoundMono8Bit;
     } else if (eff == UPLOAD_HALF_8) {
         if (half_decimate) {
@@ -785,6 +791,12 @@ HcStatus hc_saturn_weapon_audio_prepare_range(HcSaturnWeaponAudio *out, const Hc
         else if (bytes_compact8 <= budget) { tier = HC_GAME_SFX_TIER_COMPACT_8BIT; expected_total = bytes_compact8; }
         else return HC_CAPACITY;
     }
+    /* Choose the existing compact tier when extra animation audio can fit.
+       The base inventory takes precedence on every map. */
+    if ((weapons & (1u << HC_NEEDLER)) && bytes_compact8 <= budget) {
+        tier = HC_GAME_SFX_TIER_COMPACT_8BIT;
+        expected_total = bytes_compact8;
+    }
     if (pcm_begin + expected_total > HC_SATURN_MATCH_GRENADE_PCM_BEGIN) {
         for (unsigned i = 0; i < HC_SATURN_GRENADE_CHANNELS; ++i)
             if (jo_audio_is_channel_playing((unsigned char)(HC_SATURN_GRENADE_CHANNEL+i))) return HC_NOT_READY;
@@ -819,6 +831,20 @@ HcStatus hc_saturn_weapon_audio_prepare_range(HcSaturnWeaponAudio *out, const Hc
         if (upload_status != HC_CAPACITY) break;
     }
     if (upload_status != HC_OK) return upload_status;
+    /* Keep the permanent shot bank resident. Reserve up to two bounded
+       playback slots for actions copied from the cartridge on demand. */
+    if (audio.clip_count < HC_SATURN_WEAPON_CLIPS) {
+        uint32_t room = (budget - audio.resident_bytes) & ~31u;
+        unsigned slots = room >= 38016u ? 2u : (room >= 12288u);
+        if (slots) {
+            unsigned stride = (room / slots) & ~31u;
+            if (stride > 31744u) stride = 31744u;
+            audio.action_base = pcm_begin + audio.resident_bytes;
+            audio.action_stride = (uint16_t)stride;
+            audio.action_slots = (uint8_t)slots;
+            audio.resident_bytes += slots * stride;
+        }
+    }
     audio.pcm_begin = pcm_begin;
     audio.upload_tier = (uint8_t)tier;
     audio.veh_loop_slot = 0xFFu;
@@ -834,6 +860,7 @@ HcStatus hc_saturn_weapon_audio_prepare(HcSaturnWeaponAudio *out, const HcSaturn
                                                 HC_SATURN_GAME_PCM_BEGIN,HC_SATURN_PORTAL_PCM_BEGIN);
 }
 
+static uint8_t action_voices[2];
 static bool weapon_channels_protected(const HcSaturnWeaponAudio *audio, unsigned first, unsigned parts)
 {
     return (audio->protected_channels & (((1u<<parts)-1u)<<first)) != 0;
@@ -865,7 +892,7 @@ static HcStatus play_weapon_cue(HcSaturnWeaponAudio *audio, const HcSaturnWeapon
            rotation when all eligible channels are playing detonations. */
         for (unsigned n = 0; n < starts; ++n) {
             const unsigned mask = ((1u << parts)-1u) << first;
-            if (!(audio->blast_mask & mask) && !weapon_channels_protected(audio,first,parts)) break;
+            if (!((audio->blast_mask | action_voices[0] | action_voices[1]) & mask) && !weapon_channels_protected(audio,first,parts)) break;
             first = (first+1u)%starts;
         }
         unsigned available = 0;
@@ -886,6 +913,8 @@ static HcStatus play_weapon_cue(HcSaturnWeaponAudio *audio, const HcSaturnWeapon
         ++audio->replaced;
     }
     const unsigned assigned = ((1u << parts)-1u) << first;
+    action_voices[0] &= (uint8_t)~assigned;
+    action_voices[1] &= (uint8_t)~assigned;
     audio->blast_mask &= (uint8_t)~assigned;
     if (cue == &audio->needler_supercombine)
         audio->blast_mask |= (uint8_t)assigned;
@@ -901,6 +930,129 @@ static HcStatus play_weapon_cue(HcSaturnWeaponAudio *audio, const HcSaturnWeapon
     }
     audio->next_channel = (uint8_t)((first+parts)%HC_SATURN_WEAPON_CHANNELS);
     return HC_OK;
+}
+
+/* Cache the map's own animation sounds. The scratch at the end of
+   expansion RAM is handed back to the viewmodel loader before play. */
+typedef struct {
+    const uint16_t *samples;
+    uint16_t bytes, rate;
+    uint32_t offset;
+} ActionPcm;
+static ActionPcm actions[HC_WEAPONS][3];
+static const ActionPcm *playing_action[2];
+volatile uint32_t hc_action_audio[8];
+
+__attribute__((optimize("Os"), noinline))
+HcStatus hc_saturn_action_cache_open(HcSaturnWeaponAudio *audio, HcBuffer *cart,
+                                     unsigned map_index, unsigned primary)
+{
+    memset(actions,0,sizeof(actions));
+    memset(playing_action,0,sizeof(playing_action));
+    memset(action_voices,0,sizeof(action_voices));
+    for (unsigned i=0;i<8;++i) hc_action_audio[i]=0;
+    if (!cart || !cart->data || !audio || !audio->ready || !audio->action_slots) return HC_OK;
+    /* Leave two complete solo poses and their sector padding for the next loader. */
+    const size_t reserve = 2u * (56u*1024u+2048u);
+    size_t at = (cart->used + 31u) & ~(size_t)31u;
+    if (at > cart->capacity || reserve > cart->capacity-at) return HC_OK;
+    const size_t end = (cart->capacity-reserve) & ~(size_t)31u;
+    uint8_t *scratch = (uint8_t *)cart->data + end;
+    HcSaturnDiscFile file = {0};
+    HcGameSfxMap view;
+    HcStatus status = hc_saturn_disc_open(&file,"MATCHSFX.HCA");
+    if (status != HC_OK) return status;
+    status = hc_saturn_sfx_read_map(&file,map_index,(HcBuffer){scratch,16384u,0},&view);
+    const HcSaturnSfxPlayer source = {.map=&view,.read=hc_saturn_sfx_disc_read,.context=&file,
+        .scratch=scratch+16384u,.scratch_bytes=81920u};
+    hc_action_audio[0]=end-at;
+    hc_action_audio[1]=audio->action_stride;
+    const HcGameSfxEvent roles[] = {HC_SFX_MELEE,HC_SFX_RELOAD_EMPTY,HC_SFX_RELOAD_FULL};
+    for (unsigned n=0; status==HC_OK && n<HC_WEAPONS+2u; ++n) {
+        unsigned w = !n ? primary : n==1 ? HC_NEEDLER : n-2u;
+        if (w>=HC_WEAPONS || w==HC_SHOTGUN || (n && w==primary) || (n>1 && w==HC_NEEDLER)) continue;
+        for (unsigned k=0;k<3u;++k) {
+            uint32_t first=0,count=0;
+            status=hc_game_sfx_range(&view,w,roles[k],&first,&count);
+            if (status==HC_MISSING_SOURCE) { status=HC_OK; continue; }
+            if (status!=HC_OK) break;
+            HcGameSfxBinding b={0};
+            for (unsigned i=0;i<count;++i) {
+                HcGameSfxBinding next;
+                status=hc_game_sfx_binding_at(&view,first+i,&next);
+                if (status!=HC_OK) break;
+                if (next.trigger || next.source_frame || next.part) continue;
+                if (!b.bytes || next.bytes<b.bytes) b=next;
+            }
+            if (status!=HC_OK) break;
+            if (!b.bytes) continue;
+            ActionPcm *out=&actions[w][k];
+            for (unsigned j=0;j<HC_WEAPONS && !out->samples;++j)
+                for (unsigned l=0;l<3u;++l)
+                    if (actions[j][l].samples && actions[j][l].offset==b.offset) *out=actions[j][l];
+            if (!out->samples) {
+                if (end-at<2048u) continue;
+                uint32_t room = end-at < audio->action_stride ? (uint32_t)(end-at) : audio->action_stride;
+                jo_sound temp={0};
+                status=upload_sound_mode(&source,&b,audio->action_base,room,UPLOAD_ACTION_8,&temp,NULL);
+                if (status==HC_CAPACITY) { status=HC_OK; continue; }
+                if (status!=HC_OK) break;
+                if (temp.mode!=JoSoundMono8Bit || (temp.data_length&1u) || temp.data_length>room) {
+                    status=HC_INTEGRITY; break;
+                }
+                uint16_t *dst=(uint16_t *)((uint8_t *)cart->data+at);
+                const volatile uint16_t *pcm=(const volatile uint16_t *)(JO_SOUND_RAM+audio->action_base);
+                for (unsigned i=0;i<temp.data_length/2u;++i) dst[i]=pcm[i];
+                *out=(ActionPcm){dst,(uint16_t)temp.data_length,temp.sample_rate,b.offset};
+                at+=(temp.data_length+31u)&~31u;
+            }
+            hc_action_audio[k+2u]|=1u<<w;
+        }
+    }
+    hc_saturn_disc_close(&file);
+    if (status==HC_OK) cart->used=at;
+    return status;
+}
+
+__attribute__((optimize("Os"), noinline))
+static HcStatus play_action(HcSaturnWeaponAudio *audio, const HcMatchEvent *event, bool local)
+{
+    const unsigned kind=event->kind==HC_MATCH_MELEE ? 0u : event->reload_partial ? 2u : 1u;
+    const ActionPcm *pcm=&actions[event->weapon][kind];
+    if (!pcm->samples || !audio->action_slots) { ++hc_action_audio[7]; return HC_OK; }
+    if (pcm->bytes>audio->action_stride || audio->action_slots>2u) return HC_INTEGRITY;
+    unsigned idx=audio->action_slots;
+    for (unsigned i=0;i<audio->action_slots;++i) {
+        if (playing_action[i]==pcm) { idx=i; break; }
+        bool busy=false;
+        for (unsigned c=0;c<HC_SATURN_WEAPON_CHANNELS;++c)
+            if ((action_voices[i]&(1u<<c)) && weapon_channels_playing(c,1u)) busy=true;
+        if (!busy) idx=i;
+    }
+    if (idx==audio->action_slots) {
+        if (!local && event->actor >= audio->action_humans) { ++hc_action_audio[7]; return HC_OK; }
+        idx=0u;
+        for (unsigned c=0;c<HC_SATURN_WEAPON_CHANNELS;++c)
+            if ((action_voices[idx]&(1u<<c)) && !weapon_channels_protected(audio,c,1u)) jo_audio_stop_channel((unsigned char)(HC_SATURN_WEAPON_CHANNEL+c));
+    }
+    const uint32_t dst=audio->action_base+idx*audio->action_stride;
+    if (playing_action[idx]!=pcm) {
+        volatile uint16_t *out=(volatile uint16_t *)(JO_SOUND_RAM+dst);
+        for (unsigned j=0;j<pcm->bytes/2u;++j) out[j]=pcm->samples[j];
+        playing_action[idx]=pcm;
+        action_voices[idx]=0;
+    }
+    const uint8_t id=HC_SATURN_WEAPON_CLIPS-1u;
+    audio->clips[id]=(jo_sound){.mode=JoSoundMono8Bit,.resident=dst+1u,.data_length=pcm->bytes,
+                                .sample_rate=pcm->rate,.volume=JO_MAX_AUDIO_VOLUME-7};
+    HcSaturnWeaponCue cue={{id,0},1};
+    HcStatus status=play_weapon_cue(audio,&cue,event->position,local,0);
+    if (status==HC_OK) {
+        const unsigned channel=(audio->next_channel+HC_SATURN_WEAPON_CHANNELS-1u)%HC_SATURN_WEAPON_CHANNELS;
+        action_voices[idx]|=(uint8_t)(1u<<channel);
+        ++hc_action_audio[kind ? 5u : 6u];
+    }
+    return status;
 }
 
 HcStatus hc_saturn_weapon_audio_events(HcSaturnWeaponAudio *audio, const HcMatchEvents *events)
@@ -936,7 +1088,7 @@ HcStatus hc_saturn_weapon_audio_events(HcSaturnWeaponAudio *audio, const HcMatch
         const bool pr_overheat =
             event->weapon == HC_PLASMA_RIFLE && !is_veh &&
             (event->kind == HC_MATCH_MISFIRE || event->kind == HC_MATCH_WEAPON_OVERHEATED);
-        if (event->kind != HC_MATCH_FIRED && !is_melee &&
+        if (event->kind != HC_MATCH_FIRED && !is_melee && event->kind != HC_MATCH_RELOAD &&
             !(event->weapon == HC_ROCKET_LAUNCHER && event->kind == HC_MATCH_DETONATED) &&
             !extra_detonate && !pr_overheat &&
             !(event->weapon == HC_PLASMA_PISTOL && !is_veh &&
@@ -945,11 +1097,18 @@ HcStatus hc_saturn_weapon_audio_events(HcSaturnWeaponAudio *audio, const HcMatch
               (event->kind == HC_MATCH_RELOAD || event->kind == HC_MATCH_DRY)))
             continue;
         if (event->actor >= HC_ACTORS || event->weapon >= HC_WEAPONS) return HC_INTEGRITY;
+        if (event->weapon != HC_SHOTGUN && (is_melee || event->kind == HC_MATCH_RELOAD)) {
+            if (!is_melee && event->effect_variant != HC_RELOAD_INSERT) continue;
+            HcStatus result=play_action(audio,event,sfx_listener.active && event->actor==sfx_listener.human_slot);
+            if (result!=HC_OK) return result;
+            continue;
+        }
         const HcSaturnWeaponCue *cue = &audio->fire[event->weapon];
         unsigned char vol_override = 0u;
         if (is_melee) {
             if (event->weapon == HC_SHOTGUN) audio->shotgun_pump_wait[event->actor] = 0u;
             cue = &audio->shotgun[SHOTGUN_MELEE];
+            vol_override = JO_MAX_AUDIO_VOLUME - 7;
         } else if (is_veh) {
             if (event->kind == HC_MATCH_FIRED) {
                 switch ((HcVehicleWeaponId)event->vehicle_weapon) {
@@ -987,6 +1146,7 @@ HcStatus hc_saturn_weapon_audio_events(HcSaturnWeaponAudio *audio, const HcMatch
                 }
             }
         } else if (event->kind == HC_MATCH_SUPERCOMBINE) {
+            vol_override = JO_MAX_AUDIO_VOLUME - 8;
             cue = audio->needler_supercombine.parts ? &audio->needler_supercombine :
                   (audio->needler_detonate.parts ? &audio->needler_detonate : &audio->rocket_detonate);
         } else if (event->kind == HC_MATCH_DETONATED) {
@@ -1013,6 +1173,7 @@ HcStatus hc_saturn_weapon_audio_events(HcSaturnWeaponAudio *audio, const HcMatch
                     return HC_INTEGRITY;
                 audio->shotgun_pump_wait[event->actor] = 0u;
                 cue = &audio->shotgun[SHOTGUN_RELOAD_ENTER + event->effect_variant - HC_RELOAD_ENTER];
+                vol_override = JO_MAX_AUDIO_VOLUME - 7;
             } else if (event->kind == HC_MATCH_FIRED && audio->shotgun_pump.parts) {
                 audio->shotgun_pump_wait[event->actor] = 10u;
                 audio->shotgun_pump_pos[event->actor] = event->position;
@@ -1110,6 +1271,8 @@ void hc_saturn_vehicle_audio_tick(HcSaturnWeaponAudio *audio, const HcMatch *mat
                 audio->voice_group[i] &= (uint8_t)~clear_mask;
             }
         }
+        action_voices[0] &= (uint8_t)~VEH_LOOP_MASK;
+        action_voices[1] &= (uint8_t)~VEH_LOOP_MASK;
         audio->protected_channels |= VEH_LOOP_MASK;
         jo_sound play = *base;
         play.sample_rate = target_rate;

@@ -479,6 +479,54 @@ static void impact_contract(HcMatchConfig config) {
         controls[1].move_y = stuck_at && match.tick-stuck_at < 4 ? HC_AXIS_ONE : 0;
     }
     assert(bounced == 1 && stuck_at && detonated == 1 && !match.actors[0].grenades[HC_PLASMA_GRENADE]);
+
+    /* A pre-existing attachment tracks the falling body, expires once,
+       and cannot inflict another death. New contacts skip dead actors. */
+    rules.respawn_ticks = 90;
+    assert(hc_match_begin(&match, &config) == HC_OK);
+    HcMatchActor *victim = &match.actors[1];
+    victim->position = (HcCollisionPoint){2 * ONE, 0, 2 * ONE};
+    victim->velocity.x = rules.biped.forward_speed[0];
+    victim->airborne_ticks = 32;
+    victim->shields = 0;
+    victim->vitality = ONE;
+    victim->embedded_needles = 1;
+    match.needles[0] = (HcMatchEmbeddedNeedle){.active = 1, .target = 1,
+        .target_generation = victim->generation, .fuse = 2};
+    HcMatchGrenadeProjectile *attached = &match.thrown[0];
+    *attached = (HcMatchGrenadeProjectile){.state = HC_GRENADE_ATTACHED, .target = 1,
+        .target_generation = victim->generation, .type = HC_PLASMA_GRENADE,
+        .attachment = {0, 0, ONE / 4}, .fuse = 6, .fuse_started = 1};
+    match.projectiles[0] = (HcMatchProjectile){.position = {ONE, 0, 2 * ONE + ONE / 2},
+        .velocity = {2 * ONE, 0, 0}, .range_left = 4 * ONE, .weapon = HC_PISTOL,
+        .owner_generation = match.actors[0].generation, .active = 1};
+    assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(!victim->alive && !victim->airborne_ticks && !victim->grounded);
+    assert(!victim->embedded_needles && !match.needles[0].active);
+    const HcCollisionPoint death = victim->position, velocity = victim->velocity;
+    assert(velocity.x > 0 && velocity.z < 0);
+    HcMatchGrenadeProjectile *passing = &match.thrown[1];
+    *passing = (HcMatchGrenadeProjectile){.state = HC_GRENADE_FLIGHT, .type = HC_PLASMA_GRENADE,
+        .position = {ONE, 0, 2 * ONE + ONE / 4}, .velocity = {2 * ONE, 0, 0},
+        .fuse = 60, .ignore_actor = HC_MATCH_NO_SLOT};
+    controls[1] = (HcActions){.move_y = HC_AXIS_ONE, .pressed = HC_ACTION_BIT(HC_JUMP) | HC_ACTION_BIT(HC_FIRE)};
+    assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(!events.count && passing->position.x == 3 * ONE && passing->state == HC_GRENADE_FLIGHT);
+    assert(victim->position.x == death.x + velocity.x &&
+           victim->position.z == death.z + velocity.z - rules.biped.gravity);
+    assert(attached->position.z == victim->position.z + ONE / 4 && attached->fuse == 4);
+    passing->state = HC_GRENADE_FREE;
+    controls[1] = (HcActions){0};
+    for (unsigned t = 2; t <= 32; ++t) {
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(victim->airborne_ticks == t && victim->deaths == 1 && !victim->alive);
+        if (t == 5) assert(attached->state == HC_GRENADE_FREE && events.count == 1 &&
+                           items[0].kind == HC_MATCH_GRENADE_DETONATED);
+        else assert(!events.count);
+    }
+    assert(victim->grounded && victim->position.z >= 0 && victim->position.z <= 64);
+    assert(!victim->velocity.x && !victim->velocity.y && !victim->velocity.z);
+    assert(match.actors[0].score == 1);
 }
 
 static void pistol_fire_mode_contract(HcMatchConfig config) {
@@ -1218,6 +1266,150 @@ static void needler_contract(HcMatchConfig config) {
     }
     assert(stuck == 3 && supercombined == 1);
     assert(!match.actors[1].alive && match.actors[1].embedded_needles == 0 && match.actors[0].score == 1);
+
+    /* The multiplayer blast alone cannot consume a full shield and body.
+       Use the exported threshold and blast with no direct impact damage. */
+    HcMatchNeedleRules live = nr;
+    live.fuse_ticks = 22;
+    live.supercombine_count = 7;
+    live.supercombine_blast = (HcMatchBlast){
+        {60 * ONE, 60 * ONE, ONE, ONE, 40 * ONE}, ONE / 2, ONE, 0, 3058
+    };
+    rules.needler = &live;
+    rules.weapons[HC_NEEDLER].damage_min = 0;
+    rules.weapons[HC_NEEDLER].damage_max = 0;
+    for (unsigned boosted = 0; boosted < 2; ++boosted) {
+        assert(hc_match_begin(&match, &config) == HC_OK);
+        HcMatchActor *victim = &match.actors[1];
+        victim->vitality = 75 * ONE;
+        victim->shields = (boosted ? 225 : 75) * ONE;
+        if (boosted) {
+            victim->overshield_ticks = 120;
+            /* A nearby shooter takes the original radial damage. */
+            match.actors[0].vitality = match.actors[0].shields = 75 * ONE;
+            victim->position = match.actors[0].position;
+            victim->position.x += 3 * ONE / 4;
+        }
+        controls[0].pressed = controls[0].held = HC_ACTION_BIT(HC_FIRE);
+        unsigned count = 0, blasts = 0, deaths = 0;
+        HcMatch before;
+        for (unsigned tick = 0; tick < 32 && !blasts; ++tick) {
+            before = match;
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            controls[0].pressed = 0;
+            for (size_t j = 0; j < events.count; ++j) {
+                const HcMatchEvent *e = &events.items[j];
+                if (e->target != 1) continue;
+                if (e->kind == HC_MATCH_NEEDLE_STUCK) ++count;
+                if (e->kind == HC_MATCH_SUPERCOMBINE) {
+                    assert(count == 7 && e->actor == 0);
+                    ++blasts;
+                }
+                if (e->kind == HC_MATCH_DIED) {
+                    assert(blasts == 1 && e->actor == 0 && e->weapon == HC_NEEDLER);
+                    ++deaths;
+                }
+            }
+            if (!blasts) assert(count < 7 && victim->alive && !victim->deaths);
+        }
+        assert(blasts == 1 && deaths == 1 && victim->deaths == 1);
+        /* Replay the lethal tick with fire held by the victim. At this
+           distance the seventh needle is already travelling. Then remove
+           the incoming shots to prove that six needles alone allow fire. */
+        if (!boosted) {
+            assert(before.actors[1].embedded_needles == 6);
+            HcActions reply[HC_ACTORS] = {0};
+            reply[1].pressed = reply[1].held = HC_ACTION_BIT(HC_FIRE);
+            HcMatch replay = before;
+            assert(hc_match_tick(&replay, reply, &events) == HC_OK);
+            assert(!replay.actors[1].alive && replay.actors[1].deaths == 1);
+            assert(replay.actors[0].score == 1);
+            for (size_t j = 0; j < events.count; ++j)
+                assert(events.items[j].kind != HC_MATCH_FIRED || events.items[j].actor != 1);
+            /* Reuse the actual incoming trajectory. Spread simultaneous
+               arrivals across mask words, down to a completely empty stack. */
+            HcMatchProjectile incoming = {0};
+            for (unsigned j = 0; j < HC_MATCH_PROJECTILES; ++j) {
+                const HcMatchProjectile *p = &before.projectiles[j];
+                if (p->active && (!incoming.active || p->position.x > incoming.position.x))
+                    incoming = *p;
+            }
+            assert(incoming.active && incoming.weapon == HC_NEEDLER);
+            const unsigned slots[] = {0, 95, 32, 63, 64, 31, 48};
+            for (unsigned arrivals = 2; arrivals <= 7; ++arrivals) {
+                replay = before;
+                for (unsigned j = 0; j < HC_MATCH_EMBEDDED_NEEDLES &&
+                     replay.actors[1].embedded_needles > 7 - arrivals; ++j) {
+                    if (!replay.needles[j].active || replay.needles[j].target != 1) continue;
+                    replay.needles[j].active = 0;
+                    --replay.actors[1].embedded_needles;
+                }
+                assert(replay.actors[1].embedded_needles == 7 - arrivals);
+                memset(replay.projectiles, 0, sizeof replay.projectiles);
+                for (unsigned j = 0; j < arrivals; ++j) replay.projectiles[slots[j]] = incoming;
+                HcMatch miss = replay;
+                /* An earlier slot travelling the other way sticks only in
+                   the normal pass, after this tick's lethal stack. */
+                HcMatchProjectile *other = &replay.projectiles[1];
+                *other = incoming;
+                other->owner = 1;
+                other->owner_generation = replay.actors[1].generation;
+                other->guidance_slot = 0;
+                other->position.x = replay.actors[0].position.x + replay.actors[1].position.x - incoming.position.x;
+                other->velocity.x = -incoming.velocity.x;
+                assert(hc_match_tick(&replay, reply, &events) == HC_OK);
+                unsigned sticks = 0, combines = 0, kills = 0;
+                for (size_t j = 0; j < events.count; ++j) {
+                    const HcMatchEvent *e = &items[j];
+                    assert(e->kind != HC_MATCH_FIRED || e->actor != 1);
+                    if (e->kind == HC_MATCH_NEEDLE_STUCK) {
+                        if (e->target == 0) assert(kills == 1);
+                        else ++sticks;
+                    }
+                    if (e->kind == HC_MATCH_SUPERCOMBINE) {
+                        assert(sticks == arrivals && e->target == 1 && e->actor == 0);
+                        ++combines;
+                    }
+                    if (e->kind == HC_MATCH_DIED) ++kills;
+                }
+                assert(combines == 1 && kills == 1 && replay.actors[0].score == 1);
+                assert(!replay.actors[1].alive && !replay.actors[1].embedded_needles);
+                assert(replay.actors[0].alive && replay.actors[0].embedded_needles == 1);
+
+                /* A near miss is still in flight, but cannot complete the
+                   stack. Ordinary impacts stay after the victim's shot. */
+                miss.projectiles[95].position.y += 2 * ONE;
+                assert(hc_match_tick(&miss, reply, &events) == HC_OK);
+                assert(miss.actors[1].alive && miss.actors[1].embedded_needles == 6);
+                assert(events.count && items[0].kind == HC_MATCH_FIRED && items[0].actor == 1);
+                assert(miss.projectiles[95].active &&
+                       miss.projectiles[95].position.x == incoming.position.x + incoming.velocity.x);
+            }
+            memset(before.projectiles, 0, sizeof before.projectiles);
+            assert(hc_match_tick(&before, reply, &events) == HC_OK);
+            unsigned fired = 0;
+            for (size_t j = 0; j < events.count; ++j)
+                fired += events.items[j].kind == HC_MATCH_FIRED && events.items[j].actor == 1;
+            assert(before.actors[1].alive && fired == 1);
+            assert(before.projectiles[0].active && before.projectiles[0].owner == 1);
+            assert(before.projectiles[0].range_left < rules.weapons[HC_NEEDLER].range);
+        }
+        if (boosted) {
+            assert(match.actors[0].vitality == 75 * ONE);
+            assert(match.actors[0].shields == 25 * ONE);
+        }
+        assert(!victim->alive && !victim->vitality && !victim->shields && !victim->embedded_needles);
+        assert(match.actors[0].alive && match.actors[0].score == 1);
+        controls[0] = (HcActions){0};
+        controls[1].pressed = controls[1].held = HC_ACTION_BIT(HC_FIRE);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        for (size_t j = 0; j < events.count; ++j) {
+            const HcMatchEvent *e = &events.items[j];
+            assert(!(e->kind == HC_MATCH_FIRED && e->actor == 1));
+            assert(!(e->kind == HC_MATCH_DIED && e->target == 1));
+        }
+        controls[1] = (HcActions){0};
+    }
 }
 
 static void fuel_rod_and_flamethrower_contract(HcMatchConfig config) {
@@ -1756,6 +1948,29 @@ static void gametypes_and_chiron_teleporters_contract(HcMatchConfig config) {
     config.roster = (HcRoster){2, 0, HC_GAMEPLAY};
     config.score_limit = 1;
     assert(hc_match_begin(&match, &config) == HC_OK);
+    /* A lethal landing stays put. CTF's penalty extends the respawn
+       deadline, never the first frame of the death animation. */
+    HcMatchConfig penalty = config;
+    penalty.suicide_penalty = 1;
+    penalty.time_limit_ticks = 600;
+    HcMatch fallen;
+    assert(hc_match_begin(&fallen, &penalty) == HC_OK);
+    HcMatchActor *body = &fallen.actors[1];
+    body->position.z = 12 * ONE;
+    for (unsigned t = 0; t < 60 && body->alive; ++t)
+        assert(hc_match_tick(&fallen, controls, &events) == HC_OK);
+    assert(!body->alive && body->grounded && !body->airborne_ticks);
+    assert(body->respawn_at == fallen.tick + 300 + 150);
+    HcCollisionPoint resting = body->position;
+    uint32_t generation = body->generation;
+    for (unsigned t = 1; t < 450; ++t) {
+        assert(hc_match_tick(&fallen, controls, &events) == HC_OK);
+        assert(!body->alive && body->airborne_ticks == t && body->deaths == 1);
+        assert(!memcmp(&body->position, &resting, sizeof(resting)));
+    }
+    assert(hc_match_tick(&fallen, controls, &events) == HC_OK);
+    assert(body->alive && !body->airborne_ticks && body->generation == generation + 1);
+
     /* Move Team 0 (actor 0) onto Team 1's flag -> take! */
     match.actors[0].position = (HcCollisionPoint){3 * ONE, 0, ONE / 8};
     match.actors[1].position = (HcCollisionPoint){3 * ONE, 2 * ONE, ONE / 8};
@@ -1934,17 +2149,17 @@ static void vehicle_multiclass_contract(HcMatchConfig config) {
     rules.weapons[HC_ROCKET_LAUNCHER].damage_min = rules.weapons[HC_ROCKET_LAUNCHER].damage_max = 130 * ONE;
 
     const HcVehicleWeaponRules chaingun = {
-        .muzzle = {ONE / 2, 0, ONE / 2}, .interval_q16 = 2 * ONE,
+        .muzzle_count = 1, .muzzle = {ONE / 2, 0, ONE / 2}, .interval_q16 = 2 * ONE,
         .velocity = ONE, .range = 10 * ONE, .pellets = 1,
         .weapon_id = HC_ASSAULT_RIFLE, .ready = 1
     };
     const HcVehicleWeaponRules twin_plasma = {
-        .muzzle = {ONE / 2, 0, ONE / 4}, .interval_q16 = 2 * ONE,
+        .muzzle_count = 1, .muzzle = {ONE / 2, 0, ONE / 4}, .interval_q16 = 2 * ONE,
         .velocity = ONE, .range = 10 * ONE, .pellets = 2, .spread = 256,
         .weapon_id = HC_PISTOL, .ready = 1
     };
     const HcVehicleWeaponRules cannon = {
-        .muzzle = {ONE / 2, 0, ONE / 2}, .interval_q16 = 6 * ONE,
+        .muzzle_count = 1, .muzzle = {ONE / 2, 0, ONE / 2}, .interval_q16 = 6 * ONE,
         .velocity = ONE, .range = 10 * ONE, .blast_outer = 2 * ONE, .pellets = 1, .explosive = 1,
         .weapon_id = HC_ROCKET_LAUNCHER, .ready = 1
     };
@@ -2309,7 +2524,7 @@ static void melee_backsmack_and_bot_nav_contract(HcMatchConfig config) {
     HcMatchEvent items[HC_MATCH_EVENT_CAPACITY];
     HcMatchEvents events = {items, HC_MATCH_EVENT_CAPACITY, 0};
 
-    /* 1. Melee frontal vs instant-kill back-smack (and overshield resilience). */
+    /* 1. Directional melee with ordinary and boosted shields. */
     rules.biped.shields = 75 * ONE;
     rules.biped.vitality = 75 * ONE;
     rules.weapons[HC_PISTOL].melee_damage = (HcMatchDamage){40 * ONE, 40 * ONE, ONE, ONE, 40 * ONE};
@@ -2327,36 +2542,109 @@ static void melee_backsmack_and_bot_nav_contract(HcMatchConfig config) {
     };
     config.spawns = duel_spawns;
     config.spawn_count = 2;
-    assert(hc_match_begin(&match, &config) == HC_OK);
-    for (unsigned t = 0; t < 4; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
-    /* Frontal melee: actor 0 faces +X, actor 1 faces -X -> normal tag melee_damage (non-lethal). */
+    /* One press, then no further melee input. The victim can still turn on
+       the contact tick. The oblique cases expose a yaw-only classification. */
+    const struct {
+        uint16_t attacker_yaw, victim_yaw;
+        int16_t turn;
+        int boosted, lethal;
+    } cases[] = {
+        {0, 32768, 0, 0, 0},           /* front */
+        {0, 16384, 0, 0, 0},           /* side */
+        {0, 49152, 0, 0, 0},           /* other side */
+        {2048, 11776, 0, 0, 0},        /* grazing a flank */
+        {63488, 10240, 0, 0, 1},       /* rear despite off-center aim */
+        {0, 0, 0, 0, 1},               /* straight rear */
+        {0, 65535, 0, 1, 1},           /* rear, boosted, yaw wrap */
+        {0, 32768, 0, 1, 0},           /* front, boosted */
+        {0, 10240, -HC_AXIS_ONE, 0, 0}, /* turned out */
+        {0, 11264, HC_AXIS_ONE, 0, 1}   /* turned in */
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        assert(hc_match_begin(&match, &config) == HC_OK);
+        HcMatchActor *target = &match.actors[1];
+        match.actors[0].yaw = cases[i].attacker_yaw;
+        target->yaw = cases[i].victim_yaw;
+        if (cases[i].boosted) {
+            target->shields = 225 * ONE;
+            target->overshield_ticks = 120;
+        }
+        controls[0].pressed = HC_ACTION_BIT(HC_MELEE);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(events.count == 1 && items[0].kind == HC_MATCH_MELEE);
+        controls[0].pressed = 0;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK && !events.count);
+        controls[1].look_x = cases[i].turn;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        controls[1].look_x = 0;
+        assert(events.count == (cases[i].lethal ? 2 : 1));
+        assert(items[0].kind == HC_MATCH_DAMAGED && items[0].actor == 0 &&
+               items[0].target == 1 && items[0].weapon == HC_PISTOL);
+        if (cases[i].lethal) {
+            assert(items[0].damage_flags == (HC_MATCH_SHIELD_HIT | HC_MATCH_SHIELD_DEPLETED | HC_MATCH_FLESH_HIT));
+            assert(items[1].kind == HC_MATCH_DIED && items[1].actor == 0 &&
+                   items[1].target == 1 && items[1].weapon == HC_PISTOL);
+            assert(!target->alive && !target->shields && !target->vitality && !target->overshield_ticks);
+            assert(target->respawn_at == match.tick + rules.respawn_ticks);
+        } else {
+            assert(target->alive && target->vitality == rules.biped.vitality);
+            assert(target->shields == (cases[i].boosted ? 225 * ONE - 3 * (150 * ONE / 120) : 75 * ONE) - 40 * ONE);
+        }
+        assert(hc_match_tick(&match, controls, &events) == HC_OK && !events.count);
+        assert(match.actors[0].score == cases[i].lethal && target->deaths == cases[i].lethal);
+    }
+
+    /* Disabled and shield-immune profiles, misses and blocked contacts. */
+    for (unsigned i = 0; i < 4; ++i) {
+        const HcMatchDamage saved = rules.weapons[HC_PISTOL].melee_damage;
+        if (!i) rules.weapons[HC_PISTOL].melee_damage = (HcMatchDamage){0};
+        if (i == 3) rules.weapons[HC_PISTOL].melee_damage.shield_modifier = 0;
+        assert(hc_match_begin(&match, &config) == HC_OK);
+        match.actors[1].yaw = 0;
+        if (i == 1) match.actors[1].position.x = 2 * ONE;
+        if (i == 2) {
+            match.actors[0].position.x = 5 * ONE - rules.biped.radius - 8;
+            match.actors[1].position.x = 11 * ONE / 2 + rules.biped.radius + 8;
+        }
+        controls[0].pressed = HC_ACTION_BIT(HC_MELEE);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(events.count == 1 && items[0].kind == HC_MATCH_MELEE);
+        controls[0].pressed = 0;
+        for (unsigned t = 0; t < 3; ++t) {
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            if (i == 3 && t == 1) {
+                assert(events.count == 1 && items[0].kind == HC_MATCH_DAMAGED && !items[0].damage_flags);
+            } else assert(!events.count);
+        }
+        assert(match.actors[1].alive && match.actors[1].shields == rules.biped.shields);
+        rules.weapons[HC_PISTOL].melee_damage = saved;
+    }
+
+    /* Team Slayer allows friendly damage but never awards a point for it. */
+    HcMatchConfig teams = config;
+    teams.variant = HC_MODE_TEAM_SLAYER;
+    teams.roster = (HcRoster){2, 1, HC_GAMEPLAY};
+    const HcMatchSpawn trio[] = {duel_spawns[0], {{3 * ONE, 0, ONE / 8}, 1, 0},
+                                {{3 * ONE / 5, 0, ONE / 8}, 2, 0}};
+    teams.spawns = trio;
+    teams.spawn_count = 3;
+    assert(hc_match_begin(&match, &teams) == HC_OK);
+    assert(match.actors[0].team == match.actors[2].team);
     controls[0].pressed = HC_ACTION_BIT(HC_MELEE);
     assert(hc_match_tick(&match, controls, &events) == HC_OK);
     controls[0].pressed = 0;
-    for (unsigned t = 0; t < 3; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
-    assert(match.actors[1].alive == 1 && match.actors[1].shields == 35 * ONE &&
-           match.actors[1].vitality == 75 * ONE && match.actors[0].score == 0);
-    /* Back-smack: victim facing +X (same direction as attacker behind them) -> instant lethal kill. */
-    match.actors[0].melee_wait = 0;
-    match.actors[1].shields = rules.biped.shields;
-    match.actors[1].vitality = rules.biped.vitality;
-    match.actors[1].yaw = 0;
-    match.actors[0].velocity = (HcCollisionPoint){0, 0, 0};
+    assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(!match.actors[2].alive && match.actors[1].alive && !match.team_score[0] && !match.actors[0].score);
+    assert(hc_match_begin(&match, &teams) == HC_OK);
+    match.actors[1].position.x = 3 * ONE / 5;
+    match.actors[2].position.x = 3 * ONE;
     controls[0].pressed = HC_ACTION_BIT(HC_MELEE);
     assert(hc_match_tick(&match, controls, &events) == HC_OK);
     controls[0].pressed = 0;
-    for (unsigned t = 0; t < 3; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
-    assert(match.actors[1].alive == 0 && match.actors[0].score == 1);
-    /* Back-smack on Overshielded victim: strips boosted shields safely without crash/underflow. */
-    assert(hc_match_begin(&match, &config) == HC_OK);
-    match.actors[1].yaw = 0;
-    match.actors[1].shields = 225 * ONE;
-    match.actors[1].overshield_ticks = 120;
-    controls[0].pressed = HC_ACTION_BIT(HC_MELEE);
     assert(hc_match_tick(&match, controls, &events) == HC_OK);
-    controls[0].pressed = 0;
-    for (unsigned t = 0; t < 3; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
-    assert(match.actors[1].alive == 1 && match.actors[1].shields > 0 && match.actors[1].shields <= 75 * ONE);
+    assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(!match.actors[1].alive && match.actors[2].alive && match.team_score[0] == 1 && match.actors[0].score == 1);
 
     /* 2. Separated-room Chiron-style bot navigation: bot behind wall proactively takes teleporter,
      * acquires enemy in other room, and fires! */
@@ -3027,23 +3315,23 @@ static void flesh_hit_los_and_vehicle_visual_contract(HcMatchConfig config) {
     /* 5. Vehicle projectile visual_kind overrides (Scorpion Shell, Gun Turret, Banshee Rod). */
     {
         HcVehicleWeaponRules tank_cannon = {
-            .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = 2 * ONE, .velocity = ONE, .range = 10 * ONE,
+            .muzzle_count = 1, .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = 2 * ONE, .velocity = ONE, .range = 10 * ONE,
             .blast_outer = ONE, .pellets = 1, .explosive = 1, .weapon_id = HC_ROCKET_LAUNCHER, .ready = 1
         };
         HcVehicleWeaponRules tank_coax = {
-            .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = ONE, .velocity = ONE, .range = 10 * ONE,
+            .muzzle_count = 1, .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = ONE, .velocity = ONE, .range = 10 * ONE,
             .pellets = 1, .explosive = 0, .weapon_id = HC_ASSAULT_RIFLE, .ready = 1
         };
         HcVehicleWeaponRules turret_bolt = {
-            .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = ONE, .velocity = ONE, .range = 10 * ONE,
+            .muzzle_count = 1, .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = ONE, .velocity = ONE, .range = 10 * ONE,
             .pellets = 1, .explosive = 0, .weapon_id = HC_PLASMA_RIFLE, .ready = 1
         };
         HcVehicleWeaponRules banshee_plasma = {
-            .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = ONE, .velocity = ONE, .range = 10 * ONE,
+            .muzzle_count = 1, .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = ONE, .velocity = ONE, .range = 10 * ONE,
             .pellets = 1, .explosive = 0, .weapon_id = HC_PLASMA_RIFLE, .ready = 1
         };
         HcVehicleWeaponRules banshee_rod = {
-            .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = 2 * ONE, .velocity = ONE, .range = 10 * ONE,
+            .muzzle_count = 1, .muzzle = {ONE, 0, ONE / 2}, .interval_q16 = 2 * ONE, .velocity = ONE, .range = 10 * ONE,
             .blast_outer = ONE, .pellets = 1, .explosive = 1, .weapon_id = HC_FUEL_ROD, .ready = 1
         };
         HcMatchWarthogSource tank_src = {
@@ -3070,7 +3358,35 @@ static void flesh_hit_los_and_vehicle_visual_contract(HcMatchConfig config) {
         vcfg.roster = (HcRoster){1, 0, HC_GAMEPLAY};
         vcfg.bots_enabled = 0;
 
+        /* Quarter turns make the independent barrel, turret and chassis transforms exact. */
+        HcVehicleWeaponRules hog_gun = tank_cannon;
+        hog_gun.muzzle.y = ONE / 8;
+        hog_gun.pitch_pivot = (HcCollisionPoint){ONE / 4, 0, ONE / 2};
+        hog_gun.yaw_pivot = (HcCollisionPoint){-ONE / 4, 0, 0};
+        HcMatchWarthogSource hog_src = {
+            .chassis = make_chassis_rules(HC_VCLASS_WARTHOG), .radius = ONE,
+            .has_gunner = 1, .primary_weapon = &hog_gun
+        };
+        for (unsigned rocket = 0; rocket < 2; ++rocket) {
+            hog_gun.explosive = (uint8_t)rocket;
+            hog_gun.weapon_id = rocket ? HC_ROCKET_LAUNCHER : HC_ASSAULT_RIFLE;
+            assert(hc_match_begin(&match, &vcfg) == HC_OK);
+            assert(hc_match_warthog_add(&match, 199, (HcCollisionPoint){ONE, 2 * ONE, ONE / 4},
+                                        16384, &hog_src) == HC_OK);
+            match.warthogs[0].gunner = 0;
+            match.warthogs[0].motion.turret_yaw = 32768;
+            match.warthogs[0].motion.turret_pitch = 16384;
+            HcVehicleStepResult shot = {0};
+            assert(hc_match_vehicle_fire(&match, 0, false, &shot) == HC_OK);
+            const HcCollisionPoint p = match.projectiles[0].position;
+            assert(shot.fired_primary && p.x == ONE / 2 && p.y == 13 * ONE / 8 && p.z == 3 * ONE / 2);
+            assert(shot.primary_origin.x == p.x && shot.primary_origin.y == p.y && shot.primary_origin.z == p.z);
+            assert(match.projectiles[0].vehicle_weapon ==
+                   (rocket ? HC_VEH_WEP_ROCKET_WARTHOG : HC_VEH_WEP_WARTHOG_CHAINGUN));
+        }
+
         /* Scorpion: primary -> TANK_SHELL, secondary -> NONE. */
+        tank_coax.muzzle.y = ONE / 8;
         assert(hc_match_begin(&match, &vcfg) == HC_OK);
         assert(hc_match_warthog_add(&match, 200, (HcCollisionPoint){0, 0, ONE / 4}, 0, &tank_src) == HC_OK);
         match.warthogs[0].driver = 0;
@@ -3079,21 +3395,86 @@ static void flesh_hit_los_and_vehicle_visual_contract(HcMatchConfig config) {
         assert(hc_match_vehicle_fire(&match, 0, true, NULL) == HC_OK);
         assert(match.projectiles[1].active && match.projectiles[1].visual_kind == HC_PROJ_OVERRIDE_NONE);
 
+        assert(match.projectiles[0].position.y == 0 && match.projectiles[1].position.y == ONE / 8);
+
+        /* Both trigger events must retain their own flash origin in a shared tick. */
+        assert(hc_match_begin(&match, &vcfg) == HC_OK);
+        assert(hc_match_warthog_add(&match, 200, (HcCollisionPoint){0, 0, ONE / 4}, 0, &tank_src) == HC_OK);
+        match.warthogs[0].driver = 0;
+        memset(controls, 0, sizeof(controls));
+        controls[0].pressed = HC_ACTION_BIT(HC_FIRE) | HC_ACTION_BIT(HC_THROW_GRENADE);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        unsigned fired = 0;
+        for (size_t e = 0; e < events.count; ++e) {
+            const HcMatchEvent *ev = &events.items[e];
+            if (ev->kind != HC_MATCH_FIRED) continue;
+            if (ev->vehicle_weapon == HC_VEH_WEP_SCORPION_CANNON) {
+                assert(ev->position.y == 0);
+                fired |= 1;
+            } else if (ev->vehicle_weapon == HC_VEH_WEP_SCORPION_COAX) {
+                assert(ev->position.y == ONE / 8);
+                fired |= 2;
+            }
+        }
+        assert(fired == 3);
+
         /* Covenant Shade Gun Turret: primary -> GUN_TURRET. */
+        turret_bolt.muzzle_count = 3;
+        turret_bolt.muzzle_extra[0] = (HcCollisionPoint){ONE, ONE / 4, ONE / 2};
+        turret_bolt.muzzle_extra[1] = (HcCollisionPoint){ONE, -ONE / 4, ONE / 2};
         assert(hc_match_begin(&match, &vcfg) == HC_OK);
         assert(hc_match_warthog_add(&match, 201, (HcCollisionPoint){0, 0, ONE / 4}, 0, &turret_src) == HC_OK);
         match.warthogs[0].driver = 0;
         assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_OK);
         assert(match.projectiles[0].active && match.projectiles[0].visual_kind == HC_PROJ_OVERRIDE_GUN_TURRET);
 
+        assert(match.projectiles[0].position.y == 0);
+        for (unsigned i = 1; i <= 3; ++i) {
+            /* Calls during cooldown and skipped ticks cannot change the next barrel. */
+            assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_OK);
+            assert(!match.projectiles[i].active);
+            match.tick += 8;
+            assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_OK);
+            assert(match.projectiles[i].active);
+            assert(match.projectiles[i].position.y == (i == 1 ? ONE / 4 : i == 2 ? -ONE / 4 : 0));
+        }
+
         /* Banshee: primary -> NONE (cyan plasma), secondary -> BANSHEE_ROD. */
+        banshee_plasma.muzzle_count = 2;
+        banshee_plasma.muzzle.y = ONE / 4;
+        banshee_plasma.muzzle_extra[0] = (HcCollisionPoint){ONE, -ONE / 4, ONE / 2};
         assert(hc_match_begin(&match, &vcfg) == HC_OK);
         assert(hc_match_warthog_add(&match, 202, (HcCollisionPoint){0, 0, ONE / 4}, 0, &banshee_src) == HC_OK);
         match.warthogs[0].driver = 0;
+        match.warthogs[0].motion.pitch = match.warthogs[0].motion.turret_pitch = 16384;
+        match.warthogs[0].motion.roll = 16384;
         assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_OK);
         assert(match.projectiles[0].active && match.projectiles[0].visual_kind == HC_PROJ_OVERRIDE_NONE);
         assert(hc_match_vehicle_fire(&match, 0, true, NULL) == HC_OK);
         assert(match.projectiles[1].active && match.projectiles[1].visual_kind == HC_PROJ_OVERRIDE_BANSHEE_ROD);
+        assert(match.projectiles[0].position.x == -ONE / 4 && match.projectiles[0].position.y == -ONE / 2 &&
+               match.projectiles[0].position.z == 5 * ONE / 4);
+        assert(match.projectiles[1].position.x == 0);
+        ++match.tick;
+        assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_OK);
+        assert(match.projectiles[2].position.x == ONE / 4);
+
+        /* Ghost: reject missing or malformed marker tables, then alternate the two rigid mounts. */
+        HcMatchWarthogSource ghost_src = banshee_src;
+        ghost_src.chassis = make_chassis_rules(HC_VCLASS_GHOST);
+        ghost_src.secondary_weapon = NULL;
+        assert(hc_match_begin(&match, &vcfg) == HC_OK);
+        assert(hc_match_warthog_add(&match, 203, (HcCollisionPoint){0, 0, ONE / 4}, 0, &ghost_src) == HC_OK);
+        match.warthogs[0].driver = 0;
+        banshee_plasma.muzzle_count = 0;
+        assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_MISSING_SOURCE);
+        banshee_plasma.muzzle_count = 4;
+        assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_INTEGRITY);
+        banshee_plasma.muzzle_count = 2;
+        assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_OK);
+        ++match.tick;
+        assert(hc_match_vehicle_fire(&match, 0, false, NULL) == HC_OK);
+        assert(match.projectiles[0].position.y == ONE / 4 && match.projectiles[1].position.y == -ONE / 4);
     }
 #endif
 }
@@ -3888,6 +4269,7 @@ static void dropped_weapon_contract(HcMatchConfig config) {
                 assert(drop->position.z == release - rules.biped.gravity * t * (t + 1) / 2);
         }
         assert(drop->active && !drop->fall_tick && drop->position.z >= 0 && drop->position.z <= 64);
+        assert(!victim->alive && victim->grounded && victim->position.z >= 0 && victim->position.z <= 64);
         int32_t settled = drop->position.z;
         assert(hc_match_tick(&match, controls, &events) == HC_OK);
         assert(drop->position.z == settled && hc_match_weapon_use(&match, 0));

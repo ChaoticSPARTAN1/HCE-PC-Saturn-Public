@@ -74,6 +74,47 @@ class MipTests(unittest.TestCase):
             with self.assertRaises(SourceError):
                 _prepared_receipt(out,doc,True,True,False)
 
+    def test_lossless_close_rows(self):
+        import struct
+        # First tile has alternating literal and copied words, including both
+        # sides of the mask word boundary. Second tile is incompressible.
+        for pc in (2,3):
+            for base in (24,26):
+                for count in (2,3):
+                    table=bytes((-base)%4)+struct.pack('>I',count)+bytes((2*pc+3)&~3)
+                    table+=bytes(count*628)+struct.pack('>I',2)+bytes((2*count+3)&~3)
+                    words=list(range(512))
+                    for j in range(8,512):
+                        if j%7 not in (0,1):
+                            words[j]=words[j-8]
+                    first=bytes(range(116))+struct.pack('>512I',*words)
+                    second=bytes(range(116))+struct.pack('>512I',*range(512))
+                    geometry=bytes(range(24*count))
+                    data=table+first+second+geometry
+                    encoded=relief._close_rows(data,base,pc)
+                    self.assertLess(len(encoded),len(data))
+                    self.assertEqual(encoded[:len(table)],table)
+                    records=encoded[len(table):]
+                    a,b,end=struct.unpack_from('>3I',records)
+                    self.assertEqual(a,12)
+                    self.assertEqual(records[b:end],second)
+                    self.assertEqual(records[end:],geometry)
+                    self.assertEqual(records[a:a+116],first[:116])
+                    bits=struct.unpack_from('>16I',records,a+116)
+                    literals=iter(struct.iter_unpack('>I',records[a+180:b]))
+                    result=[]
+                    for j in range(512):
+                        if bits[j//32] & (1<<(j%32)):
+                            result.append(next(literals)[0])
+                        else:
+                            result.append(result[-8])
+                    self.assertEqual(result,words)
+                    self.assertIsNone(next(literals,None))
+                    raw=table+second+second+geometry
+                    self.assertIs(relief._close_rows(raw,base,pc),raw)
+                    with self.assertRaises(SourceError):
+                        relief._close_rows(data[:-1],base,pc)
+
     def test_close_source_alignment_and_fallback(self):
         import struct
         from collections import Counter
@@ -95,6 +136,52 @@ class MipTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from(">12h",data,len(data)-24),
                          (128,256,384,0,512,256,384,256,128,384,256,128))
         self.assertEqual((stats['near_count'],stats['close_count']),(3,2))
+
+    def test_supplementary_tiles_preserve_existing_indices_and_close_data(self):
+        import struct
+        from collections import Counter
+        from unittest.mock import Mock, patch
+        verts = [dict(position=p) for p in [(1,2,3),(0,4,2),(3,2,1)]]
+        def sample(points, index, *args, side=32, reference=False):
+            if index == 3:
+                return None
+            return 0, bytes([index])*(116+side*side//2)
+        candidates = [(8-i,i,False,(verts,i,None,None,None,None,None,None)) for i in (1,2,3,4)]
+        for pc in (5,6):
+            for base in (142,144):
+                stats = Counter()
+                with patch.object(relief,'near_surface',side_effect=sample), patch.object(relief,'_closer_to_source',return_value=True):
+                    original = relief.near_bank(pc,base,candidates[:1],Mock(),stats)
+                    for free in (0,700):
+                        self.assertIs(relief._fill_detail_tail(original,base,candidates,Mock(),
+                                                              stats,[None]*pc,free),original)
+                    result = relief._fill_detail_tail(original,base,candidates,Mock(),stats,[None]*pc,1402)
+                prefix = (-base)%4
+                self.assertEqual(struct.unpack_from('>I5H',result,prefix),(3,0,1,2,0,3))
+                start = prefix+4+((2*pc+3)&~3)
+                self.assertEqual(result[start:start+628],original[start:start+628])
+                self.assertEqual(result[start+628:start+1256],bytes([2])*628)
+                self.assertEqual(result[start+1256:start+1884],bytes([4])*628)
+                offset = start+1884
+                self.assertEqual(struct.unpack_from('>I3H',result,offset),(1,1,0,0))
+                self.assertEqual(result[offset+12:offset+12+2164+24],original[start+628+8:])
+                self.assertEqual(stats['near_count'],3)
+                self.assertEqual(stats['supplementary_tiles'],2)
+                self.assertLessEqual(len(result)-len(original)+2*(2+36+7),1402)
+
+    def test_source_error_requires_improvement_without_extra_black_area(self):
+        def patch(color, width, height):
+            return relief.rr.encode_clut4([color]*(width*height),width=width,height=height)[0]
+        white = patch(65535,16,8)
+        dim = patch(32769,16,8)
+        fine = patch(65535,32,32)
+        black = patch(32768,32,32)
+        high = [(65025,65025,65025)]*4096
+        low = [(0,0,0)]*4096
+        self.assertTrue(relief._closer_to_source(high,dim,fine))
+        self.assertFalse(relief._closer_to_source(high,white,fine))
+        self.assertFalse(relief._closer_to_source(low,dim,fine))
+        self.assertFalse(relief._closer_to_source(low,dim,black))
 
     def test_diffuse_uses_mesh_normals_and_unchanged_palette(self):
         verts=[dict(position=pos,normal=(0,0,1)) for pos in [(0,0,0),(3,0,0),(0,3,0)]]

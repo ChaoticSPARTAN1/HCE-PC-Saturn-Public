@@ -236,7 +236,12 @@ static __attribute__((optimize("Os"))) void blit_rle2(
             const uint8_t *c = (code == 2u) ? k_rgb[0] : c3;
             volatile uint16_t *dst = fb + (size_t)py * 512u + x0;
             for (; x0 < x1; ++x0, ++dst) {
-                const unsigned old = *dst;
+                unsigned old = *dst;
+#ifdef HC_RENDER_PROBE_SKYBOX
+                /* The rim, badge and zoomed stadia are additive like the
+                   unzoomed reticle. Code 1 is the deliberate scope mask. */
+                if (!old && code != 1u) old = hc_sky_paint_pixel(window,x0,py);
+#endif
                 if (old && !(old & 0x8000u)) continue;
                 const unsigned rgb = (code == 1u)
                     ? (((old >> 1) & 0x3defu) + 0x0400u)

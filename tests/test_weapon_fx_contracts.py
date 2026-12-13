@@ -227,6 +227,22 @@ def _find_cc():
 
 
 class WeapFxAtlasTests(unittest.TestCase):
+    def test_light_offsets_extend_only_the_checked_tail(self):
+        original, sprites, slots, anchors = _make_weap_fx_bank()
+        values = [1, -2, 3, 4, -5, 6, 7, -8, 9, 10, -11, 12]
+        def encode(v):
+            return encode_weap_fx_bank(sprites, slots, anchors, light_markers=v)
+        extended = encode(values)
+        self.assertEqual(original[20:], extended[20:-24])
+        self.assertEqual(validate_weap_fx_bank(extended)["slab_bytes"],
+                         validate_weap_fx_bank(original)["slab_bytes"])
+        for bad in [values[:-1], [0] + values[1:], values[:-1] + [32768]]:
+            with self.assertRaises(SourceError):
+                encode(bad)
+        for bank in [extended[:-1], extended[:-1] + bytes(1), original + bytes(24)]:
+            with self.assertRaises(SourceError):
+                validate_weap_fx_bank(bank)
+
     def test_weapfx_roundtrip_budget_and_fail_closed(self):
         bank, ed_sprites, slot_map, anchors = _make_weap_fx_bank()
         summary = validate_weap_fx_bank(bank)
@@ -324,6 +340,18 @@ static const uint8_t decal_routes[2][HC_WEAPONS][HC_MATCH_MATERIAL_TYPES] = {{{0
             self.assertIn("ALL WEAPON FX CONTRACT TESTS PASSED!", res.stdout)
 
 
+class DroppedWeaponVisibilityTests(unittest.TestCase):
+    def test_body_does_not_borrow_live_capsule_priority(self):
+        root = ROOT / "target/saturn"
+        actor = " ".join((root / "actor_layer.c").read_text().split())
+        pickup = (root / "pickup_layer.c").read_text()
+        self.assertIn("elapsed = state->airborne_ticks;", actor)
+        self.assertIn("actor_depth = alive ? (seat_pose ? (int)depth : closer_depth) - radius_jo : (int)depth;", actor)
+        self.assertIn("key_raw = actor_depth + __jo_vdp1_depth_bias;", actor)
+        self.assertIn("key_raw = (int)c->depth + __jo_vdp1_depth_bias - 2;", pickup)
+        self.assertIn("hc_collision_sweep(", pickup)
+
+
 class SkyBlendTests(unittest.TestCase):
     def test_glow_sky_occlusion_and_view_bounds(self):
         cc = _find_cc()
@@ -375,7 +403,11 @@ int main(void) {
     frame[2*512+6]=0x003f;
     assert(hc_sky_paint_glow(&g,w)==HC_OK);
     assert(frame[2*512+4]==0x801f);
-    assert(frame[2*512+5]==0x842f);
+    /* Preserve both destination channels and add half of the red glow.
+       A second pass may saturate red but must not halve the existing light. */
+    assert(frame[2*512+5]==0x884f);
+    assert(hc_sky_paint_glow(&g,w)==HC_OK);
+    assert(frame[2*512+4]==0x801f && frame[2*512+5]==0x885e);
     assert(frame[2*512+6]==0x003f);
     assert(!frame[2*512+7] && !frame[2*512+8] && !frame[6*512+4]);
     return 0;
@@ -402,7 +434,7 @@ class SupercombineTests(unittest.TestCase):
         if not cc:
             self.skipTest("Host C compiler unavailable")
         src = (ROOT / "target/saturn/game_sfx_player.c").read_text()
-        body = src[src.index("static bool weapon_channels_protected("):src.index("HcStatus hc_saturn_weapon_audio_events(")]
+        body = src[src.index("static uint8_t action_voices[2];"):src.index("/* Cache the map's own animation sounds.")]
         code = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -441,6 +473,15 @@ int main(void) {
     a.blast_mask=255; playing=255; a.next_channel=1;
     assert(play_weapon_cue(&a,&shot,0,true,0)==HC_OK);
     assert(last==2 && stopped==12);
+    /* A new shot should spare the playing reload, melee and blast. */
+    for(unsigned i=0;i<8;++i) a.voice_group[i]=1u<<i;
+    a.next_channel=0; a.protected_channels=0; a.blast_mask=1;
+    action_voices[0]=2; action_voices[1]=4; stopped=0;
+    assert(play_weapon_cue(&a,&shot,0,true,0)==HC_OK);
+    assert(last==3 && stopped==8 && action_voices[0]==2 && action_voices[1]==4);
+    playing=253; a.next_channel=1;
+    assert(play_weapon_cue(&a,&shot,0,true,0)==HC_OK);
+    assert(!action_voices[0] && action_voices[1]==4);
     a.protected_channels=255;
     assert(play_weapon_cue(&a,&shot,0,true,0)==HC_CAPACITY);
     return 0;

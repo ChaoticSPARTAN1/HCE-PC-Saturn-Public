@@ -2420,23 +2420,26 @@ static int sim_proj_is_explosive(const HcMatch *match, const HcMatchProjectile *
     return 0;
 }
 
-static int alloc_sim_projectile(HcMatch *match, const uint32_t fresh[3]) {
+static int alloc_sim_projectile(HcMatch *match, const uint32_t fresh[3], uint32_t *advanced) {
     int recycle = -1;
     int32_t oldest_range = INT32_MAX;
     for (unsigned i = 0; i < HC_MATCH_PROJECTILES; ++i) {
         const HcMatchProjectile *proj = &match->projectiles[i];
-        if (!proj->active) return (int)i;
+        if (!proj->active) { recycle = (int)i; break; }
         if (fresh && (fresh[i >> 5] & (UINT32_C(1) << (i & 31u)))) continue;
         if (!sim_proj_is_explosive(match, proj) && proj->range_left < oldest_range) {
             oldest_range = proj->range_left;
             recycle = (int)i;
         }
     }
+    /* A new projectile in a reused slot still needs its first step. */
+    if (advanced && recycle >= 0)
+        advanced[(unsigned)recycle >> 5] &= ~(UINT32_C(1) << (recycle & 31));
     return recycle;
 }
 
 static HcStatus fire_weapon(HcMatch *match, uint8_t slot, HcMatchEvents *events,
-                            uint32_t carry) {
+                            uint32_t carry, uint32_t *advanced) {
     HcMatchActor *actor = &match->actors[slot];
     HcMatchWeapon *active = &actor->weapons[actor->active_weapon];
     const HcMatchWeaponRules *weapon = &match->config.rules->weapons[active->id];
@@ -2462,7 +2465,7 @@ static HcStatus fire_weapon(HcMatch *match, uint8_t slot, HcMatchEvents *events,
         aim_pitch = (int16_t)clamp_pitch((int32_t)aim_pitch + jpitch);
     }
     for (unsigned pellet = 0; pellet < weapon->pellets; ++pellet) {
-        int slot_idx = alloc_sim_projectile(match, fresh);
+        int slot_idx = alloc_sim_projectile(match, fresh, advanced);
         if (slot_idx < 0) break;
         HcMatchProjectile *projectile = &match->projectiles[slot_idx];
         uint16_t yaw;
@@ -2539,6 +2542,7 @@ static HcStatus reload_phase(HcMatchActor *actor, uint8_t slot, HcMatchWeapon *a
     active->reload_phase = (uint8_t)phase;
     active->reload_wait = ticks;
     ev->effect_variant = (uint8_t)phase;
+    ev->reload_partial = active->loaded != 0;
     return HC_OK;
 }
 
@@ -2736,7 +2740,7 @@ static HcStatus acquire_guided_target(HcMatch *match, uint8_t owner, const HcMat
 }
 
 static HcStatus fire_plasma(HcMatch *match, uint8_t slot, HcMatchWeapon *active, int charged,
-                            HcMatchEvents *events) {
+                            HcMatchEvents *events, uint32_t *advanced) {
     HcMatchActor *actor = &match->actors[slot];
     const HcMatchPlasmaTrigger *trigger = match->config.rules->plasma_trigger;
     const HcMatchWeaponThermal *thermal = &match->config.rules->weapon_thermal[HC_PLASMA_PISTOL];
@@ -2753,7 +2757,7 @@ static HcStatus fire_plasma(HcMatch *match, uint8_t slot, HcMatchWeapon *active,
         if ((random_word(match) >> 8) < chance) kind = HC_MATCH_MISFIRE;
     }
     if (kind == HC_MATCH_FIRED) {
-        int slot_idx = alloc_sim_projectile(match, NULL);
+        int slot_idx = alloc_sim_projectile(match, NULL, advanced);
         if (slot_idx >= 0) {
             uint8_t target = 0;
             status = hc_match_view_direction(match, slot, &direction);
@@ -2794,7 +2798,7 @@ static HcStatus fire_plasma(HcMatch *match, uint8_t slot, HcMatchWeapon *active,
 }
 
 static HcStatus plasma_controls(HcMatch *match, uint8_t slot, HcMatchWeapon *active,
-                               uint32_t pressed, uint32_t released, HcMatchEvents *events) {
+                               uint32_t pressed, uint32_t released, HcMatchEvents *events, uint32_t *advanced) {
     const uint32_t fire = HC_ACTION_BIT(HC_FIRE);
     if ((pressed & fire) && !active->charge_ticks && !active->overheated) {
         if (active->age == MATCH_FIRE_RATE_ONE)
@@ -2805,13 +2809,13 @@ static HcStatus plasma_controls(HcMatch *match, uint8_t slot, HcMatchWeapon *act
     if ((released & fire) && active->charge_ticks) {
         int charged = active->charge_ticks > match->config.rules->plasma_trigger->charge_ticks;
         active->charge_ticks = 0;
-        return fire_plasma(match, slot, active, charged, events);
+        return fire_plasma(match, slot, active, charged, events, advanced);
     }
     return HC_OK;
 }
 
 static HcStatus weapon_controls(HcMatch *match, uint8_t slot, uint32_t pressed, uint32_t released, uint32_t held,
-                                 HcMatchEvents *events, uint32_t *carry) {
+                                 HcMatchEvents *events, uint32_t *carry, uint32_t *advanced) {
     HcMatchActor *actor = &match->actors[slot];
     HcMatchWeapon *active = &actor->weapons[actor->active_weapon];
     const HcMatchWeaponRules *weapon;
@@ -2862,7 +2866,7 @@ static HcStatus weapon_controls(HcMatch *match, uint8_t slot, uint32_t pressed, 
     }
     if (active->id == HC_PLASMA_PISTOL && plasma_pistol_active(&match->config)) {
         if (actor->kind == HC_BOT) released |= pressed & HC_ACTION_BIT(HC_FIRE);
-        return plasma_controls(match, slot, active, pressed, released, events);
+        return plasma_controls(match, slot, active, pressed, released, events, advanced);
     }
     if ((pressed & HC_ACTION_BIT(HC_ZOOM)) && weapon->zoom_levels && !active->reload_wait) {
         uint8_t next_zoom = (uint8_t)((actor->zoom_level + 1u) % (weapon->zoom_levels + 1u));
@@ -2896,7 +2900,7 @@ static HcStatus weapon_controls(HcMatch *match, uint8_t slot, uint32_t pressed, 
             if (!(pressed & HC_ACTION_BIT(HC_FIRE)) && !buffered_fire) return HC_OK;
             return emit_event(events, HC_MATCH_DRY, actor->position, slot, HC_MATCH_NO_SLOT, active->id);
         }
-        status = fire_weapon(match, slot, events, *carry);
+        status = fire_weapon(match, slot, events, *carry, advanced);
         *carry = 0;
         return status;
     }
@@ -2923,7 +2927,7 @@ static HcStatus weapon_controls(HcMatch *match, uint8_t slot, uint32_t pressed, 
         if (!(pressed & HC_ACTION_BIT(HC_FIRE)) && !buffered_fire) return HC_OK;
         return emit_event(events, HC_MATCH_DRY, actor->position, slot, HC_MATCH_NO_SLOT, active->id);
     }
-    status = fire_weapon(match, slot, events, *carry);
+    status = fire_weapon(match, slot, events, *carry, advanced);
     *carry = 0;
     return status;
 }
@@ -2942,7 +2946,7 @@ static HcStatus weapon_heat_event(HcMatchEvents *events, HcMatchEventKind kind,
 }
 
 static HcStatus update_weapons(HcMatch *match, uint8_t slot, const HcMatchInput *input,
-                               HcMatchEvents *events) {
+                               HcMatchEvents *events, uint32_t *advanced) {
     HcMatchActor *actor = &match->actors[slot];
     const HcActions *action = &input->actors[slot];
     uint32_t carry = 0;
@@ -3011,7 +3015,7 @@ static HcStatus update_weapons(HcMatch *match, uint8_t slot, const HcMatchInput 
             }
             seen_pressed |= edge->pressed;
             seen_released |= edge->released;
-            status = weapon_controls(match, slot, edge->pressed, edge->released, 0, events, &carry);
+            status = weapon_controls(match, slot, edge->pressed, edge->released, 0, events, &carry, advanced);
             if (status != HC_OK) return status;
         }
         if (action->cancelled) {
@@ -3021,7 +3025,7 @@ static HcStatus update_weapons(HcMatch *match, uint8_t slot, const HcMatchInput 
             set_weapon_melee_buffer(cur, 0);
         }
         status = weapon_controls(match, slot, action->pressed & ~seen_pressed,
-                                 action->released & ~seen_released, action->held, events, &carry);
+                                 action->released & ~seen_released, action->held, events, &carry, advanced);
     } else {
         if (action->cancelled) {
             HcMatchWeapon *cur = &actor->weapons[actor->active_weapon];
@@ -3029,14 +3033,14 @@ static HcStatus update_weapons(HcMatch *match, uint8_t slot, const HcMatchInput 
             set_weapon_fire_buffer(cur, 0);
             set_weapon_melee_buffer(cur, 0);
         }
-        status = weapon_controls(match, slot, action->pressed, action->released, action->held, events, &carry);
+        status = weapon_controls(match, slot, action->pressed, action->released, action->held, events, &carry, advanced);
     }
     if (status != HC_OK) return status;
     if (!(action->held & HC_ACTION_BIT(HC_FIRE))) {
         HcMatchWeapon *cur = &actor->weapons[actor->active_weapon];
         if (!action->cancelled && cur->charge_ticks &&
             cur->id == HC_PLASMA_PISTOL && plasma_pistol_active(&match->config)) {
-            status = plasma_controls(match, slot, cur, 0, HC_ACTION_BIT(HC_FIRE), events);
+            status = plasma_controls(match, slot, cur, 0, HC_ACTION_BIT(HC_FIRE), events, advanced);
             if (status != HC_OK) return status;
         }
         cur->charge_ticks = 0;
@@ -3241,6 +3245,33 @@ static HC_SIM_COLD HcStatus update_dropped_objectives(HcMatch *match, HcMatchVar
     return HC_OK;
 }
 
+/* Run before any live actor can cause a death this tick. While dead,
+   airborne_ticks measures pose age independently of respawn penalties.
+   Keep inertia and BSP collision only, with no input or landing damage. */
+static HC_SIM_COLD HcStatus update_fallen_actors(HcMatch *match) {
+    const HcMatchConfig *config = &match->config;
+    const int32_t lower = config->has_void_kill_z ? config->void_kill_z : -MATCH_WORLD_BOUND;
+    for (unsigned i = 0; i < HC_ACTORS; ++i) {
+        HcMatchActor *actor = &match->actors[i];
+        if (actor->kind == HC_EMPTY || actor->alive) continue;
+        if (actor->airborne_ticks < UINT16_MAX) ++actor->airborne_ticks;
+        if (actor->grounded || actor->position.z <= lower) continue;
+        const int32_t gravity = config->rules->biped.gravity;
+        const int32_t down = lower - actor->position.z;
+        actor->velocity.z = actor->velocity.z < down + gravity ? down : actor->velocity.z - gravity;
+        HcCollisionPoint end;
+        if (!point_add(actor->position, actor->velocity, &end)) {
+            actor->velocity.x = actor->velocity.y = 0;
+            if (actor->velocity.z > 0) actor->velocity.z = 0;
+        }
+        HcStatus status = move_capsule(match, actor);
+        if (status != HC_OK) return status;
+        if (actor->grounded || actor->position.z <= lower)
+            actor->velocity = (HcCollisionPoint){0};
+    }
+    return HC_OK;
+}
+
 static HcStatus kill_actor(HcMatch *match, uint8_t target, uint8_t attacker, uint8_t weapon,
                            uint8_t grenade, HcMatchEvents *events) {
     HcMatchActor *actor = &match->actors[target];
@@ -3248,7 +3279,8 @@ static HcStatus kill_actor(HcMatch *match, uint8_t target, uint8_t attacker, uin
     HcMatchWeapon active_copy = actor->weapons[actor->active_weapon];
     actor->alive = 0;
     actor->vitality = 0;
-    actor->grounded = 0;
+    actor->airborne_ticks = 0;
+    if (actor->grounded) actor->velocity = (HcCollisionPoint){0};
     actor->zoom_level = 0;
     actor->stun_wait = 0;
     actor->burn_ticks = 0;
@@ -3868,6 +3900,30 @@ static HcStatus update_weapon_pickups(HcMatch *match, uint8_t slot, const HcMatc
     return HC_OK;
 }
 
+/* Direct kills follow the normal shield, objective drop and scoring path.
+   Both live pools, including boosted shields, are bounded by MATCH_WORLD_BOUND. */
+static HcStatus lethal_direct_hit(HcMatch *match, uint8_t target, uint8_t owner,
+                                  uint8_t weapon, HcMatchEvents *events) {
+    const HcMatchActor *actor = &match->actors[target];
+    int32_t lethal = actor->shields + actor->vitality;
+    HcMatchDamage damage = {
+        .minimum = lethal, .maximum = lethal, .base = lethal,
+        .flesh_modifier = MATCH_ONE, .shield_modifier = MATCH_ONE
+    };
+    return apply_damage(match, target, owner, weapon, HC_MATCH_NO_SLOT, damage, MATCH_ONE, 0, events);
+}
+
+static int melee_from_behind(const HcMatchActor *attacker, const HcMatchActor *victim) {
+    /* Use the existing half-cosine cutoff on the horizontal approach at
+       impact. The edge of the melee fan can graze a flank even when both
+       players face nearly the same way. Coincident centers fail closed. */
+    const int32_t dx = victim->position.x - attacker->position.x;
+    const int32_t dy = victim->position.y - attacker->position.y;
+    const int64_t rear = (int64_t)dx * match_cosine(victim->yaw) +
+                         (int64_t)dy * match_sine(victim->yaw);
+    return rear > 0 && rear > (int64_t)16384 * match_length(dx, dy, 0);
+}
+
 static HcStatus update_melee(HcMatch *match, uint8_t slot, const HcMatchObjectiveMelee *bash,
                               HcMatchEvents *events) {
     HcMatchActor *actor = &match->actors[slot];
@@ -3941,22 +3997,11 @@ static HcStatus update_melee(HcMatch *match, uint8_t slot, const HcMatchObjectiv
         }
     }
     if (target == HC_MATCH_NO_SLOT) return HC_OK;
-    {
-        const HcMatchActor *victim = &match->actors[target];
-        int32_t tc = match_cosine(victim->yaw), ts = match_sine(victim->yaw);
-        int64_t facing_dot = ((int64_t)cosine * tc + (int64_t)sine * ts) / 32768;
-        int64_t dx = (int64_t)victim->position.x - actor->position.x;
-        int64_t dy = (int64_t)victim->position.y - actor->position.y;
-        int64_t behind_dot = dx * tc + dy * ts;
-        if (facing_dot > 16384 && behind_dot > 0 && damage->maximum > 0) {
-            /* Halo CE back-smack: lethal melee assassination from behind target's facing cone. */
-            int32_t lethal = match->config.rules->biped.shields + match->config.rules->biped.vitality;
-            HcMatchDamage back_smack = {
-                .minimum = lethal, .maximum = lethal,
-                .flesh_modifier = MATCH_ONE, .shield_modifier = MATCH_ONE, .base = lethal
-            };
-            return apply_damage(match, target, slot, id, HC_MATCH_NO_SLOT, back_smack, MATCH_ONE, 0, events);
-        }
+    const HcMatchActor *victim = &match->actors[target];
+    if (damage->maximum > 0 && damage->flesh_modifier > 0 &&
+        (!victim->shields || damage->shield_modifier > 0) && melee_from_behind(actor, victim)) {
+        /* Source melee side effect 2, lethal to the unsuspecting. */
+        return lethal_direct_hit(match, target, slot, id, events);
     }
     velocity = (int32_t)(((int64_t)actor->velocity.x * cosine + (int64_t)actor->velocity.y * sine) / 32768);
     scale = match->config.rules->biped.forward_speed[0];
@@ -4078,6 +4123,20 @@ static HcStatus detonate_projectile(HcMatch *match, HcMatchProjectile *p,
     return detonate_blast(match, p, &blast, events);
 }
 
+#if defined(HC_RELIEF) && defined(HC_RENDER_PROBE_WEAPON_IMPACTS)
+/* A spawn overlap reports the center of the sphere, not a surface.
+   Gate this light on a confirmed forward contact. Keep the simulated
+   detonation center so the struck plane receives incident light. */
+static bool flame_spawn_overlap(const HcMatch *match, const HcMatchProjectile *p,
+                                const HcSweepHit *hit) {
+    return hit->hit && !hit->fraction && !p->vehicle_weapon &&
+           p->weapon == HC_FLAMETHROWER && match->config.contact_materials &&
+           match->config.rules->weapons[HC_FLAMETHROWER].burn_ready &&
+           (uint32_t)p->lifetime_left + 1u ==
+               match->config.rules->weapons[HC_FLAMETHROWER].projectile_lifetime_ticks;
+}
+#endif
+
 static HcStatus emit_world_impact(HcMatch *match, const HcMatchProjectile *projectile,
                                   HcCollisionPoint end, const HcSweepHit *hit, int32_t radius,
                                   HcMatchEvents *events) {
@@ -4087,6 +4146,9 @@ static HcStatus emit_world_impact(HcMatch *match, const HcMatchProjectile *proje
 #ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
     const bool flame = projectile->weapon == HC_FLAMETHROWER && !projectile->vehicle_weapon;
     HcSweepHit ray;
+#ifdef HC_RELIEF
+    const bool resolve_light = flame && flame_spawn_overlap(match, projectile, hit);
+#endif
     if (flame && !hit->fraction) {
         /* An initial sphere overlap has no point contact. Locate only a surface
            within the original radius in the firing direction. Never advance
@@ -4114,8 +4176,13 @@ static HcStatus emit_world_impact(HcMatch *match, const HcMatchProjectile *proje
     if (status == HC_OK) status = hc_collision_contact_material(match->config.contact_materials, &point, &material);
 #ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
     if (flame) {
-        if (status == HC_OK)
+        if (status == HC_OK) {
             hc_saturn_weapon_flame_contact(projectile->owner, match->tick, point.position, material);
+#ifdef HC_RELIEF
+            if (resolve_light)
+                hc_relief_projectile(projectile, projectile->position, match->tick, true);
+#endif
+        }
         return HC_OK;
     }
 #endif
@@ -4263,6 +4330,11 @@ static HcStatus embed_needle(HcMatch *match, const HcMatchProjectile *projectile
             status = emit_event(events, HC_MATCH_SUPERCOMBINE, center,
                                 projectile->owner, target, projectile->weapon);
             if (status != HC_OK) return status;
+            /* The complete stack consumes its host immediately. The regular
+               area pass skips dead actors and retains the authored blast for
+               everyone else, including the shooter. */
+            status = lethal_direct_hit(match, target, projectile->owner, projectile->weapon, events);
+            if (status != HC_OK) return status;
             return apply_blast(match, center, projectile->owner, projectile->weapon,
                                HC_MATCH_NO_SLOT, &nr->supercombine_blast, events);
         }
@@ -4299,7 +4371,48 @@ static HcStatus update_embedded_needles(HcMatch *match, HcMatchEvents *events) {
     return HC_OK;
 }
 
-static HcStatus update_projectiles(HcMatch *match, HcMatchEvents *events) {
+enum { PROJECTILE_WORDS = (HC_MATCH_PROJECTILES + 31u) / 32u };
+
+/* Collect stacks that can finish this tick, even from zero. Guidance
+   changes next tick's velocity. The normal projectile step still verifies
+   range, world contact and the actual hit before any victim loses input. */
+static int incoming_needles(const HcMatch *match, unsigned threshold, uint32_t *stepped) {
+    uint32_t candidates[HC_ACTORS][PROJECTILE_WORDS] = {{0}};
+    unsigned count[HC_ACTORS] = {0};
+    int found = 0;
+    for (unsigned i = 0; i < HC_MATCH_PROJECTILES; ++i) {
+        const HcMatchProjectile *p = &match->projectiles[i];
+        HcCollisionPoint end;
+        if (!p->active || p->vehicle_weapon != HC_VEH_WEP_NONE ||
+            !match->config.rules->weapons[p->weapon].needle_ready ||
+            !point_add(p->position, p->velocity, &end)) continue;
+        unsigned target = HC_MATCH_NO_SLOT;
+        uint32_t best = MATCH_ONE + 1;
+        for (unsigned j = 0; j < HC_ACTORS; ++j) {
+            const HcMatchActor *actor = &match->actors[j];
+            if (!actor->alive || (j == p->owner && actor->generation == p->owner_generation)) continue;
+            uint32_t hit = actor_hit_fraction(p->position, end, actor, body_for(match, actor),
+                                              match->config.rules->weapons[p->weapon].radius);
+            if (hit < best) {
+                best = hit;
+                target = j;
+            }
+        }
+        if (target == HC_MATCH_NO_SLOT) continue;
+        candidates[target][i >> 5] |= UINT32_C(1) << (i & 31u);
+        ++count[target];
+    }
+    for (unsigned j = 0; j < HC_ACTORS; ++j) {
+        if (!count[j] || match->actors[j].embedded_needles + count[j] < threshold) continue;
+        if (!found) memset(stepped, 0, PROJECTILE_WORDS * sizeof *stepped);
+        for (unsigned k = 0; k < PROJECTILE_WORDS; ++k) stepped[k] |= candidates[j][k];
+        found = 1;
+    }
+    return found;
+}
+
+static HcStatus update_projectiles(HcMatch *match, HcMatchEvents *events,
+                                   uint32_t *advanced, int incoming) {
     for (unsigned i = 0; i < HC_MATCH_PROJECTILES; ++i) {
         HcMatchProjectile *projectile = &match->projectiles[i];
         const HcMatchWeaponRules *weapon;
@@ -4315,6 +4428,10 @@ static HcStatus update_projectiles(HcMatch *match, HcMatchEvents *events) {
         uint8_t target = HC_MATCH_NO_SLOT;
         int expired = 0;
         HcStatus status;
+        if (advanced) {
+            uint32_t bit = UINT32_C(1) << (i & 31u);
+            if (((advanced[i >> 5] & bit) != 0) != incoming) continue;
+        }
         if (projectile->trace_segment) projectile->trace_segment = 0;
         if (!projectile->active) continue;
         weapon = &match->config.rules->weapons[projectile->weapon];
@@ -4438,7 +4555,10 @@ static HcStatus update_projectiles(HcMatch *match, HcMatchEvents *events) {
                 HcCollisionPoint at = end;
                 if (best <= MATCH_ONE)
                     (void)point_add(projectile->position, step_fraction(delta, best), &at);
-                hc_relief_projectile(projectile, at, match->tick, terminal);
+#ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
+                if (target != HC_MATCH_NO_SLOT || !flame_spawn_overlap(match, projectile, &world))
+#endif
+                    hc_relief_projectile(projectile, at, match->tick, terminal);
             }
         }
 #endif
@@ -5670,6 +5790,8 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
     next = *match;
 #endif
     ++m->tick;
+    status = update_fallen_actors(m);
+    if (status != HC_OK) return status;
     status = update_dropped_weapons(m);
     if (status != HC_OK) return status;
     if (m->config.bots_enabled && m->config.roster.bots) {
@@ -5746,7 +5868,7 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
                     const uint8_t pwid = (vcar && vcar->source && vcar->source->primary_weapon)
                         ? vcar->source->primary_weapon->weapon_id : vresult.weapon_id;
                     HcMatchEvent *ev = NULL;
-                    status = emit_event_out(&pending, HC_MATCH_FIRED, vresult.muzzle_origin, (uint8_t)i,
+                    status = emit_event_out(&pending, HC_MATCH_FIRED, vresult.primary_origin, (uint8_t)i,
                                             HC_MATCH_NO_SLOT, pwid, &ev);
                     if (status != HC_OK) return status;
                     ev->vehicle_weapon = (uint8_t)hc_match_vehicle_weapon_id(vcar, false);
@@ -5755,7 +5877,7 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
                     const uint8_t swid = (vcar && vcar->source && vcar->source->secondary_weapon)
                         ? vcar->source->secondary_weapon->weapon_id : vresult.weapon_id;
                     HcMatchEvent *ev = NULL;
-                    status = emit_event_out(&pending, HC_MATCH_FIRED, vresult.muzzle_origin, (uint8_t)i,
+                    status = emit_event_out(&pending, HC_MATCH_FIRED, vresult.secondary_origin, (uint8_t)i,
                                             HC_MATCH_NO_SLOT, swid, &ev);
                     if (status != HC_OK) return status;
                     ev->vehicle_weapon = (uint8_t)hc_match_vehicle_weapon_id(vcar, true);
@@ -5782,6 +5904,16 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
     }
     {
         const HcMatchVariant variant = resolved_variant(&m->config);
+        uint32_t stepped[PROJECTILE_WORDS], *advanced = NULL;
+        const HcMatchNeedleRules *nr = m->config.rules->needler;
+        /* At the final stack, resolve needles already in flight against the
+           moved bodies before accepting another hand weapon shot. A miss
+           never cancels input. The second pass handles all fresh shots. */
+        if (nr && incoming_needles(m, nr->supercombine_count, stepped)) {
+            advanced = stepped;
+            status = update_projectiles(m, &pending, advanced, 1);
+            if (status != HC_OK) return status;
+        }
         for (unsigned i = 0; i < HC_ACTORS; ++i) {
             int in_passenger = 0;
             int carrying_obj = 0;
@@ -5855,10 +5987,10 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
                 status = update_melee(m, (uint8_t)i, NULL, &pending);
                 if (status != HC_OK) return status;
             }
-            status = update_weapons(m, (uint8_t)i, input, &pending);
+            status = update_weapons(m, (uint8_t)i, input, &pending, advanced);
             if (status != HC_OK) return status;
         }
-        status = update_projectiles(m, &pending);
+        status = update_projectiles(m, &pending, advanced, 0);
         if (status != HC_OK) return status;
         status = update_embedded_needles(m, &pending);
         if (status != HC_OK) return status;

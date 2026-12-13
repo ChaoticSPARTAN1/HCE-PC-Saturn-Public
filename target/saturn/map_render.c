@@ -475,18 +475,42 @@ static HC_SETUP_OS HcStatus make_mask(const HcSaturnMapRenderRequest *r, const i
         portals->cluster_count == r->visibility->clusters &&
         portals->cluster_count > 2u && portals->portal_count > 0u && pt) {
         uint8_t reachable[PORTAL_MAX_CLUSTERS / 8u];
+        /* The clipped set is a pure function of the immutable map, ordered
+           source clusters and viewport transform. Keep one key per player. */
+        const size_t seed_bytes = cluster_count * sizeof(*clusters);
+        const size_t projection_bytes = offsetof(ProjTransform, neg_guard);
+        _Static_assert(offsetof(ProjTransform, neg_guard) == sizeof(cache->portal_projection),
+                       "Check the portal projection key after changing the transform");
+        if (cache && cache->portal_valid && cache->visibility == r->visibility &&
+            cache->vis_data == r->visibility->data && cache->portal_data == portals->data &&
+            cache->portal_seed_count == cluster_count &&
+            memcmp(cache->portal_projection, pt, projection_bytes) == 0 &&
+            memcmp(cache->portal_seeds, clusters, seed_bytes) == 0) {
+            stats->pvs_reused = 1;
+            stats->cluster = clusters[0];
+            stats->pvs_applied = 1;
+            return HC_OK;
+        }
         if (portal_frustum_cull(r->visibility, portals, pt, clusters, cluster_count,
                                 or_scratch, or_cap, reachable)) {
             const size_t cbytes = ((size_t)r->visibility->clusters + 7u) >> 3;
+            if (cache) {
+                cache->portal_seed_count = (uint8_t)cluster_count;
+                cache->portal_data = portals->data;
+                memcpy(cache->portal_seeds, clusters, seed_bytes);
+                memcpy(cache->portal_projection, pt, projection_bytes);
+            }
             if (cache && cache->portal_valid && cache->visibility == r->visibility &&
                 cache->vis_data == r->visibility->data &&
                 cbytes <= sizeof(cache->portal_reachable) && cache->portal_cbytes == cbytes &&
                 memcmp(cache->portal_reachable, reachable, cbytes) == 0) {
+                cache->cluster = clusters[0] | MASK_CACHE_PORTAL_BIT;
                 stats->pvs_reused = 1;
                 stats->cluster = clusters[0];
                 stats->pvs_applied = 1;
                 return HC_OK;
             }
+            if (cache) cache->portal_valid = 0u;
             status = hc_visibility_clusters_mask(r->visibility, reachable, cbytes, *mask, bytes);
             if (status != HC_OK)
                 return status;
@@ -531,6 +555,12 @@ static HC_SETUP_OS HcStatus make_mask(const HcSaturnMapRenderRequest *r, const i
 
     if (!or_scratch || or_cap < bytes)
         return fallback_cached_mask(r, mask, bytes, stats);
+    /* A boundary union overwrites the same storage. Invalidate both
+       the old portal key and the old single-cluster key before writing. */
+    if (cache) {
+        cache->portal_valid = 0u;
+        cache->cluster = UINT32_MAX;
+    }
     status = hc_visibility_cluster_mask(r->visibility, clusters[0], *mask, bytes);
     if (status != HC_OK)
         return status;
@@ -543,6 +573,7 @@ static HC_SETUP_OS HcStatus make_mask(const HcSaturnMapRenderRequest *r, const i
     }
     if (cache) {
         cache->visibility = r->visibility;
+        cache->vis_data = r->visibility->data;
         cache->cluster = clusters[0] | MASK_CACHE_PORTAL_BIT;
     }
     stats->cluster = clusters[0];
@@ -1829,6 +1860,12 @@ static HC_COLD_OS bool portal_project_rect(const ProjTransform *pt, const uint8_
             first_v[0] = cur[0]; first_v[1] = cur[1]; first_v[2] = cur[2];
         } else if (any_near) {
             portal_clip_near_edge(pt, prev_v, cur, near_clamp, &r);
+        }
+        /* Subsequent vertices and near-edge intersections only widen r.
+           Once it covers the viewport the clamped answer cannot change. */
+        if (r.x0 <= full.x0 && r.x1 >= full.x1 && r.y0 <= full.y0 && r.y1 >= full.y1) {
+            *out = full;
+            return true;
         }
         prev_v[0] = cur[0]; prev_v[1] = cur[1]; prev_v[2] = cur[2];
     }

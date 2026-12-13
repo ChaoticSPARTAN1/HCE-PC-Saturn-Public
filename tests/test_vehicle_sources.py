@@ -13,6 +13,8 @@ import zlib
 from installer.cache_reader import SourceError
 from installer.gameplay_vehicle_sources import (
     MAX_MASS_POINTS,
+    MOUNT_LAYOUT,
+    VehicleSource,
     MULTIPLAYER_VARIANTS,
     WARTHOG_VARIANTS,
     _select_hull_points,
@@ -135,6 +137,10 @@ def _vehicle_source_entry(
                 "flesh_modifier": 1.0, "shield_modifier": 1.0,
             }],
         })
+    counts, pivots = MOUNT_LAYOUT[vehicle_class]
+    for index, trigger in enumerate(triggers):
+        trigger["marker"] = ("primary trigger", "secondary trigger")[index]
+        trigger["bind_positions"] = [[0.25 + index, side * 0.125, 0.75] for side in range(counts[index])]
     return {
         "variant": variant,
         "vehicle_id": vehicle_id,
@@ -155,6 +161,7 @@ def _vehicle_source_entry(
         "gunner": gunner,
         "passenger": passenger,
         "weapons": [{"source": {"path": "veh\\weap", "datum": 9, "class": "weap", "root_sha256": "5" * 64},
+                     "mount_pivots": {name: [0.125, 0.0, 0.25 * i] for i, name in enumerate(pivots)},
                      "triggers": triggers}],
     }
 
@@ -344,6 +351,26 @@ class VehiclePhase4Tests(unittest.TestCase):
         with self.assertRaises(SourceError):
             vehicle_rules_lines(bad_hog)
 
+    def test_trigger_markers_preserve_barrel_order_and_reject_different_permutations(self):
+        source = VehicleSource(None, types.SimpleNamespace(fourcc_struct=lambda _: "Model"))
+        model = types.SimpleNamespace(group="mode", address=0)
+        source.rows = lambda *args: [(0, "ModelNode")]
+        source.text = lambda *args: "node"
+        transforms = [(((0, -1, 0), (1, 0, 0), (0, 0, 1)), (2, 1, 0))]
+        markers = [{"node index": 0, "region index": 0, "permutation index": perm,
+                    "translation": (1, side, 0), "rotation": (0, 0, 0, 1)}
+                   for perm in (0, 1) for side in (1, -1)]
+        source.model_marker = lambda *args: markers
+        weapons = [{"triggers": [{}]}]
+        source._bind_trigger_markers(model, transforms, "HC_VCLASS_GHOST", weapons)
+        self.assertEqual(weapons[0]["triggers"][0]["bind_positions"], [(1, 2, 0), (3, 2, 0)])
+        markers[-1]["translation"] = (1, 0, 0)
+        with self.assertRaises(SourceError):
+            source._bind_trigger_markers(model, transforms, "HC_VCLASS_GHOST", weapons)
+        markers[-1]["node index"] = 1
+        with self.assertRaises(SourceError):
+            source._bind_trigger_markers(model, transforms, "HC_VCLASS_GHOST", weapons)
+
     def test_warthog_drive_header_emits_all_classes_seats_weapons_and_is_deterministic(self):
         hog = _vehicle_source_entry(
             "HC_WARTHOG_PC", "HC_WARTHOG_PC", "HC_VCLASS_WARTHOG",
@@ -387,6 +414,9 @@ class VehiclePhase4Tests(unittest.TestCase):
         text = first.decode("ascii")
         for token in (
             "static const HcVehicleWeaponRules vehicle_weapon_0",
+            ".muzzle = {16384,0,49152}, .muzzle_count = 2, .muzzle_extra = {{16384,8192,49152}}",
+            ".muzzle = {81920,0,49152}, .muzzle_count = 1",
+            ".yaw_pivot = {8192,0,0}, .pitch_pivot = {8192,0,16384}",
             ".has_gunner = 1",
             ".has_passenger = 1",
             ".primary_weapon = &vehicle_weapon_",
@@ -397,6 +427,14 @@ class VehiclePhase4Tests(unittest.TestCase):
             "[HC_BANSHEE] =",
         ):
             self.assertIn(token, text)
+
+        for positions in (None, [], [[0, 0, 0]], [[float("nan"), 1, 2]]):
+            stale = copy.deepcopy(report)
+            row = next(row for row in stale["maps"] if row["map"] == "deathisland")
+            trigger = row["multiplayer_vehicles"][0]["weapons"][0]["triggers"][0]
+            trigger["bind_positions"] = positions
+            with self.assertRaises(SourceError):
+                warthog_drive_header(stale, maps_meta)
 
         # Backward compatibility with legacy Warthog-only report (no multiplayer_vehicles key)
         legacy = copy.deepcopy(report)

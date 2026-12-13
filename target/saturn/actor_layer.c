@@ -721,7 +721,9 @@ __attribute__((optimize("Os"))) void hc_saturn_actors_observe_events(const HcMat
     if (!events || !events->items) return;
     for (size_t i = 0u; i < events->count; ++i) {
         const HcMatchEvent *ev = &events->items[i];
-        if (ev->actor >= HC_ACTORS) continue;
+        /* Death carries the killer in actor and the victim in target. */
+        const unsigned slot = ev->kind == HC_MATCH_DIED ? ev->target : ev->actor;
+        if (slot >= HC_ACTORS) continue;
         if (ev->kind == HC_MATCH_FIRED) {
             if ((ev->vehicle_weapon != HC_VEH_WEP_NONE &&
                  ev->vehicle_weapon != HC_VEH_WEP_WARTHOG_CHAINGUN &&
@@ -730,7 +732,7 @@ __attribute__((optimize("Os"))) void hc_saturn_actors_observe_events(const HcMat
                 ev->weapon == HC_FLAMETHROWER)
                 continue;
             for (unsigned v = 0u; v < HC_VIEWS; ++v) {
-                OppMuzzleLatch *m = &opp_muzzle[v][ev->actor];
+                OppMuzzleLatch *m = &opp_muzzle[v][slot];
                 m->latch_frames = 2u;
                 m->flash_wep = ev->weapon;
                 m->variant ^= 1u;
@@ -739,8 +741,8 @@ __attribute__((optimize("Os"))) void hc_saturn_actors_observe_events(const HcMat
         } else if (ev->kind == HC_MATCH_DIED || ev->kind == HC_MATCH_SPAWNED ||
                    ev->kind == HC_MATCH_WEAPON_SELECTED) {
             for (unsigned v = 0u; v < HC_VIEWS; ++v) {
-                opp_muzzle[v][ev->actor].latch_frames = 0u;
-                opp_muzzle[v][ev->actor].event_latched = 0u;
+                opp_muzzle[v][slot].latch_frames = 0u;
+                opp_muzzle[v][slot].event_latched = 0u;
             }
         }
     }
@@ -1011,11 +1013,8 @@ static __attribute__((optimize("Os"))) uint8_t select_v4_pose(
     if (pose_count <= 1u) return HC_ACTOR_POSE_IDLE;
     if (!state->alive) {
         if (pose_count >= HC_ACTOR_INFANTRY_POSES) {
-            const uint32_t respawn_ticks = (match->config.rules && match->config.rules->respawn_ticks)
-                                           ? (uint32_t)match->config.rules->respawn_ticks : 90u;
-            const uint32_t remaining = state->respawn_at > match->tick
-                                       ? (state->respawn_at - match->tick) : 0u;
-            const uint32_t elapsed = respawn_ticks > remaining ? (respawn_ticks - remaining) : respawn_ticks;
+            /* Death age is independent of the respawn delay and mode penalties. */
+            const uint32_t elapsed = state->airborne_ticks;
             if (elapsed < 7u) return HC_ACTOR_POSE_DEATH_0;
             if (elapsed < 15u) return HC_ACTOR_POSE_DEATH_1;
             return HC_ACTOR_POSE_DEATH_2;
@@ -1466,6 +1465,17 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
         }
 #endif
 
+        uint16_t pose_reference = ref_h;
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+        int swing = -1;
+        if (layer->is_shared_clut4 && state->melee_wait && !seat_pose) {
+            swing = hc_saturn_objective_pose(layer->objectives, match, actor, false);
+            if (swing >= 0) {
+                sprite_width = 24;
+                sprite_height = pose_reference = 32;
+            }
+        }
+#endif
         uint16_t draw_h = sprite_height;
         if (seated_crop && sprite_height >= 12u) {
             uint16_t crop_h = (uint16_t)(((uint32_t)ref_h * 3u) / 5u);
@@ -1481,15 +1491,15 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
             body_height = 11 * 4096;
         } else {
 #ifdef __sh__
-        body_width = (sprite_width == ref_h) ? height
-                                                           : jo_int_div((int)((int32_t)height * (int32_t)sprite_width), (int)ref_h);
-        body_height = (draw_h == ref_h) ? height
-                                                      : jo_int_div((int)((int32_t)height * (int32_t)draw_h), (int)ref_h);
+        body_width = (sprite_width == pose_reference) ? height
+                                                           : jo_int_div((int)((int32_t)height * (int32_t)sprite_width), (int)pose_reference);
+        body_height = (draw_h == pose_reference) ? height
+                                                      : jo_int_div((int)((int32_t)height * (int32_t)draw_h), (int)pose_reference);
 #else
-        body_width = (sprite_width == ref_h) ? height
-                                                           : ((int32_t)height * (int32_t)sprite_width) / (int32_t)ref_h;
-        body_height = (draw_h == ref_h) ? height
-                                                      : ((int32_t)height * (int32_t)draw_h) / (int32_t)ref_h;
+        body_width = (sprite_width == pose_reference) ? height
+                                                           : ((int32_t)height * (int32_t)sprite_width) / (int32_t)pose_reference;
+        body_height = (draw_h == pose_reference) ? height
+                                                      : ((int32_t)height * (int32_t)draw_h) / (int32_t)pose_reference;
 #endif
 
         }
@@ -1538,6 +1548,10 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
                 select_v4_angle(render_yaw, render_pos, angle_eye, layer->angle_count, &angle_idx, &h_flip);
             }
             texture = layer->tile_addr[pose][angle_idx];
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+            if (swing >= 0)
+                texture = layer->objectives->motion_address + (swing*5u + angle_idx)*48u;
+#endif
         }
 
         uint16_t pmod = (use_clut4 ? JO_VDP1_COLOR_MODE_16_LOOKUP : JO_VDP1_COLOR_MODE_RGB) |
@@ -1559,7 +1573,11 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
         const int closer_depth = (head_dz_jo < 0) ? ((int)depth + (int)head_dz_jo) : (int)depth;
         /* Mounted tiles are projected about the marker. Use the physical
            capsule radius without an extra standing-height correction. */
-        int key_raw = (seat_pose ? (int)depth - radius_jo : closer_depth - radius_jo) + __jo_vdp1_depth_bias;
+        /* Sort a body at its feet so the ground pickup's two-unit bias
+           can keep it visible. Leave pickup depth and wall tests intact. */
+        const int actor_depth = alive ? (seat_pose ? (int)depth : closer_depth) - radius_jo
+                                      : (int)depth;
+        int key_raw = actor_depth + __jo_vdp1_depth_bias;
         if (key_raw < min_key) key_raw = min_key;
         const uint16_t key = key_raw > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key_raw;
         const uint16_t ctrl = (uint16_t)(JO_VDP1_CMD_SCALED_SPRITE | (h_flip ? JO_VDP1_H_FLIP : 0u));

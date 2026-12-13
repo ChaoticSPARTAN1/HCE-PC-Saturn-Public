@@ -4,6 +4,9 @@
 #include "disc_io.h"
 #include "hc/map_bank.h"
 #include "scene_transaction.h"
+#ifdef HC_RENDER_PROBE_SKYBOX
+#include "skybox_layer.h"
+#endif
 
 enum {
     HCTP_HEADER_BYTES = 16,
@@ -524,6 +527,10 @@ HcStatus hc_saturn_teleporters_stage(HcSaturnTeleporterLayer *layer, const HcMat
     const unsigned nframes = layer->frame_count;
     const bool pingpong = (layer->flags & HC_TELEPORTER_FLAG_PINGPONG_FLIP) != 0u;
     unsigned emitted = 0u;
+#ifdef HC_RENDER_PROBE_SKYBOX
+    static HcSkyGlow cones[HC_VIEWS][HC_RECEIVER_SITES];
+    unsigned cone_count = 0u;
+#endif
 
     for (unsigned i = 0; i < count; ++i) {
         const StagedCandidate *c = &nearest[i];
@@ -550,8 +557,26 @@ HcStatus hc_saturn_teleporters_stage(HcSaturnTeleporterLayer *layer, const HcMat
             const int radius = receiver ? (layer->receiver_extent.width + 8191) >> 13 : 0;
             int key = (int)c->depth + __jo_vdp1_depth_bias - radius - (int)pass;
             if (receiver && key < 3 - (int)pass) key = 3 - (int)pass;
-            HcStatus status = hc_saturn_scene_append(&command,
-                key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
+            const uint16_t depth = key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key;
+#ifdef HC_RENDER_PROBE_SKYBOX
+            /* Only the second receiver layer carries the additive dust.
+               Keep the opaque diamond, ordinary doors and oversized close
+               views on VDP1. The paint context survives until view flush. */
+            if (receiver && pass && cone_count < HC_RECEIVER_SITES) {
+                unsigned width = (unsigned)(c->x1 - c->x0 + 1);
+                unsigned height = (unsigned)(c->y1 - c->y0 + 1);
+                if (width && height && width <= 255u && height <= 255u && width * height <= 8192u) {
+                    HcSkyGlow *g = &cones[view][cone_count];
+                    *g = (HcSkyGlow){(int16_t)(c->x0 + window->origin_x), (int16_t)(c->y0 + window->origin_y),
+                        spr->address, spr->lut, (uint8_t)width, (uint8_t)height,
+                        (uint8_t)((spr->size >> 8) * 8u), (uint8_t)spr->size, 0u, 0u};
+                    HcStatus paint = hc_saturn_scene_paint(hc_sky_paint_glow,g,depth);
+                    if (paint == HC_OK) { ++cone_count; ++emitted; continue; }
+                    if (paint != HC_CAPACITY) return paint;
+                }
+            }
+#endif
+            HcStatus status = hc_saturn_scene_append(&command,depth);
             if (status != HC_OK) return status;
             ++emitted;
         }

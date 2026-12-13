@@ -60,6 +60,8 @@ int hc_saturn_scene_is_building(void);
 /* Build-time redirects for Jo core.c and 3d.c. */
 void hc_saturn_scene_core_end(void);
 void hc_saturn_scene_core_vblank(void);
+/* For the VBlank-in callback only. */
+int hc_saturn_scene_on_next_scan(uint32_t tag);
 jo_vdp1_command *hc_saturn_scene_reserve(unsigned int count, unsigned short **keys, unsigned int *reserved);
 void hc_saturn_scene_commit(unsigned int used);
 jo_vdp1_command *hc_saturn_scene_add(jo_fixed z);

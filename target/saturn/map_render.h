@@ -31,7 +31,11 @@ typedef struct {
     uint32_t cluster;
     uint8_t portal_valid;
     uint8_t portal_cbytes;
-    uint8_t portal_reachable[16];
+    uint8_t portal_reachable[32];
+    uint8_t portal_seed_count;
+    uint32_t portal_seeds[8];
+    const void *portal_data;
+    uint8_t portal_projection[68];
 } HcSaturnMapMaskCache;
 
 typedef struct {

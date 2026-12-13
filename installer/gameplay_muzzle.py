@@ -1,7 +1,7 @@
 """Cook the unified 100% source-owned Saturn WEAPFX.HCS VDP1 CLUT4 atlas.
 
 Outputs:
-- ``WEAPFX.HCS`` (``"HCWF"`` v1) for ``target/saturn/muzzle_layer.c`` and 3P flashes
+- ``WEAPFX.HCS`` (``"HCWF"`` v2, with v1 reader support) for ``target/saturn/muzzle_layer.c`` and 3P flashes
   in ``target/saturn/actor_layer.c``.
 
 All pixel payloads, tints, and 3D marker anchors are derived strictly from verified
@@ -345,7 +345,17 @@ def quantize_luminous_hdr_clut4(
     )
 
 
-def encode_weap_fx_bank(editions_sprites, slot_map, anchors):
+# HCWF v2 appends two first-person attachment vectors for each edition.
+# X is forward, Y left and Z up in the same world units as the source pose.
+_LIGHT_MARKERS = struct.Struct(">12h")
+
+
+def _check_light_markers(values):
+    if len(values) != 12 or any(not -32767 <= x <= 32767 for x in values) or min(values[::3]) <= 0:
+        raise SourceError("INTEGRITY", "Invalid first-person light offsets")
+
+
+def encode_weap_fx_bank(editions_sprites, slot_map, anchors, *, light_markers=None):
     """Encode 2 editions of CLUT4 weapon FX sprites + cooked anchors into ``HCWF`` v1.
 
     Parameters
@@ -467,9 +477,14 @@ def encode_weap_fx_bank(editions_sprites, slot_map, anchors):
         slabs.extend(slab)
 
     payload = bytes(sprite_rows) + slot_bytes + bytes(anchor_bytes) + bytes(slabs)
+    version = WEAPFX_VERSION
+    if light_markers is not None:
+        _check_light_markers(light_markers)
+        payload += _LIGHT_MARKERS.pack(*light_markers)
+        version = 2
     file_bytes = WEAPFX_HEADER.size + len(payload)
     crc = _crc32(payload)
-    header = WEAPFX_HEADER.pack(WEAPFX_MAGIC, WEAPFX_VERSION, sprite_count, slab_bytes, file_bytes, crc)
+    header = WEAPFX_HEADER.pack(WEAPFX_MAGIC, version, sprite_count, slab_bytes, file_bytes, crc)
     return header + payload
 
 
@@ -478,7 +493,7 @@ def validate_weap_fx_bank(data):
     if not isinstance(data, (bytes, bytearray)) or len(data) < WEAPFX_HEADER.size:
         raise SourceError("INTEGRITY", "WEAPFX bank shorter than header")
     magic, version, sprite_count, slab_bytes, file_bytes, crc = WEAPFX_HEADER.unpack_from(data, 0)
-    if magic != WEAPFX_MAGIC or version != WEAPFX_VERSION or file_bytes != len(data):
+    if magic != WEAPFX_MAGIC or version not in (WEAPFX_VERSION, 2) or file_bytes != len(data):
         raise SourceError("INTEGRITY", "WEAPFX header magic, version, or file_bytes mismatch")
     if not 1 <= sprite_count <= WEAPFX_MAX_SPRITES:
         raise SourceError("INTEGRITY", "WEAPFX sprite count out of bounds")
@@ -493,11 +508,15 @@ def validate_weap_fx_bank(data):
         + anchor_table_bytes
         + 2 * slab_bytes
     )
+    if version == 2:
+        expected_bytes += _LIGHT_MARKERS.size
     if file_bytes != expected_bytes:
         raise SourceError("INTEGRITY", "WEAPFX file_bytes disagrees with table + slab extents")
     if _crc32(data[WEAPFX_HEADER.size :]) != crc:
         raise SourceError("INTEGRITY", "WEAPFX payload CRC32 mismatch")
 
+    if version == 2:
+        _check_light_markers(_LIGHT_MARKERS.unpack_from(data, len(data) - _LIGHT_MARKERS.size))
     pos = WEAPFX_HEADER.size
     sprites = []
     for idx in range(sprite_count):
@@ -1050,7 +1069,7 @@ def _project_point(p3d, height):
     return (max(0, min(WIDTH - 1, sx)), max(0, min(height - 1, sy)))
 
 
-def _project_weapon_marker(
+def _weapon_marker_position(
     graph,
     binding,
     models,
@@ -1092,7 +1111,44 @@ def _project_weapon_marker(
             else:
                 frame = 0
     xf = _marker_transform(graph, binding, models, model, marker_name, clip, frame, instance_index=instance_index)
-    return _project_point(point(xf, (fwd_offset, 0.0, 0.0)), height)
+    return point(xf, (fwd_offset, 0.0, 0.0))
+
+
+def _project_weapon_marker(graph, binding, models, model, marker_name, pose_idx, height, **kwargs):
+    xyz = _weapon_marker_position(graph, binding, models, model, marker_name, pose_idx, height, **kwargs)
+    return _project_point(xyz, height)
+
+
+def _plasma_light_markers(reader, definitions, animation, models):
+    from .source_world import _block, _dependency, fields
+    from .relief import _index_lights
+    tags = _index_lights(reader)
+    gun = tags.get(("weapons/plasma pistol/plasma pistol", "weap"))
+    if gun is None:
+        raise SourceError("MISSING_SOURCE", "Plasma pistol light owner missing")
+    n, ptr, stride, kind = _block(reader, definitions, gun.address,
+                                   definitions.fourcc_struct(gun.group), "attachments")
+    if n > 64:
+        raise SourceError("INTEGRITY", "Too many weapon attachments")
+    offsets = fields(definitions, kind)
+    graph, binding = next((g, b) for g in animation["graphs"] for b in g["bindings"]
+                          if b["role"] == "first person animations" and b["object_path"] == gun.name)
+    model = models[binding["qualification"]["components"][0]["model_datum"]]
+    result = []
+    for path, pose in (("weapons/plasma pistol/muzzle flash", 2), ("weapons/plasma rifle/overcharge", 12)):
+        tag = tags.get((path, "ligh"))
+        matches = [ptr + j * stride for j in range(n) if tag is not None and
+                   _dependency(reader, ptr + j * stride + offsets["type"][0]) == tag.datum]
+        if len(matches) != 1:
+            raise SourceError("MISSING_SOURCE", "Expected one plasma light attachment")
+        name = reader.read(matches[0] + offsets["marker"][0], 32).split(bytes(1))[0].decode("ascii")
+        if not any(r["values"]["name"] == name for r in model["data"]["values"]["markers"]):
+            raise SourceError("MISSING_SOURCE", "Plasma light attachment marker missing")
+        xyz = _weapon_marker_position(graph, binding, models, model, name, pose, HEIGHTS[0], weapon_name=WEAPON_NAMES[7])
+        if not all(math.isfinite(x) for x in xyz):
+            raise SourceError("INTEGRITY", "Nonfinite plasma light position")
+        result.extend(round(x * 65536) for x in xyz)
+    return result
 
 
 def _cook_weapon_anchors(animation, models, wid, layout_height):
@@ -1236,6 +1292,7 @@ def build_weap_fx_pack(
 
     pages = []
     anchors_by_ed = []
+    light_markers = []
     for edition_id, (name, edition, _) in enumerate(SOURCES):
         budget.check(stage="weap-fx-atlas", edition=edition, map=name)
         page_entry, = (r for r in meta["maps"] if (r["map"], r["edition"]) == (name, edition))
@@ -1255,6 +1312,7 @@ def build_weap_fx_pack(
             animations_root=None,
             check=check,
         )
+        light_markers.extend(_plasma_light_markers(reader, definitions, animation, models))
         ed_anchors = []
         for height in HEIGHTS:
             lay_anchors = [_cook_weapon_anchors(animation, models, wid, height) for wid in range(WEAPFX_WEAPONS)]
@@ -1319,7 +1377,7 @@ def build_weap_fx_pack(
         }
         evidence.append(ed_prov)
 
-    bank = encode_weap_fx_bank(tuple(editions_sprites), slot_map, anchors_by_ed)
+    bank = encode_weap_fx_bank(tuple(editions_sprites), slot_map, anchors_by_ed, light_markers=light_markers)
     summary = validate_weap_fx_bank(bank)
     receipt = {
         "schema": WEAPFX_SCHEMA,

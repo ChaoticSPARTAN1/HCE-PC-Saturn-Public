@@ -54,6 +54,14 @@ typedef struct {
 static PackedPatchCoord (*clip_coordinates)[4];
 static ClipCacheEntry *clip_cache;
 static unsigned clip_count;
+#ifdef HC_NEAR32
+/* Keep the first eight entries in the existing map allocation. Both
+   views may reuse the remaining entries until the next bank load. */
+enum { CLIP_INDEX_SIZE = 128 };
+static ClipCacheEntry extra_clips[CLIP_INDEX_SIZE - CLIP_CACHE_COUNT];
+_Static_assert(sizeof(extra_clips) <= 10u * 1024u, "Clipped texture budget");
+_Static_assert(!(CLIP_INDEX_SIZE & (CLIP_INDEX_SIZE - 1)), "Power of two index");
+#endif
 _Static_assert(sizeof(clip_coordinates) + sizeof(clip_cache) + sizeof(clip_count) <= 16u,
                "Clip cache static .bss must stay bounded in High WRAM");
 
@@ -82,6 +90,8 @@ void hc_saturn_patch_clip_depth(int32_t minimum, int32_t a, int32_t b, int32_t c
 static unsigned near_phase, near_used, near_start;
 volatile uint32_t hc_near_stats[6];
 volatile uint32_t hc_close_stats[3];
+volatile uint32_t hc_shape_stats[6];
+_Static_assert(4u*NEAR_BYTES >= 32u + 64u*64u/2u, "Complete close texture must fit");
 
 typedef struct {
     jo_vdp1_command *cmd;
@@ -132,12 +142,15 @@ static inline unsigned edge_span(PackedPatchCoord a, PackedPatchCoord b)
 static unsigned large_shape(const NearRequest *r)
 {
     unsigned tag=r->cmd->reserved;
-    if (!(tag&CLIP_QUAD_FLAG)) return 32;
+    if (!tag) return 32;
     const PackedPatchCoord *c=clip_coordinates[(tag&~CLIP_QUAD_FLAG)-1u];
     unsigned a=edge_span(c[0],c[1]), b=edge_span(c[3],c[2]);
     unsigned d=edge_span(c[0],c[3]), e=edge_span(c[1],c[2]);
-    if (a<=40 && b<=40 && d>64 && e>64) return 16;
-    if (d<=40 && e<=40 && a>64 && b>64) return 64;
+    /* A clipped trapezoid can span more than 32 source texels on
+       just one of the parallel edges. Preserve the longer footprint. */
+    unsigned u=a>b ? a : b, v=d>e ? d : e;
+    if (u<=64 && v>64 && 4*v>=5*u) return 16;
+    if (v<=64 && u>64 && 4*u>=5*v) return 64;
     return 32;
 }
 
@@ -155,15 +168,31 @@ static void near_flush(void)
     for (unsigned i=0;i<near_used;++i) {
         if (near_queue[i].score<best) continue;
         unsigned candidate=large_shape(near_queue+i);
-        if (candidate==32 || !hc_close_lookup(near_queue[i].cmd->colr)) continue;
+        if (candidate==32 || !hc_close_present(near_queue[i].cmd->colr)) continue;
         best=near_queue[i].score;
         large=i;
         shape_hint=candidate;
     }
   }
+  /* An intact tile needs no resampling. Borrow four contiguous slots
+     only when the cropped pass did not request a pair and every other
+     visible tile still fits. Invalidate the covered entries on both
+     transitions so a later 32-square upload can never reuse stale data. */
+  bool intact=false;
+  if (large==NEAR_SLOTS && near_used+3u<=NEAR_SLOTS) {
+    unsigned best=16384u;
+    for (unsigned i=0;i<near_used;++i) {
+        const NearRequest *r=near_queue+i;
+        if (r->score<best || r->cmd->reserved || !hc_close_present(r->cmd->colr)) continue;
+        best=r->score;
+        large=i;
+        intact=true;
+    }
+  }
   if (large!=NEAR_SLOTS) {
-    free_mask&=~3u;
+    free_mask&=intact ? ~15u : ~3u;
     pool[1].kind=0;
+    if (intact) pool[2].kind=pool[3].kind=0;
   } else if (pool[0].kind&8u) pool[0].kind=0;
   for (unsigned i=0;i<near_used;++i) {
     if (i==large) { target[i]=0; continue; }
@@ -193,18 +222,20 @@ static void near_flush(void)
        A full quad has twice the Q7 area of a full triangle. A small crop
        magnified to a large footprint benefits most from the finer mip. */
     bool close_crop=false;
-    if (tag) {
+    const bool full=intact && slot==large;
+    if (full) {
+        close_crop=true;
+        kind|=12u;
+    } else if (tag) {
         int db=corners[2].b-corners[0].b, dc=corners[2].c-corners[0].c;
         int eb=corners[3].b-corners[1].b, ec=corners[3].c-corners[1].c;
         int area=db*ec-dc*eb;
         if (area<0) area=-area;
         if (area && area<=(kind==3u ? 16384 : 8192)) {
             ++hc_close_stats[0];
-            const uint32_t *fine=hc_close_lookup(id);
-            if (fine) {
+            if (hc_close_present(id)) {
                 ++hc_close_stats[1];
                 close_crop=true;
-                tex=fine;
                 kind|=4u;
             }
         }
@@ -227,15 +258,19 @@ static void near_flush(void)
             weighted[j]=(uint8_t)(255u-((weight*(255u-depth[j])+128u)>>8));
         depth=weighted;
     }
-    const unsigned width=kind==7u && slot==large ? shape_hint : 32u;
+    const unsigned width=(kind==6u || kind==7u) && slot==large ? shape_hint : 32u;
     if (width!=32) kind|=8u;
-    if (width!=32 && (!depth || !depth[0])) {
+    if (width==64) kind|=16u;
+    unsigned shape_stat=full ? 0u : width==16 ? 1u : 2u;
+    if (full || width!=32) ++hc_shape_stats[shape_stat];
+    if (width!=32 && depth && !depth[0]) {
         static const uint8_t uniform[4]={255,255,255,255};
         depth=uniform;
     }
     bool projective=depth && depth[0];
     if (r->kind!=kind || r->id!=id || (tag && memcmp(corners,r->corners,sizeof(r->corners))) ||
         (projective ? memcmp(depth,prior,4)!=0 : prior[0]!=0)) {
+        if (close_crop) tex=hc_close_pixels(id);
         if (projective) memcpy(prior,depth,4);
         else prior[0]=0;
         volatile uint32_t *out=(volatile uint32_t *)(JO_VDP1_VRAM+at);
@@ -243,7 +278,12 @@ static void near_flush(void)
             HcSaturnPatchCoordinate c[4];
             uint32_t sample[256];
             for (unsigned j=0;j<4;++j) c[j]=(HcSaturnPatchCoordinate){corners[j].b,corners[j].c};
-            if (projective) {
+            if (width!=32 && !(tag&CLIP_QUAD_FLAG)) {
+                /* A clipped triangle has barycentric coordinates. Its apex
+                   must use the triangular source mapping even on a long tile. */
+                hc_saturn_world_clip_long_triangle((const uint8_t *)(tex+8),c,(uint8_t *)sample,width);
+                ++hc_close_stats[2];
+            } else if (projective) {
                 hc_saturn_world_clip_projective((const uint8_t *)(tex+8),c,(uint8_t *)sample,
                                                  close_crop ? 64u : 32u,depth,width);
                 if (close_crop) ++hc_close_stats[2];
@@ -255,13 +295,15 @@ static void near_flush(void)
             for (unsigned j=0;j<(width==32 ? 128u : 256u);++j) out[j+8]=sample[j];
             memcpy(r->corners,corners,sizeof(r->corners));
         } else {
-            for (unsigned j=0;j<136;++j) out[j]=tex[j];
+            const unsigned words=full ? 520u : 136u;
+            for (unsigned j=0;j<words;++j) out[j]=tex[j];
         }
         r->kind=kind;
         r->id=id;
+        if (full || width!=32) ++hc_shape_stats[shape_stat+3];
         ++hc_near_stats[2];
     } else ++hc_near_stats[3];
-    cmd->size=width==16 ? 0x0440u : width==64 ? 0x0820u : 0x0420u;
+    cmd->size=full ? 0x0840u : width==16 ? 0x0440u : width==64 ? 0x0820u : 0x0420u;
     cmd->srca=(uint16_t)((at+32u)>>3);
     cmd->colr=hc_near_light(id,(uint16_t)(at>>3),close_crop,corners,(tag&CLIP_QUAD_FLAG)!=0);
     cmd->reserved=0;
@@ -425,6 +467,7 @@ HC_PATCH_COLD HcStatus hc_saturn_patch_cache_open(HcSaturnPatchCache *out, const
 #ifdef HC_NEAR32
     memset(near_slots,0,sizeof(near_slots));
     for (unsigned i=0;i<3;++i) hc_close_stats[i]=0;
+    for (unsigned i=0;i<6;++i) hc_shape_stats[i]=0;
     for (unsigned i=0;i<6;++i) hc_near_stats[i]=0;
 #endif
     jo_img clip = {.width = POOL_WIDTH, .height = CLIP_SPRITE_ROWS + RELIEF_ROWS, .data = NULL};
@@ -444,6 +487,9 @@ HC_PATCH_COLD HcStatus hc_saturn_patch_cache_open(HcSaturnPatchCache *out, const
     clip_coordinates = (PackedPatchCoord (*)[4])((uint8_t *)arena.data + clip_offset);
     clip_cache = (ClipCacheEntry *)((uint8_t *)clip_coordinates + CLIP_PRIMITIVES * 4u * sizeof(PackedPatchCoord));
     memset(clip_cache, 0, CLIP_CACHE_COUNT * sizeof(*clip_cache));
+#ifdef HC_NEAR32
+    memset(extra_clips, 0, sizeof(extra_clips));
+#endif
 #endif
     *out = cache;
     active_patch_cache = out;
@@ -524,9 +570,14 @@ HcStatus hc_saturn_patch_style(void *context, const HcMapMaterial *material, uin
     return HC_OK;
 }
 
+/* SH-2 has single-bit shifts. Keep the byte layout and ascending ID
+   order of the eviction scan, skipping unset bits without a shift loop. */
+static const uint8_t patch_bit[8] = {1,2,4,8,16,32,64,128};
+static const uint8_t first_bit[16] = {0,0,1,0,2,0,1,0,3,0,1,0,2,0,1,0};
+
 static inline int needed(const HcSaturnPatchCache *cache, uint16_t id)
 {
-    return id != HC_RENDER_NO_PATCH && (cache->needed[id >> 3] & (1u << (id & 7u)));
+    return id != HC_RENDER_NO_PATCH && (cache->needed[id >> 3] & patch_bit[id & 7u]);
 }
 
 static inline int proxy(uint16_t address, const jo_vdp1_command *command)
@@ -599,7 +650,21 @@ static __attribute__((optimize("O2"))) HcStatus load_patch(HcSaturnPatchCache *c
         uint8_t *dst=cache->sector+run->count*HC_RENDER_PATCH_BYTES;
         cache->sector_offset = UINT32_MAX;
         if (direct) {
-            memcpy(dst,direct,HC_RENDER_PATCH_BYTES);
+            /* The arena is word aligned. Retain the general copy for
+               unaligned source banks and different patch formats. */
+            if (HC_RENDER_PATCH_BYTES == 96u && !((uintptr_t)direct & 3u)) {
+                typedef uint32_t PatchWord __attribute__((may_alias));
+                const PatchWord *src = (const PatchWord *)direct;
+                PatchWord *out = (PatchWord *)dst;
+                for (unsigned j = 0; j < 24; j += 8) {
+                    out[j] = src[j]; out[j+1] = src[j+1];
+                    out[j+2] = src[j+2]; out[j+3] = src[j+3];
+                    out[j+4] = src[j+4]; out[j+5] = src[j+5];
+                    out[j+6] = src[j+6]; out[j+7] = src[j+7];
+                }
+            } else {
+                memcpy(dst,direct,HC_RENDER_PATCH_BYTES);
+            }
         } else {
             HcBuffer buffer = {dst, HC_RENDER_PATCH_BYTES, 0};
             status = cache->read(cache->read_context, patch.sector_offset + patch.patch_offset,
@@ -704,7 +769,12 @@ static __attribute__((noinline, optimize("Os"))) HcStatus bind_clipped_patch(con
     for (unsigned i = 0; i < 4; ++i)
         hash = hash * 31u + (uint32_t)corners[i].b * 3u + corners[i].c;
     hash ^= hash >> 12;
+#ifdef HC_NEAR32
+    const unsigned at = hash & (CLIP_INDEX_SIZE - 1u);
+    ClipCacheEntry *entry = at < CLIP_CACHE_COUNT ? clip_cache + at : extra_clips + (at - CLIP_CACHE_COUNT);
+#else
     ClipCacheEntry *entry = &clip_cache[hash & (CLIP_CACHE_COUNT - 1u)];
+#endif
     if (entry->valid != kind || entry->source_patch != id || memcmp(entry->corners, corners, sizeof(entry->corners))) {
         const volatile uint32_t *source = (const volatile uint32_t *)(JO_VDP1_VRAM + address + 32u);
         uint32_t patch[CLIP_PATCH_BYTES / sizeof(uint32_t)];
@@ -756,7 +826,7 @@ static inline HcStatus bind_patch(const HcSaturnPatchCache *cache, jo_vdp1_comma
     return HC_OK;
 }
 
-__attribute__((optimize("O2"))) HcStatus hc_saturn_patch_bind_batch(void *context, jo_vdp1_command *commands, size_t count)
+static __attribute__((optimize("O2"),noinline)) HcStatus bind_batch(void *context, jo_vdp1_command *commands, size_t count, bool ready)
 {
     HcSaturnPatchCache *cache = context;
     uint32_t distinct = 0;
@@ -782,7 +852,7 @@ __attribute__((optimize("O2"))) HcStatus hc_saturn_patch_bind_batch(void *contex
 #endif
     hc_relief_batch(cache->clip_vram_offset + CLIP_SPRITE_ROWS * POOL_WIDTH * 2u);
 #endif
-    if (cache->resident) {
+    if (ready || cache->resident) {
         const uint16_t *const patch_slot = cache->patch_slot;
         for (size_t i = 0; i < count; ++i) {
             jo_vdp1_command *command = &commands[i];
@@ -827,6 +897,17 @@ __attribute__((optimize("O2"))) HcStatus hc_saturn_patch_bind_batch(void *contex
     mask_bytes = (patches + 7u) / 8u;
     memset(cache->needed, 0, mask_bytes);
     uint8_t *const needed_bits = cache->needed;
+    /* Fully validated memory banks have no sector seek cost. Keep only the
+       first encounter of a missing ID in this physical list. All visible
+       slots must still be pinned before loading any of these requests. */
+#ifdef HC_NEAR32
+    static uint16_t requests[256];
+    const bool direct_list=count<=256u && patches>1024u &&
+        cache->validated_ram_bytes==cache->bank->file_bytes-cache->bank->index_bytes &&
+        cache->verified_high && cache->high_bytes>=cache->validated_ram_bytes;
+    unsigned misses=0;
+#endif
+    size_t first = mask_bytes, end = 0;
     for (size_t i = 0; i < count; ++i) {
         jo_vdp1_command *command = &commands[i];
         if (!proxy(proxy_address, command))
@@ -837,10 +918,22 @@ __attribute__((optimize("O2"))) HcStatus hc_saturn_patch_bind_batch(void *contex
             record_fault(PATCH_COMMAND, slots, patches, id, i);
             return HC_INTEGRITY;
         }
-        const uint8_t bit = (uint8_t)(1u << (id & 7u));
-        if (!(needed_bits[id >> 3] & bit)) {
-            needed_bits[id >> 3] |= bit;
+        const uint8_t bit = patch_bit[id & 7u];
+        const size_t at = id >> 3;
+        if (!(needed_bits[at] & bit)) {
+            needed_bits[at] |= bit;
             ++distinct;
+            /* Every hit is pinned by needed_bits before the first load. */
+            if (cache->patch_slot[id] == HC_RENDER_NO_PATCH) {
+#ifdef HC_NEAR32
+                if (direct_list) {
+                    requests[misses++]=id;
+                    continue;
+                }
+#endif
+                if (at < first) first = at;
+                if (at >= end) end = at + 1;
+            }
         }
     }
     if (distinct > slots) {
@@ -852,14 +945,24 @@ __attribute__((optimize("O2"))) HcStatus hc_saturn_patch_bind_batch(void *contex
     const uint32_t batch_cursor=cache->cursor;
 #endif
     PatchRun run={0};
-    for (size_t b = 0; b < mask_bytes; ++b) {
+#ifdef HC_NEAR32
+    for (unsigned j=0;j<misses;++j) {
+        const HcStatus status=load_patch(cache,requests[j],&run);
+        if (status!=HC_OK) {
+            flush_run(cache,&run);
+            return status;
+        }
+        loaded=1;
+    }
+#endif
+    for (size_t b = first; b < end; ++b) {
         uint8_t bits = needed_bits[b];
         if (!bits)
             continue;
         const uint16_t base_id = (uint16_t)(b << 3);
-        for (unsigned int bit = 0; bits; bits >>= 1, ++bit) {
-            if (!(bits & 1u))
-                continue;
+        while (bits) {
+            const unsigned bit = (bits & 15u) ? first_bit[bits & 15u] : 4u + first_bit[bits >> 4];
+            bits &= bits - 1u;
             const uint16_t id = (uint16_t)(base_id + bit);
             if (cache->patch_slot[id] != HC_RENDER_NO_PATCH)
                 continue;
@@ -904,4 +1007,14 @@ __attribute__((optimize("O2"))) HcStatus hc_saturn_patch_bind_batch(void *contex
 #endif
     return HC_OK;
 #undef BIND_PATCH
+}
+
+HcStatus hc_saturn_patch_bind_ready(void *context, jo_vdp1_command *commands, size_t count)
+{
+    return bind_batch(context,commands,count,true);
+}
+
+HcStatus hc_saturn_patch_bind_batch(void *context, jo_vdp1_command *commands, size_t count)
+{
+    return bind_batch(context,commands,count,false);
 }

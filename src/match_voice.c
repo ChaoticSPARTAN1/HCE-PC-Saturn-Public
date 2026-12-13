@@ -74,15 +74,19 @@ void hc_match_voice_tick(HcMatchVoiceState *state, const HcMatch *match,
     const int team_match = is_team_match(&match->config);
     const int ctf = match->config.variant == HC_MODE_CTF ||
         (match->config.variant == HC_MODE_DEFAULT && match->config.mode == HC_GAME_CTF);
-    uint8_t humans = 0, countdown = 0, respawn = 0;
+    uint8_t humans = 0, countdown = 0, respawn = 0, protect_spawn = 0;
+    /* The longest return in either edition is 49,920 frames. All nineteen
+       maps use a 5,120-frame spawn tone. Both play at 22,050 Hz. */
+    enum { PCM_HZ = 22050, RETURN_FRAMES = 49920, SPAWN_FRAMES = 5120 };
 
     for (unsigned slot = 0; slot < HC_ACTORS; ++slot) {
         const HcMatchActor *actor = &match->actors[slot];
         if (actor->kind != HC_HUMAN) continue;
         humans |= 1u << slot;
-        if (match->phase != HC_MATCH_RUNNING || actor->alive || actor->respawn_at <= match->tick)
-            continue;
-        const uint32_t remaining = actor->respawn_at - match->tick;
+        if (match->phase != HC_MATCH_RUNNING || actor->alive) continue;
+        const uint32_t remaining = actor->respawn_at > match->tick ? actor->respawn_at - match->tick : 0;
+        if (ctf && remaining <= 3u*second + (RETURN_FRAMES*second + PCM_HZ-1u)/PCM_HZ)
+            protect_spawn = 1;
         if (remaining == 3*second || remaining == 2*second || remaining == second)
             countdown |= 1u << slot;
     }
@@ -137,7 +141,7 @@ void hc_match_voice_tick(HcMatchVoiceState *state, const HcMatch *match,
             }
         }
         if (inside > 1u) {
-            if (state->hill_ticks > 10u * second)
+            if (state->hill_ticks >= 10u * second)
                 emit(output,context,match->tick,HC_VOICE_HILL_CONTESTED,humans,center);
             owner = 0;
         }
@@ -150,9 +154,14 @@ void hc_match_voice_tick(HcMatchVoiceState *state, const HcMatch *match,
         const HcMatchEvent *event = &events->items[i];
         if (ctf && event->team < HC_CTF_TEAMS) {
             unsigned cue = 0;
-            if (event->kind == HC_MATCH_FLAG_TAKEN) cue = HC_VOICE_BLUE_FLAG_TAKEN;
-            else if (event->kind == HC_MATCH_FLAG_RETURNED) cue = HC_VOICE_BLUE_FLAG_RETURNED;
-            else if (event->kind == HC_MATCH_FLAG_CAPTURED) cue = HC_VOICE_BLUE_FLAG_CAPTURED;
+            if (event->kind == HC_MATCH_FLAG_RETURNED) {
+                state->pending_returns |= (uint8_t)(1u << event->team);
+            } else if (event->kind == HC_MATCH_FLAG_TAKEN || event->kind == HC_MATCH_FLAG_CAPTURED) {
+                /* Take and score identify the carrier team, return identifies the flag. */
+                state->pending_returns &= (uint8_t)~(1u << (event->team ^ 1u));
+                cue = event->kind == HC_MATCH_FLAG_TAKEN ? HC_VOICE_BLUE_FLAG_TAKEN :
+                    HC_VOICE_BLUE_FLAG_CAPTURED;
+            }
             if (cue) {
                 if (!event->team) cue += 3;
                 emit(output,context,match->tick,(HcMatchVoice)cue,humans,center);
@@ -188,7 +197,20 @@ void hc_match_voice_tick(HcMatchVoiceState *state, const HcMatch *match,
         else if (streak == 5) emit(output,context,match->tick,HC_VOICE_KILLING_SPREE,listener,center);
         else if (streak && streak % 5 == 0) emit(output,context,match->tick,HC_VOICE_RUNNING_RIOT,listener,center);
     }
+    if (ctf && match->phase == HC_MATCH_RUNNING) {
+        if (respawn) state->spawn_tail = (uint8_t)((SPAWN_FRAMES*second + PCM_HZ-1u)/PCM_HZ);
+        else if (state->spawn_tail) --state->spawn_tail;
+        if (state->pending_returns && !protect_spawn && !state->spawn_tail) {
+            for (unsigned team = 0; team < HC_CTF_TEAMS; ++team) {
+                if ((state->pending_returns & (1u << team)) && match->flags[team].state == HC_FLAG_AT_BASE)
+                    emit(output,context,match->tick,team ? HC_VOICE_BLUE_FLAG_RETURNED :
+                         HC_VOICE_RED_FLAG_RETURNED,humans,center);
+            }
+            state->pending_returns = 0;
+        }
+    }
     if (match->phase == HC_MATCH_FINISHED) {
+        state->pending_returns = 0;
         state->time_announced |= 0x40u;
         emit(output,context,match->tick,HC_VOICE_GAME_OVER,humans,center);
     } else {

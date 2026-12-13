@@ -34,6 +34,9 @@ unsigned hc_saturn_clip_quad(const HcSaturnClipPoint quad[4], int32_t near_z,
 #ifdef HC_NEAR32
 void hc_saturn_world_clip_projective(const uint8_t *, const HcSaturnPatchCoordinate [4],
                                      uint8_t *, unsigned, const uint8_t [4], unsigned);
+/* Long-axis hint 16 selects 32x64 and 64 selects 64x32. */
+void hc_saturn_world_clip_long_triangle(const uint8_t *, const HcSaturnPatchCoordinate [4],
+                                       uint8_t *, unsigned);
 void hc_saturn_world_clip_close64(const uint8_t *, const HcSaturnPatchCoordinate [4], uint8_t *, unsigned);
 void hc_saturn_world_clip_near32(const uint8_t *, const HcSaturnPatchCoordinate [4], uint8_t *, unsigned);
 #endif

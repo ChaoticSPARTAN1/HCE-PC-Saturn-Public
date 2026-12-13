@@ -877,11 +877,40 @@ def _guard_relief(shaded, original):
     return shaded
 
 
-def near_surface(verts, base, light, chain, lm, baseline, bump, layers=None, filter_lightmaps=False, ocean=None, *, side=32):
+def _diffuse_response(record, data, pixels):
+    """Group the source diffuse color by final CLUT index for transient lights.
+
+    JRLA retains the baked palette at the head of the texture. Replace only
+    the redundant lighting copy, after the normal and palette assignment.
+    """
+    if not any(record):
+        return record
+    require(record[14:42] == data[2:30], 'Mismatched lighting palette')
+    packed = np.frombuffer(data, dtype=np.uint8, offset=32)
+    indices = np.stack((packed >> 4, packed & 15), axis=1).ravel()
+    require(len(indices) == len(pixels) and indices.min() >= 1 and indices.max() <= 14,
+            'Invalid opaque material indices')
+    rgb = np.asarray(pixels, dtype=np.int64)[:, :3]
+    require(rgb.shape == (len(indices), 3) and rgb.min() >= 0 and rgb.max() <= 255,
+            'Invalid diffuse samples')
+    counts = np.bincount(indices, minlength=15)[1:]
+    response = np.frombuffer(data, dtype='>u2', count=14, offset=2).astype(np.int64)
+    live = counts > 0
+    response[live] = 0x8000
+    for channel in range(3):
+        sums = np.bincount(indices, weights=rgb[:, channel], minlength=15)[1:].astype(np.int64)
+        scale = 255 * counts[live]
+        response[live] |= ((sums[live] * 31 + scale // 2) // scale) << (5 * channel)
+    return record[:14] + response.astype('>u2').tobytes() + record[42:]
+
+
+def near_surface(verts, base, light, chain, lm, baseline, bump, layers=None, filter_lightmaps=False, ocean=None, *, side=32, reference=False):
     """Re-evaluate opaque source materials on the selected grid, preserving UVs."""
     sampler = rr._quad_pixels if len(verts)==4 else rr._pixels
     uv = [tuple(Fraction(v) for v in vertex["uv"]) for vertex in verts]
+    diffuse = None
     def sample(size,blend=True,precise=True):
+        nonlocal diffuse
         level, plane = rr._source_mip(base, chain, uv, patch_size=size)
         pixels = (_area_pixels(plane,uv,size) if blend and filter_lightmaps and chain
                   else sampler(plane,uv,wrap=True,patch_size=size))
@@ -891,7 +920,11 @@ def near_surface(verts, base, light, chain, lm, baseline, bump, layers=None, fil
         # Interpolate baked lighting, with the map's own UVs and edge clamp.
         lamps = sampler(light,lm,wrap=False,linear=filter_lightmaps and blend,patch_size=size)
         if precise and blend and filter_lightmaps and ocean is None:
+            if side != 16:
+                diffuse = pixels
             products = [(p[0]*q[0], p[1]*q[1], p[2]*q[2]) for p,q in zip(pixels,lamps)]
+            if reference:
+                return products
             return level, _lit_patch(products, size)
         colors = [rr._nearest555(tuple(p[j]*q[j]//255 for j in range(3))) for p,q in zip(pixels,lamps)]
         if blend and ocean is not None:
@@ -900,6 +933,9 @@ def near_surface(verts, base, light, chain, lm, baseline, bump, layers=None, fil
     # Special panel, decal, alpha and emission passes must never be overwritten.
     if sample((16,8),False)[1] != baseline:
         return None
+    if reference:
+        require(side==64 and filter_lightmaps and ocean is None, 'Invalid detail reference')
+        return sample((64,64))
     if side==16:
         return sample((16,8))
     require(side in (32,64),'Invalid detail grid')
@@ -925,6 +961,8 @@ def near_surface(verts, base, light, chain, lm, baseline, bump, layers=None, fil
     if shift and any(record):
         center=np.rint(np.mean([v['position'] for v in verts],axis=0)*(128>>shift))
         record=struct.pack('>3h',*center.astype(int))+record[6:13]+bytes([shift])+record[14:]
+    if diffuse is not None:
+        record = _diffuse_response(record, data, diffuse)
     decode_clut4(data,width=side,height=side)
     require(len(record+data)==116+side*side//2,'Invalid near texture entry')
     return level,record+data
@@ -1056,7 +1094,7 @@ def _floor_order(hcm, starts, refs, patches, near_ids, budget):
 
 
 
-def _fallback_light(patch, tile):
+def _fallback_light(patch, tile, *, diffuse_response=False):
     """Match each 16 by 8 palette entry to a normal on the same source face.
 
     A low texel covers two columns and four rows of the verified 32 by 32
@@ -1074,7 +1112,9 @@ def _fallback_light(patch, tile):
     high=indices(tile[116:],32,32)
     if low.min()<1 or low.max()>14 or high.min()<1 or high.max()>14:
         return bytes(36)
-    if tile[14:42]!=tile[86:114]:
+    if not diffuse_response and tile[14:42] != tile[86:114]:
+        return bytes(36)
+    if any((a ^ b) & 128 for a,b in zip(tile[14:42:2],tile[86:114:2])):
         return bytes(36)
     normals=np.frombuffer(tile[42:84],dtype=np.int8).reshape(14,3).astype(np.int64)
     pairs=(low.repeat(4,axis=0).repeat(2,axis=1).astype(int)-1)*14+high-1
@@ -1093,6 +1133,38 @@ def _fallback_light(patch, tile):
     return patch[2:30]+((mapping[::2]<<4)|mapping[1::2]).tobytes()+bytes(1)
 
 
+def _response_map(patch, tile):
+    """Match baked 16 by 8 slots to diffuse groups with overlapping texels.
+
+    A selector of 15 retains the baked response. Keep the normal mapping
+    independent, and leave water, masks and empty entries alone.
+    """
+    keep = bytes([255]) * 7
+    if tile[14:42] == tile[86:114] or not any(tile[:84]):
+        return keep
+    def indices(raw, rows, cols):
+        b = np.frombuffer(raw, dtype=np.uint8)
+        return np.stack((b >> 4, b & 15), axis=-1).reshape(rows, cols).astype(np.int64)
+    low = indices(patch[32:], 8, 16)
+    high = indices(tile[116:], 32, 32)
+    if low.min() < 1 or low.max() > 14 or high.min() < 1 or high.max() > 14:
+        return keep
+    def colors(raw):
+        values = np.frombuffer(raw, dtype='>u2').astype(np.int64)
+        return np.stack([(values >> shift) & 31 for shift in (0, 5, 10)], axis=1)
+    diffuse = colors(tile[14:42])
+    baked = colors(patch[2:30])
+    pairs = (low.repeat(4, 0).repeat(2, 1) - 1) * 14 + high - 1
+    counts = np.bincount(pairs.ravel(), minlength=196).reshape(14, 14)
+    weights = counts.sum(axis=1)[:, None]
+    target = counts @ diffuse
+    prior = ((baked * weights - target) ** 2).sum(axis=1)
+    error = ((diffuse[None, :, :] * weights[:, None, :] - target[:, None, :]) ** 2).sum(axis=2)
+    error[counts == 0] = np.iinfo(np.int64).max
+    best = np.where(error.min(axis=1) < prior, error.argmin(axis=1), 15).astype(np.uint8)
+    return ((best[::2] << 4) | best[1::2]).tobytes()
+
+
 def _fallback_bank(detail, base_bytes, patches, table, stats):
     pad=(-base_bytes)%4
     total=struct.unpack_from('>I',detail,pad)[0]
@@ -1100,21 +1172,28 @@ def _fallback_bank(detail, base_bytes, patches, table, stats):
     offset=pad+4+((len(table)+3)&~3)
     require(total<=1024 and sorted(i for i in ids if i)==list(range(1,total+1)),
             'Invalid fallback lighting inventory')
-    data=bytearray(total*36)
+    data=bytearray()
+    offsets=bytearray(total*2)
+    responses=bytearray([255])*(total*7)
     count=0
     for pid,index in enumerate(ids):
-        if not index or table[2*pid] or table[2*pid+1]:
+        if not index:
             continue
         pos=offset+628*(index-1)
-        row=_fallback_light(patches[pid],detail[pos:pos+628])
+        tile=detail[pos:pos+628]
+        responses[(index-1)*7:index*7]=_response_map(patches[pid],tile)
+        if table[2*pid] or table[2*pid+1]:
+            continue
+        row=_fallback_light(patches[pid],tile,diffuse_response=True)
         if any(row):
-            data[(index-1)*36:index*36]=row
+            data.extend(row)
             count+=1
+            struct.pack_into('>H',offsets,(index-1)*2,count)
     stats['fallback_lights']=count
-    return struct.pack('>H',total if count else 0)+(data if count else b'')
+    return struct.pack('>H',count)+offsets+data+responses
 
 
-def near_bank(pc, base_bytes, candidates, budget, stats):
+def near_bank(pc, base_bytes, candidates, budget, stats, glass=()):
     # The high-resolution pool shares the existing half-megabyte limit.
     pad = bytes((-base_bytes)%4)
     table = bytearray(2*pc)
@@ -1155,12 +1234,162 @@ def near_bank(pc, base_bytes, candidates, budget, stats):
                 stats['close_upward']+=int(up)
         stats['near_upward']+=int(up)
         stats['near_mip_'+str(level)]+=1
+    # Append close glass only after assigning every ordinary surface.
+    # These tiles carry alpha and color, with no opaque light response.
+    # Never replace a 64-square tile or expand the loaded bank past 1 MiB.
+    # A patch ID may be used at several positions. It is safe to share a
+    # zero-light tile only if every reference has the same shader and UVs.
+    groups = {}
+    for item in glass:
+        groups.setdefault(item[1], []).append(item)
+    panes = []
+    for pid, group in groups.items():
+        _, _, verts, spec, baseline, references, identity = group[0]
+        if len(group) == references and all(row[-1] == identity for row in group):
+            panes.append((sum(row[0] for row in group), pid, verts, spec, baseline))
+    appended = 0
+    for _, pid, verts, spec, baseline in sorted(panes, key=lambda row: (-row[0], row[1])):
+        if appended == 20 or len(ids) >= 1024:
+            break
+        budget.check()
+        uv = [tuple(Fraction(v) for v in vertex['uv']) for vertex in verts]
+        def sample(size):
+            colors = rr._eval_transparent_patch_colors(spec, uv, Counter(), glass_size=size)
+            return rr.encode_clut4(colors, width=size[0], height=size[1])[0]
+        if sample((16, 8)) != baseline:
+            continue
+        data = sample((32, 32))
+        if not any(data[32:]):
+            continue
+        ids.append(pid)
+        tiles.extend(bytes(RECORD.size) + data)
+        geometry.extend(_light_corners(verts))
+        struct.pack_into('>H', table, 2*pid, len(ids))
+        appended += 1
+    if appended:
+        zoom_ids.extend(bytes(2 * appended))
+        stats['glass_tiles'] = appended
     stats['near_candidates']=len(candidates)
     stats['near_count']=len(ids)
     stats['close_count']=zoom_count
     lookup=zoom_ids[:len(ids)*2]
     return (pad+struct.pack('>I',len(ids))+table+bytes(-len(table)%4)+tiles+
             struct.pack('>I',zoom_count)+lookup+bytes(-len(lookup)%4)+close+geometry)
+
+
+def _closer_to_source(products, base, candidate):
+    """Compare opaque RGB555 texels against the authored light × albedo product.
+
+    Use equal UV footprints and integer arithmetic, including all palette errors.
+    Reject candidates with more black area than the existing fallback.
+    """
+    target = np.asarray(products,dtype=np.int64).reshape(64,64,3)*31
+    def error(tile,width,height):
+        words = np.asarray(decode_clut4(tile,width=width,height=height),dtype=np.int64)
+        texels = words.reshape(height,width).repeat(64//height,0).repeat(64//width,1)
+        rgb = ((texels[:,:,None] >> [0,5,10]) & 31)*(255*255)
+        return np.abs(rgb-target).sum(), np.count_nonzero((texels & 32767)==0)
+    before,black = error(base,16,8)
+    after,new_black = error(candidate,32,32)
+    return after < before and new_black <= black
+
+
+def _close_rows(detail, base_bytes, patches):
+    """Keep exact 64-square texels. A clear bit repeats the word one row above."""
+    start=(-base_bytes)%4
+    count=struct.unpack_from('>I',detail,start)[0]
+    at=start+4+((2*patches+3)&~3)+628*count
+    fine=struct.unpack_from('>I',detail,at)[0]
+    at+=4+((2*count+3)&~3)
+    require(fine<=min(224,count) and len(detail)==at+2164*fine+24*count,
+            'Invalid close texture geometry')
+    if not fine:
+        return detail
+    result=bytearray(4*(fine+1))
+    for i in range(fine):
+        struct.pack_into('>I',result,4*i,len(result))
+        tile=detail[at:at+2164]
+        at+=2164
+        pixels=tile[116:]
+        words=np.frombuffer(pixels,dtype='>u4')
+        mask=np.ones(512,dtype=bool)
+        mask[8:]=words[8:]!=words[:-8]
+        literals=words[mask].tobytes()
+        if 64+len(literals)+64<=2048:
+            flags=np.packbits(mask.reshape(16,32)[:,::-1],axis=1)
+            result.extend(tile[:116]+flags.tobytes()+literals)
+        else:
+            result.extend(tile)
+    struct.pack_into('>I',result,4*fine,len(result))
+    if len(result)>=2164*fine:
+        return detail
+    return detail[:at-2164*fine]+bytes(result)+detail[at:]
+
+
+def _fill_detail_tail(detail, base_bytes, candidates, budget, stats, patches, free):
+    """Append source tiles after glass. Retain all existing indices and close levels."""
+    pad = (-base_bytes) % 4
+    pc = len(patches)
+    count = struct.unpack_from('>I', detail, pad)[0]
+    # Tile, geometry, worst case close-table alignment, fallback index,
+    # fallback light and seven diffuse response bytes. Never count on padding.
+    extra = min(1024-count, free//(628+24+4+2+36+7))
+    if extra <= 0:
+        return detail
+    header = bytearray(detail[:pad+4+((2*pc+3)&~3)])
+    start = len(header)
+    end = start+628*count
+    close = struct.unpack_from('>I',detail,end)[0]
+    lookup = bytearray(detail[end+4:end+4+2*count])
+    fine = end+4+((2*count+3)&~3)
+    geometry = fine+2164*close
+    require(len(detail)==geometry+24*count, 'Invalid detail tail geometry')
+    tiles = bytearray()
+    corners = bytearray()
+    added = 0
+    examined = 0
+    # The first pass already favors the floor. Use the same projected
+    # coverage estimate without its upward bonus for the remaining space.
+    for score,pid,up,args in sorted(candidates,key=lambda row:(-row[0]/(2 if row[2] else 1),row[1])):
+        offset = pad+4+pid*2
+        if header[offset] or header[offset+1]:
+            continue
+        budget.check()
+        if args[-1] is not None:
+            continue
+        if examined >= 4*extra:
+            break
+        examined += 1
+        source = near_surface(*args)
+        if source is None:
+            continue
+        level,tile = source
+        require(len(tile)==628, 'Invalid supplementary source tile')
+        products = near_surface(*args,side=64,reference=True)
+        if products is None or not _closer_to_source(products,patches[pid],tile[RECORD.size:]):
+            stats['detail_rejected'] += 1
+            continue
+        added += 1
+        struct.pack_into('>H',header,offset,count+added)
+        tiles.extend(tile)
+        corners.extend(_light_corners(args[0]))
+        lookup.extend(bytes(2))
+        stats['near_mip_'+str(level)] += 1
+        stats['near_upward'] += int(up)
+        stats['light_shift_'+str(_light_scale(args[0]))] += 1
+        if args[7]:
+            stats['terrain_count'] += 1
+        if args[6] is None:
+            stats['mesh_diffuse' if any(tile[:RECORD.size]) else 'mesh_unavailable'] += 1
+        if added == extra:
+            break
+    if not added:
+        return detail
+    struct.pack_into('>I',header,pad,count+added)
+    stats['near_count'] = count+added
+    stats['supplementary_tiles'] = added
+    return (bytes(header)+detail[start:end]+tiles+detail[end:end+4]+lookup+
+            bytes(-len(lookup)%4)+detail[fine:]+corners)
 
 
 def convert_map(root, row, index, selected, definitions, budget, out, pc_flame, near=False, emission=(), terrain=False, priority=False, filter_lightmaps=False, fuel=None):
@@ -1208,6 +1437,7 @@ def convert_map(root, row, index, selected, definitions, budget, out, pc_flame, 
     mat=fields(definitions,'ScenarioStructureBSPMaterial')
     portals=portal_sources(reader,definitions,budget)
     detail=[]
+    glass=[]
     candidates=[]
     bindings={}
     terrain_bindings={}
@@ -1221,6 +1451,21 @@ def convert_map(root, row, index, selected, definitions, budget, out, pc_flame, 
         for m in bsp['materials']:
             budget.check()
             shader=reader.tag(m['shader_datum'])
+            if near and filter_lightmaps and shader and shader.group_name == 'sgla':
+                spec = rr._glass_shader_spec(reader, definitions, shader, planes)
+                if spec:
+                    for surface in range(m['first_surface'], m['first_surface'] + m['surface_count']):
+                        pid = refs[starts[bi] + surface]
+                        if pid == 65535:
+                            continue
+                        ids = plans[bi].by_surface[surface].vertices if plans[bi] else bsp['surfaces'][surface]
+                        verts = [m['vertices'][j] for j in ids]
+                        xyz = np.array([v['position'] for v in verts])
+                        area = sum(np.linalg.norm(np.cross(xyz[j] - xyz[0], xyz[j+1] - xyz[0]))
+                                   for j in range(1, len(verts)-1))
+                        if area > 0:
+                            identity = (m['shader_datum'], tuple(tuple(v['uv']) for v in verts))
+                            glass.append((area, pid, verts, spec, patches[pid], counts[pid], identity))
             if not shader or shader.group_name!='senv':
                 continue
             def read(key,fmt):
@@ -1327,12 +1572,13 @@ def convert_map(root, row, index, selected, definitions, budget, out, pc_flame, 
         _shore_waves(world['bsps'][0], reader, definitions, planes, chains, plans,
                      refs, counts, patches, bed, stats, budget)
     payload=rr._encode(index,source.hex(),geometry.hex(),starts,refs,patches)
+    rows_saved=0
     body=fx+table+records
     if near:
         if priority:
             points = _gameplay_points(reader, definitions, budget, stats)
             detail = _priority_order(detail, points, budget)
-        grid=near_bank(pc,16+len(body),detail,budget,stats)
+        grid=near_bank(pc,16+len(body),detail,budget,stats,glass)
         if filter_lightmaps:
             fallback=_fallback_bank(grid,16+len(body),patches,table,stats)
         body+=grid
@@ -1343,9 +1589,22 @@ def convert_map(root, row, index, selected, definitions, budget, out, pc_flame, 
         stats['floor_regions'],stats['floor_links']=struct.unpack_from('>HH',order)
         body+=order
         extra_fx, extra_links = _extra_lights(reader, definitions, fuel)
+        if priority:
+            # Keep the original floor ordering. Additional tiles may change
+            # shading detail, never which faces are drawn or in which order.
+            base_bytes = 16+len(body)-len(grid)-len(order)
+            free = 1024*1024-16-len(body)-len(extra_fx)-len(fallback)
+            rows_saved = len(grid)-len(_close_rows(grid,base_bytes,pc))
+            extended = _fill_detail_tail(grid,base_bytes,detail,budget,stats,patches,free+rows_saved)
+            if extended is not grid:
+                fallback = _fallback_bank(extended,base_bytes,patches,table,stats)
+            packed = _close_rows(extended,base_bytes,pc)
+            require(len(extended)-len(packed)==rows_saved, 'Inconsistent row packing')
+            stats['close_saved_bytes'] = rows_saved
+            body = body[:base_bytes-16]+packed+order
         body += extra_fx + fallback
         links.extend(extra_links)
-    header=struct.pack('>4sHHHHI',b'JRL9' if filter_lightmaps else b'JRL6' if near else b'JRL2',index,pc,len(records)//RECORD.size,RECORD.size,zlib.crc32(body))
+    header=struct.pack('>4sHHHHI',b'JRLC' if rows_saved else b'JRLB' if filter_lightmaps else b'JRL6' if near else b'JRL2',index,pc,len(records)//RECORD.size,RECORD.size,zlib.crc32(body))
     extra=header+body
     extra+=bytes(-len(extra)%2048)
     require(len(extra)<=(1024 if near else 512)*1024,'Lighting budget exceeded')
@@ -1385,7 +1644,7 @@ def cook(root, catalogue, definitions, out, expected, cancel=None, progress=None
         emission={s['datum'] for s in inventory[index]['shaders'] if s.get('self_illumination')} if near else set()
         rows.append(convert_map(root,dict(row,map_receipt=render['map_build_sha256']),index,selected,definitions,budget,out,pc_flame,near,emission,terrain,priority,filter_lightmaps,fuel))
     result=dict(schema='saturn-relief-v1',light_version=2,render=expected,maps=rows,cooker=rr._sha(Path(__file__).read_bytes()))
-    if filter_lightmaps: result.update(filter_lightmaps=True,lightmap_filter_version=7,fallback_light_version=1,attachment_version=1,albedo_filter_version=1)
+    if filter_lightmaps: result.update(filter_lightmaps=True,lightmap_filter_version=9,diffuse_response_version=1,fallback_light_version=2,attachment_version=1,albedo_filter_version=1)
     if priority: result.update(placement_priority=True,priority_version=1)
     if terrain: result.update(terrain_detail=True,terrain_version=1)
     if near: result.update(near32=True,close_source=64,light_corners=24,light_scale=True)

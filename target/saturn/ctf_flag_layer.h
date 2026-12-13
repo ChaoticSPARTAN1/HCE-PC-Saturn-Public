@@ -14,6 +14,8 @@ typedef struct HcSaturnCtfFlagLayer {
     HcSaturnCtfFlagSprite sprites[HC_CTF_TEAMS], first_person;
     int32_t anchor_x[HC_CTF_TEAMS], anchor_y[HC_CTF_TEAMS];
     uint8_t grips[HC_ACTOR_V4_TILES * 4];
+    uint8_t motion[476];
+    uint16_t motion_address;
     int first_sprite, end_sprite;
     uint8_t attached_mask;
     bool ready, oddball, split;
@@ -35,8 +37,14 @@ static inline bool hc_saturn_objective_carrier(const HcMatch *match, unsigned sl
     return false;
 }
 
+#ifdef HC_RENDER_HILL
+enum { HC_HILL_BYTES=24*416 };
+HcStatus hc_saturn_hill_open(HcSaturnCtfFlagLayer *, HcEdition, HcBuffer);
+HcStatus hc_saturn_hill_stage(const HcSaturnCtfFlagLayer *, const HcMatch *, unsigned, unsigned);
+#endif
 HcStatus hc_saturn_ctf_flags_open(HcSaturnCtfFlagLayer *, HcEdition, bool oddball, bool split, HcBuffer scratch);
 HcStatus hc_saturn_ctf_flags_budget(HcEdition, bool oddball, bool split, HcBuffer scratch, size_t *bytes);
+int hc_saturn_objective_pose(const HcSaturnCtfFlagLayer *, const HcMatch *, unsigned actor, bool first);
 HcStatus hc_saturn_ctf_flags_close(HcSaturnCtfFlagLayer *);
 HcStatus hc_saturn_ctf_flags_stage_actor(HcSaturnCtfFlagLayer *, const HcMatch *, uint8_t actor,
                                         HcEffectRect, int32_t body_height, unsigned pose,

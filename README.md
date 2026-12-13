@@ -35,6 +35,8 @@ HCE+PC-Saturn is a clean-room Sega Saturn runtime and local asset-conversion ins
 
 Use a **4 MB expansion** for this configuration. Choose **Live + adaptive (4 MB)**. Confirm **Use source mipmaps** is selected and enable **Blend source terrain detail**, **Prioritize playable areas** and **Filter lighting + color**. Install Blender before preparation for close-up vehicle meshes.
 
+For this experimental build, **Filter lighting + color** also prepares a separate diffuse response for local lights on adaptive opaque surfaces. The converter groups the original diffuse texels by their final palette entries before applying the map lightmap. Static lighting and texture indices stay unchanged. Water and special materials keep their existing treatment. The 16 by 8 fallback now matches each color to overlapping diffuse samples from the 32 by 32 tile on the same face. It keeps the original response when the match would be worse. Prepare assets again for this change. Previously prepared data still loads with its earlier response.
+
 Run **Check game files** and **Prepare game assets** again after upgrading, even if you have older prepared files. Earlier banks lack the scoring cues and carried flag and skull sprites for solo and split screen. Then select **Build playtest**. Keep the resulting three disc files together and private. For a stock console choose **Standard** and prepare a separate set of assets. Frame rates vary, especially during vehicle combat and split screen.
 
 ## Developer Build & Tests

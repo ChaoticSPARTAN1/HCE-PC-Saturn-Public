@@ -17,6 +17,7 @@ HcStatus hc_saturn_muzzle_open(unsigned views, HcEdition edition,
                                uint16_t weapons, HcBuffer *expansion);
 void hc_saturn_muzzle_close(void);
 bool hc_saturn_muzzle_ready(void);
+const int16_t *hc_saturn_plasma_offset(bool charge);
 uint16_t hc_saturn_muzzle_weapon_mask(void);
 
 void hc_saturn_muzzle_record(unsigned view, unsigned weapon, uint32_t tick, uint32_t generation);

@@ -824,6 +824,48 @@ class RenderRuntimeTests(unittest.TestCase):
 
 
 class TextureTransferTests(unittest.TestCase):
+    def test_packed_coordinates(self):
+        from pathlib import Path
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("No host C compiler available")
+        source = (Path(__file__).resolve().parents[1] / "target/saturn/scene_transaction.c").read_text()
+        start = source.index("static inline __attribute__((always_inline)) int valid_quad_coords(")
+        code = """
+#include <stdint.h>
+#include <stddef.h>
+#include <assert.h>
+typedef uint32_t __attribute__((may_alias)) SceneWord32;
+typedef struct {
+    uint16_t prefix[6];
+    int16_t xa,ya,xb,yb,xc,yc,xd,yd;
+    uint16_t tail[2];
+} jo_vdp1_command;
+""" + source[start:source.index("\n}",start)+2] + """
+int main(void) {
+    _Alignas(4) jo_vdp1_command c={0};
+    int16_t *p[]={&c.xa,&c.ya,&c.xb,&c.yb,&c.xc,&c.yc,&c.xd,&c.yd};
+    for(unsigned j=0;j<8;++j) *p[j]=j&1 ? 1023 : -1024;
+    for(unsigned j=0;j<8;++j) {
+        for(int v=-32768;v<=32767;++v) {
+            *p[j]=(int16_t)v;
+            assert(valid_quad_coords(&c)==(v>=-1024 && v<=1023));
+        }
+        *p[j]=j&1 ? -1 : 0;
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp)/"coordinates.c", Path(tmp)/"coordinates.exe"
+            src.write_text(code, encoding="utf-8")
+            subprocess.run([cc,"-std=c11","-O2",str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+
     def test_sequential_vram_runs(self):
         from pathlib import Path
         import os
@@ -871,10 +913,15 @@ HcStatus hc_render_patch_validate(const HcRenderPatch *p,const void *data,size_t
         code += header[header.index("typedef struct {"):header.index("size_t hc_saturn_patch_cache_workspace")]
         code += bank[bank.index("HcStatus hc_render_patch_at("):bank.index("HcStatus hc_render_patch_validate_sector(")]
         code += source[source.index("enum {\n    PATCH_WORKSPACE"):source.index("#ifdef HC_RENDER_WORLD_CLIP\n#include")]
-        code += source[source.index("static inline int needed("):source.index("static inline int proxy(")]
+        code += source[source.index("static const uint8_t patch_bit["):source.index("static inline int proxy(")]
         code += source[source.index("typedef struct { uint32_t first, count; }"):source.index("HC_PATCH_COLD HcStatus hc_saturn_patch_cache_prefill")]
         code += """
 int main(void) {
+    for (unsigned b=0;b<8;++b) assert(patch_bit[b]==(1u<<b));
+    for (unsigned bits=1;bits<256;++bits) {
+        unsigned bit=(bits & 15u) ? first_bit[bits & 15u] : 4u+first_bit[bits >> 4];
+        assert(bit<8 && (bits & (0u-bits))==patch_bit[bit]);
+    }
     uint8_t sector[K], needed_bits[(N+7)/8]={0};
     uint16_t slots[S],lookup[N];
     memset(slots,255,sizeof(slots)); memset(lookup,255,sizeof(lookup));
@@ -944,6 +991,32 @@ int main(void) {
             subprocess.run([str(exe)],check=True)
             subprocess.run([cc,"-std=c11","-O2","-DHC_NEAR32","-I",str(root/"include"),str(src),"-o",str(exe)],check=True)
             subprocess.run([str(exe)],check=True)
+
+
+class GlassCoverageTests(unittest.TestCase):
+    @staticmethod
+    def samples(alpha, size=(16, 8), triangle=False):
+        from collections import Counter
+        from fractions import Fraction
+        from installer.render_runtime import _eval_transparent_patch_colors
+        plane = (1, 1, bytes((160, 112, 70, alpha)))
+        spec = ('sgla', plane, None, (0, 0, 0), (0, 0, 0), Fraction(1))
+        uv = [(Fraction(a), Fraction(b)) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+        return _eval_transparent_patch_colors(spec, uv[:3] if triangle else uv, Counter(), glass_size=size)
+
+    def test_zero_opacity_has_no_pattern(self):
+        self.assertEqual(self.samples(0), [0] * 128)
+
+    def test_opaque_preserves_coverage_without_reflection_map(self):
+        from installer.render_runtime import _nearest555
+        self.assertEqual(self.samples(255), [_nearest555((160, 112, 70))] * 128)
+
+    def test_fractional_area_respects_grid_and_rounding(self):
+        for size in ((16, 8), (32, 32)):
+            for triangle in (False, True):
+                values = self.samples(39, size, triangle)
+                self.assertEqual(len(values), size[0] * size[1])
+                self.assertEqual(sum(bool(v) for v in values), (39 * len(values) + 127) // 255)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,61 @@ class FallbackLightTests(unittest.TestCase):
         self.assertEqual(row[:28], self.low[2:30])
         self.assertEqual(row[28:], bytes([0x10] + [255]*6 + [0]))
 
+    def test_diffuse_uses_source_pixels_grouped_by_final_palette_slot(self):
+        from installer.relief import _diffuse_response
+        data = bytes(self.tile[84:116]) + bytes([0x21, 0x12])
+        material = [(255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 0, 0)]
+        before = bytes(self.tile[:84])
+        row = _diffuse_response(before, data, material)
+        self.assertEqual(row[:14], before[:14])
+        self.assertEqual(row[42:], before[42:])
+        self.assertEqual(struct.unpack_from(">2H", row, 14), (0xc200, 0x801f))
+        self.tile[:84] = row
+        self.assertEqual(_fallback_light(self.low, self.tile), bytes(36))
+        remap = _fallback_light(self.low, self.tile, diffuse_response=True)
+        self.assertEqual(remap[:28], self.low[2:30])
+        self.assertEqual(remap[28], 0x10)
+        self.tile[86] ^= 128
+        self.assertEqual(_fallback_light(self.low, self.tile, diffuse_response=True), bytes(36))
+
+    def test_diffuse_preserves_disabled_lighting_and_rejects_masked_entries(self):
+        from installer.relief import _diffuse_response
+        material = [(255, 0, 0), (0, 255, 0)]
+        for indices in (0x10, 0x1f):
+            data = bytes(self.tile[84:116]) + bytes([indices])
+            self.assertEqual(_diffuse_response(bytes(84), data, material), bytes(84))
+            with self.assertRaises(SourceError):
+                _diffuse_response(bytes(self.tile[:84]), data, material)
+
+    def test_diffuse_lookup_follows_footprints_and_keeps_exact_colors(self):
+        from installer.relief import _response_map
+        keep = bytes([255]*7)
+        self.assertEqual(_response_map(self.low, self.tile), keep)
+        self.tile[14:18] = struct.pack(">2H", 0x801f, 0xfc00)
+        self.assertEqual(_response_map(self.low, self.tile), bytes([0x10])+keep[1:])
+        self.tile[14:18] = struct.pack(">2H", 0x83e0, 0x801f)
+        self.assertEqual(_response_map(self.low, self.tile), keep)
+        self.tile[116] = 0xf1
+        self.assertEqual(_response_map(self.low, self.tile), keep)
+
+    def test_diffuse_lookup_keeps_closer_baked_value(self):
+        from installer.relief import _response_map
+        self.tile[14:18] = struct.pack(">2H", 0x8000, 0x801e)
+        self.tile[116:] = bytes([0x12]*512)
+        low = struct.pack(">16H", 0, 0x800f, 0x83e0, *([0]*13)) + self.low[32:]
+        self.assertEqual(_response_map(low, self.tile)[0], 0xf0)
+
+    def test_compact_rows_skip_direct_records(self):
+        from installer.relief import _fallback_bank
+        self.tile[14:18] = struct.pack(">2H", 0x801f, 0xfc00)
+        grid = struct.pack(">I2H", 2, 2, 1) + self.tile * 2
+        stats = {}
+        rows = _fallback_bank(grid, 0, [self.low]*2, bytes([0,0,0,1]), stats)
+        self.assertEqual(stats["fallback_lights"], 1)
+        self.assertEqual(struct.unpack_from(">3H", rows), (1,0,1))
+        self.assertEqual(rows[6:34], self.low[2:30])
+        self.assertEqual(rows[42:], (bytes([0x10])+bytes([255]*6))*2)
+
     def test_water_mip_averages_original_channels(self):
         from installer.relief import _ocean_mips
         plane = (4, 2, bytes(range(32)))

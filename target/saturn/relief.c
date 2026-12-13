@@ -30,21 +30,107 @@ typedef struct {
 typedef struct { int32_t p[3]; uint32_t start; SourceLight lamp; uint8_t slot, actor, pending; uint16_t gain, flash; } Pulse;
 _Static_assert(sizeof(ReliefPatch)==84 && sizeof(ReliefBank)==136, "Relief wire format");
 #ifdef HC_NEAR32
-typedef struct { ReliefPatch record; uint32_t clut_and_pixels[136]; } NearTile;
+typedef struct { ReliefPatch record; union { uint32_t clut_and_pixels[136]; uint16_t palette[16]; }; } NearTile;
 _Static_assert(sizeof(NearTile)==628, "Near tile wire layout");
 static const uint16_t *near_ids;
 static const NearTile *near_pool;
 static const FallbackLight *fallback_lights;
+static const uint16_t *fallback_ids;
+static const uint8_t *response_ids;
 /* The current VDP1 command array stays valid until the batch is submitted.
    Defer optional dimmer surfaces until all primary palettes are bound. */
 typedef struct { uint16_t *destination; uint16_t id; } PendingLight;
 static PendingLight pending_lights[16];
 static unsigned pending_count, fallback_evaluated;
 static unsigned near_count;
-typedef struct { ReliefPatch record; uint32_t clut_and_pixels[520]; } CloseTile;
+typedef struct { ReliefPatch record; union { uint32_t clut_and_pixels[520]; uint16_t palette[16]; }; } CloseTile;
 _Static_assert(sizeof(CloseTile)==2164, "Close texture wire layout");
 static const uint16_t *close_ids;
 static const CloseTile *close_pool;
+static const uint32_t *close_offsets;
+/* The bank is immutable until the next map load. Keep decoded source
+   pixels across both views, independent of the two VDP1 upload phases.
+   A zero slot means absent. Directory entries use one-based tile IDs. */
+enum { DECODE_SLOTS=8, DECODE_LIMIT=224 };
+static uint32_t decoded_pixels[DECODE_SLOTS][520];
+static uint8_t tile_slot[DECODE_LIMIT+1], slot_tile[DECODE_SLOTS];
+static unsigned next_slot;
+
+static void clear_decoded(void)
+{
+    memset(tile_slot,0,sizeof(tile_slot));
+    memset(slot_tile,0,sizeof(slot_tile));
+    next_slot=0;
+}
+
+/* The first eight words are always literals. Each later clear bit refers
+   to exactly eight words earlier. Validate the complete directory and every
+   literal count before exposing any compressed tile to the renderer. */
+static bool close_valid(const uint32_t *offsets, unsigned count, unsigned available)
+{
+    unsigned first=(count+1u)*4u;
+    if (!count || available<first || offsets[0]!=first) return false;
+    for (unsigned i=0;i<count;++i) {
+        unsigned next=offsets[i+1];
+        if (next<=first || next>available || (next&3u)) return false;
+        unsigned bytes=next-first;
+        if (bytes!=sizeof(CloseTile)) {
+            if (bytes<212u || bytes>2100u) return false;
+            const uint32_t *mask=offsets+first/4u+29u;
+            if ((mask[0]&255u)!=255u) return false;
+            unsigned literals=0;
+            for (unsigned j=0;j<16;++j) {
+                uint32_t x=mask[j];
+                x-= (x>>1)&0x55555555u;
+                x=(x&0x33333333u)+((x>>2)&0x33333333u);
+                literals+=(((x+(x>>4))&0x0f0f0f0fu)*0x01010101u)>>24;
+            }
+            if (180u+4u*literals!=bytes) return false;
+        }
+        first=next;
+    }
+    return true;
+}
+
+static inline const uint32_t *close_data(unsigned k)
+{
+    return close_offsets ? close_offsets+(close_offsets[k]>>2) :
+        (const uint32_t *)(close_pool+k);
+}
+
+/* Called only on a VRAM miss, and consumed before requesting another tile.
+   The palette and lighting record are always addressable without decoding. */
+const uint32_t *hc_close_pixels(uint16_t id)
+{
+    unsigned tile=close_ids[near_ids[id]-1u];
+    unsigned slot=tile_slot[tile];
+    if (slot) return decoded_pixels[slot-1u];
+    unsigned k=tile-1u;
+    const uint32_t *src=close_data(k)+21u;
+    if (!close_offsets || close_offsets[k+1]-close_offsets[k]==sizeof(CloseTile)) return src;
+    /* FIFO evicts only on a compressed miss. Raw tiles point into the bank. */
+    slot=next_slot;
+    next_slot=(slot+1u==DECODE_SLOTS) ? 0u : slot+1u;
+    tile_slot[slot_tile[slot]]=0;
+    uint32_t *close_pixels=decoded_pixels[slot];
+    {
+        memcpy(close_pixels,src,32u);
+        const uint32_t *mask=src+8, *literal=mask+16;
+        uint32_t *dst=close_pixels+8;
+        for (unsigned i=0;i<16u;++i) {
+            uint32_t bits=mask[i];
+            for (unsigned j=0;j<32u;++j) {
+                *dst=(bits&1u) ? *literal++ : dst[-8];
+                ++dst;
+                bits>>=1;
+            }
+        }
+    }
+    slot_tile[slot]=(uint8_t)tile;
+    tile_slot[tile]=(uint8_t)(slot+1u);
+    return close_pixels;
+}
+
 static const HcLightGeometry *near_geometry;
 static unsigned close_count;
 _Static_assert(sizeof(HcFloorRegion)==16,"Floor region record");
@@ -80,13 +166,53 @@ volatile uint32_t hc_relief_seen;
 volatile uint32_t hc_light_audit[6];
 volatile uint32_t hc_fallback_audit[2];
 
+/* Reuse only final palette values. Never keep a VDP1 address between
+   batches. The material, palette variant, light and highlight inputs
+   must all agree even when two views share the same face. */
+typedef struct {
+    const ReliefPatch *patch;
+    uint16_t id;
+    uint8_t spec, fallback;
+    int half_vector[3];
+    HcSurfaceLamp lamp;
+    uint16_t palette[16];
+    uint32_t contributors, different;
+} PaletteResult;
+static PaletteResult recent[16];
+volatile uint32_t hc_palette_reused;
+_Static_assert(sizeof(PaletteResult)<=88u,"Bound palette cache");
+
+static __attribute__((noinline,optimize("Os"))) bool same_inputs(
+    PaletteResult *entry, const ReliefPatch *patch, uint16_t id,
+    unsigned fallback, unsigned spec, const int view[3], const HcSurfaceLamp *light)
+{
+    if (entry->patch==patch && entry->id==id && entry->fallback==fallback &&
+        entry->spec==spec && (!spec || !memcmp(entry->half_vector,view,sizeof(entry->half_vector))) &&
+        (light ? !memcmp(&entry->lamp,light,sizeof(*light)) : !entry->lamp.slots))
+        return true;
+    entry->patch=patch;
+    entry->id=id;
+    entry->fallback=fallback;
+    entry->spec=spec;
+    if (spec) memcpy(entry->half_vector,view,sizeof(entry->half_vector));
+    if (light) entry->lamp=*light;
+    else entry->lamp.slots=0;
+    return false;
+}
+
 void hc_relief_load(unsigned map, unsigned patches, HcBuffer *arena)
 {
     bank = NULL;
+    memset(recent,0,sizeof(recent));
+    hc_palette_reused=0;
     attachments = NULL;
 #ifdef HC_NEAR32
     near_count=close_count=floor_count=0;
+    close_offsets=NULL;
+    clear_decoded();
     fallback_lights=NULL;
+    fallback_ids=NULL;
+    response_ids=NULL;
     detail_count=0;
 #endif
     hc_relief_seen=0;
@@ -125,7 +251,12 @@ void hc_relief_load(unsigned map, unsigned patches, HcBuffer *arena)
     hc_saturn_disc_close(&f);
     const ReliefBank *b=(const ReliefBank *)dst;
 #ifdef HC_NEAR32
-    if (b->magic!=0x4a524c36u && b->magic!=0x4a524c37u && b->magic!=0x4a524c38u && b->magic!=0x4a524c39u) return;
+    /* JRLA keeps the original hardware palette and uses the duplicate
+       adaptive color row for the unlit material response. */
+    const bool packed=b->magic==0x4a524c43u;
+    const bool compact=b->magic==0x4a524c42u || packed;
+    const bool diffuse=b->magic==0x4a524c41u || compact;
+    if (!diffuse && b->magic!=0x4a524c36u && b->magic!=0x4a524c37u && b->magic!=0x4a524c38u && b->magic!=0x4a524c39u) return;
 #else
     if (b->magic!=0x4a524c32u) return;
 #endif
@@ -143,16 +274,21 @@ void hc_relief_load(unsigned map, unsigned patches, HcBuffer *arena)
     len+=total*sizeof(NearTile);
     if (len+4u+2u*total>bytes) return;
     unsigned fine=*(const uint32_t *)(dst+len);
-    if (fine>224u || fine>total) return;
+    if (fine>DECODE_LIMIT || fine>total) return;
     close_ids=(const uint16_t *)(dst+len+4u);
     len+=4u+((2u*total+3u)&~3u);
     close_pool=(const CloseTile *)(dst+len);
-    len+=fine*sizeof(CloseTile);
+    if (packed) {
+        const uint32_t *offsets=(const uint32_t *)(dst+len);
+        if (len>bytes || !close_valid(offsets,fine,bytes-len)) return;
+        close_offsets=offsets;
+        len+=offsets[fine];
+    } else len+=fine*sizeof(CloseTile);
     if (len>bytes || total*sizeof(HcLightGeometry)>bytes-len) return;
     near_geometry=(const HcLightGeometry *)(dst+len);
     len+=total*sizeof(HcLightGeometry);
     unsigned regions=0;
-    if (b->magic==0x4a524c37u || b->magic==0x4a524c38u || b->magic==0x4a524c39u) {
+    if (b->magic==0x4a524c37u || b->magic==0x4a524c38u || b->magic==0x4a524c39u || diffuse) {
         if (bytes-len<4u) return;
         const uint16_t *info=(const uint16_t *)(dst+len);
         regions=info[0];
@@ -173,7 +309,7 @@ void hc_relief_load(unsigned map, unsigned patches, HcBuffer *arena)
         }
     }
     const SourceLight *extra = NULL;
-    if (b->magic==0x4a524c38u || b->magic==0x4a524c39u) {
+    if (b->magic==0x4a524c38u || b->magic==0x4a524c39u || diffuse) {
         if (len>bytes || EXTRA_LIGHTS*sizeof(SourceLight)>bytes-len) return;
         extra=(const SourceLight *)(dst+len);
         len+=EXTRA_LIGHTS*sizeof(SourceLight);
@@ -181,7 +317,23 @@ void hc_relief_load(unsigned map, unsigned patches, HcBuffer *arena)
             if (extra[i].radius>4096u || extra[i].duration) return;
     }
     const FallbackLight *fallback=NULL;
-    if (b->magic==0x4a524c39u) {
+    const uint16_t *ids=NULL;
+    const uint8_t *responses=NULL;
+    if (compact) {
+        /* JRLB uses one-based indices into a dense fallback table and
+           stores two diffuse selectors per byte for each retained face. */
+        if (len>bytes || bytes-len<2u) return;
+        unsigned entries=*(const uint16_t *)(dst+len);
+        len+=2;
+        if (entries>total || 9u*total+entries*sizeof(FallbackLight)>bytes-len) return;
+        ids=(const uint16_t *)(dst+len);
+        for (unsigned i=0;i<total;++i) if (ids[i]>entries) return;
+        len+=2u*total;
+        if (entries) fallback=(const FallbackLight *)(dst+len);
+        len+=entries*sizeof(FallbackLight);
+        responses=dst+len;
+        len+=7u*total;
+    } else if (b->magic==0x4a524c39u || diffuse) {
         if (len>bytes || bytes-len<2u) return;
         unsigned entries=*(const uint16_t *)(dst+len);
         len+=2;
@@ -196,6 +348,8 @@ void hc_relief_load(unsigned map, unsigned patches, HcBuffer *arena)
 #ifdef HC_NEAR32
     attachments=extra;
     fallback_lights=fallback;
+    fallback_ids=ids;
+    response_ids=responses;
     floor_count=regions;
     near_count=total;
     close_count=fine;
@@ -292,6 +446,30 @@ void hc_relief_projectile(const HcMatchProjectile *p, HcCollisionPoint pos, uint
     record_pulse(slot,pos,tick,p->owner,terminal);
 }
 
+/* Rotate the cooked first-person marker without changing the simulated
+   origin, the projectile path or any third-person attachment. */
+static HcCollisionPoint plasma_light(const HcMatch *m, unsigned actor,
+                                     HcCollisionPoint eye_pos, bool charge)
+{
+    if (actor>=HC_ACTORS || m->actors[actor].kind!=HC_HUMAN) return eye_pos;
+    const int16_t *v=hc_saturn_plasma_offset(charge);
+    if (!v) return eye_pos;
+    const HcMatchActor *a=&m->actors[actor];
+    jo_fixed cy=jo_cos_angle((jo_angle)a->yaw), sy=jo_sin_angle((jo_angle)a->yaw);
+    jo_fixed cp=jo_cos_angle((jo_angle)a->pitch), sp=jo_sin_angle((jo_angle)a->pitch);
+    int32_t flat=jo_fixed_mult(v[0],cp)-jo_fixed_mult(v[2],sp);
+    HcCollisionPoint at=eye_pos;
+    at.x+=jo_fixed_mult(flat,cy)-jo_fixed_mult(v[1],sy);
+    at.y+=jo_fixed_mult(flat,sy)+jo_fixed_mult(v[1],cy);
+    at.z+=jo_fixed_mult(v[0],sp)+jo_fixed_mult(v[2],cp);
+    /* A gun sprite can overlap a wall. Do not put the light behind it. */
+    HcSweepHit hit;
+    if (hc_collision_sweep(m->config.collision,eye_pos,at,(HcSweepBody){0,0},
+                           m->config.collision_scratch,&hit)!=HC_OK || hit.hit)
+        return eye_pos;
+    return at;
+}
+
 void hc_relief_events(const HcMatchEvents *events, const HcMatch *match)
 {
     if (!bank) return;
@@ -334,6 +512,7 @@ void hc_relief_events(const HcMatchEvents *events, const HcMatch *match)
         } else if (e->kind==HC_MATCH_SUPERCOMBINE) slot=SUPERCOMBINE;
         else if (e->kind==HC_MATCH_DETONATED && e->weapon==HC_ROCKET_LAUNCHER) slot=ROCKET;
         else continue;
+        if (slot==HC_PLASMA_PISTOL) pos=plasma_light(match,e->actor,pos,false);
         record_pulse(slot,pos,tick,e->actor,false);
     }
     /* Grenades have their own projectile attachments. Use the final
@@ -353,7 +532,8 @@ void hc_relief_events(const HcMatchEvents *events, const HcMatch *match)
         const HcMatchWeapon *w=&a->weapons[a->active_weapon];
         HcCollisionPoint origin;
         if (w->id==HC_PLASMA_PISTOL && w->charge_ticks>trigger->charge_ticks &&
-            hc_match_camera(match,(uint8_t)i,&origin)==HC_OK) pulse(OVERCHARGE,origin,tick);
+            hc_match_camera(match,(uint8_t)i,&origin)==HC_OK)
+            pulse(OVERCHARGE,plasma_light(match,i,origin,true),tick);
     }
 }
 
@@ -404,21 +584,22 @@ void hc_relief_batch(uint32_t offset)
 }
 
 static inline unsigned magnitude(int x) { return x<0 ? (unsigned)-x : (unsigned)x; }
-static unsigned unit(int v[3])
+static unsigned unit(int v[3], unsigned radius)
 {
 
     /* Inputs are bounded to a local light or eye neighborhood. */
     unsigned sum=(unsigned)(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+    /* A corner of the bounding cube can lie outside the sphere.
+       Reject it before either divide. All radii fit in 12 bits plus one. */
+    if (radius && sum>=radius*radius) return 0;
     unsigned m=jo_sqrt(sum);
     if (!m) return 0;
-    JO_SH2_DVSR=(int)m;
-    JO_SH2_DVDNT=32768;
-    unsigned inv=(unsigned)JO_SH2_DVDNT;
+    unsigned inv=(unsigned)jo_int_div(32768,(int)m);
     for (int i=0;i<3;i++) v[i]=(v[i]*(int)inv)>>8;
     return m;
 }
 
-static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_t original, const ReliefPatch *detail, const int16_t *crop, uint16_t *defer)
+static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_t original, const ReliefPatch *detail, const int16_t *crop, uint16_t *defer, const uint16_t *baked)
 {
     /* The caller already admitted id against the same patch bank. */
     if (!bank) return original;
@@ -444,9 +625,15 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
                Static shading stays baked. Never transfer the larger palette. */
             if (!pulse_count || !fallback_lights) return original;
             unsigned n=near_ids[id]-1u;
-            if (n>=near_count || !fallback_lights[n].color[0]) return original;
+            if (n>=near_count) return original;
+            unsigned row=n;
+            if (fallback_ids) {
+                if (!fallback_ids[n]) return original;
+                row=fallback_ids[n]-1u;
+            }
+            if (!fallback_lights[row].color[0]) return original;
             p=&near_pool[n].record;
-            base_light=fallback_lights+n;
+            base_light=fallback_lights+row;
 #else
             return original;
 #endif
@@ -467,8 +654,8 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
     if (extent>1024u || !(p->key[0]|p->key[1]|p->key[2])) spec=0;
     else if (extent>512u) spec=spec*(1024u-extent)>>9;
     if (!spec && !pulse_count) return original;
-    int light[3]={0,0,0};
-    unsigned power=0, rgb[3]={0,0,0}, contributors=0;
+    HcSurfaceLamp lamps[4];
+    unsigned count=0, contributors=0;
     for (unsigned j=0;j<pulse_count;j++) {
         const Pulse *q=&pulses[j];
         unsigned radius=q->lamp.radius;
@@ -480,31 +667,27 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
             if (magnitude(d[i])>=radius) break;
         }
         if (i<3) continue;
-        unsigned dist=unit(d);
+        unsigned dist=unit(d,radius);
         if (!dist || dist>=radius) continue;
-        unsigned k=((256u-((dist<<8)/radius))*q->gain)>>8;
+        unsigned k=((256u-(unsigned)jo_int_div((int)(dist<<8),(int)radius))*q->gain)>>8;
         if (!k) continue;
-        bool shared=power && d[0]==light[0] && d[1]==light[1] && d[2]==light[2];
-        if (!shared && k<=power) continue;
-        if (!shared) contributors=0;
-        if (k>power) power=k;
-        contributors|=1u<<q->slot;
+        HcSurfaceLamp *lamp=&lamps[count++];
+        lamp->slots=1u<<q->slot;
         for (i=0;i<3;i++) {
-            light[i]=d[i];
-            unsigned value=(q->lamp.rgb[i]*k)>>8;
-            rgb[i]=shared ? rgb[i]+value : value;
+            lamp->direction[i]=d[i];
+            lamp->rgb[i]=(q->lamp.rgb[i]*k)>>8;
         }
         if (q->flash) {
             const SourceLight *flash=&bank->lamps[QUICKFLASH];
             if (dist<flash->radius) {
-                unsigned f=((256u-((dist<<8)/flash->radius))*q->flash)>>8;
-                if (f) contributors|=1u<<QUICKFLASH;
+                unsigned f=((256u-(unsigned)jo_int_div((int)(dist<<8),flash->radius))*q->flash)>>8;
+                if (f) lamp->slots|=1u<<QUICKFLASH;
                 /* Sum energy before reducing to the destination RGB555. */
-                for (i=0;i<3;i++) rgb[i]+=(flash->rgb[i]*f)>>8;
+                for (i=0;i<3;i++) lamp->rgb[i]+=(flash->rgb[i]*f)>>8;
             }
         }
     }
-    if (!spec && !power) return original;
+    if (!spec && !count) return original;
 #ifdef HC_NEAR32
     if (base_light) {
         if (defer) {
@@ -518,7 +701,7 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
 #endif
         ++evaluated;
     if (spec) {
-        if (!unit(view)) spec=0;
+        if (!unit(view,0)) spec=0;
         else if (attachments) {
             /* A clipped floor can cover the screen with its center behind
                the eye. Fade the center's highlight by squared alignment
@@ -533,13 +716,45 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
         }
         if (spec) {
             for (unsigned i=0;i<3;i++) view[i]+=p->key[i];
-            if (!unit(view)) spec=0;
+            if (!unit(view,0)) spec=0;
         }
     }
-    uint16_t table[16]={0};
+    /* With no lamp, even a fully aligned highlight of strength four
+       rounds to zero in every RGB555 channel (4*255 < 1024). Keep the
+       admission budget and statistics identical to a full evaluation. */
+    if (!count && spec<=4u) {
+        ++hc_relief_stats[2];
+        return original;
+    }
+    PaletteResult *entry=NULL;
+    uint16_t local[16];
+    uint16_t *table=local;
     unsigned diff=0, changed=0;
+    if (count<=1u) {
+        entry=recent+((id^(id>>4))&15u);
+        table=entry->palette;
+        if (same_inputs(entry,p,id,base_light!=NULL,spec,view,count ? lamps : NULL)) {
+            diff=entry->different;
+            contributors=entry->contributors;
+            changed=contributors!=0;
+            ++hc_palette_reused;
+            goto submit_palette;
+        }
+    }
+    memset(table,0,sizeof(local));
+    const uint8_t *selectors=NULL;
+    const ReliefPatch *material=NULL;
+#ifdef HC_NEAR32
+    if (count && !detail && response_ids) {
+        unsigned n=near_ids[id]-1u;
+        if (n<near_count) {
+            selectors=response_ids+7u*n;
+            material=&near_pool[n].record;
+        }
+    }
+#endif
     for (unsigned i=0;i<14;i++) {
-        unsigned c=base_light ? base_light->color[i] : p->color[i];
+        unsigned c=base_light ? base_light->color[i] : baked ? baked[i+1] : p->color[i];
         if (!(c&32768u)) continue;
         unsigned channel=i;
         if (base_light) {
@@ -548,25 +763,50 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
             if (channel>=14u) { table[i+1]=(uint16_t)c; continue; }
         }
         const int8_t *n=p->normal[channel];
-        int s=0,d=0;
+        int s=0;
         if (spec) {
             s=n[0]*view[0]+n[1]*view[1]+n[2]*view[2];
+            /* For dot <= 3/4 the sixteenth power times 255 is below 3.
+               This shortcut cannot be used when lamp energy participates
+               in the same rounding operation. */
+            if (!count && s<=12288) {
+                table[i+1]=(uint16_t)c;
+                continue;
+            }
             if (s<0) s=0;
             if (s>16384) s=16384;
             for (unsigned j=0;j<4;j++) s=(s*s)>>14;
             s=(s*spec)>>14;
         }
-        if (power) {
-            d=n[0]*light[0]+n[1]*light[1]+n[2]*light[2];
-            if (d<0) d=0;
+        if (!count) {
+            unsigned out=c;
+            if (s>4) {
+                unsigned r=(c&31u)+((s*p->tint[0]+1024)>>11);
+                unsigned g=((c>>5)&31u)+((s*p->tint[1]+1024)>>11);
+                unsigned b=((c>>10)&31u)+((s*p->tint[2]+1024)>>11);
+                out=32768u|(r>31u?31u:r)|((g>31u?31u:g)<<5)|((b>31u?31u:b)<<10);
+                diff|=out^c;
+            }
+            table[i+1]=(uint16_t)out;
+            continue;
+        }
+        unsigned energy[3];
+        unsigned lit=hc_surface_energy(lamps,count,n,energy);
+        /* Static lighting and specular use the existing hardware color.
+           An additional light hits the material before static shadowing. */
+        unsigned response=baked ? p->color[i] : c;
+        if (lit && selectors) {
+            unsigned pair=selectors[i>>1];
+            unsigned key=(i&1u) ? pair&15u : pair>>4;
+            if (key<14u) response=material->color[key];
         }
         unsigned out=32768;
         for (unsigned j=0;j<3;j++) {
             unsigned v=(c>>(j*5))&31;
-            unsigned add=(s*p->tint[j]+((d*rgb[j]*v)>>11)+1024)>>11;
-            if (d) {
+            unsigned add=(s*p->tint[j]+((energy[j]*((response>>(j*5))&31u))>>11)+1024)>>11;
+            if (lit) {
                 unsigned base=v+((s*p->tint[j]+1024)>>11);
-                if (base<31 && v+add>base) changed=1;
+                if (base<31 && v+add>base) { changed=1; contributors|=lit; }
             }
             v+=add;
             out|=(v>31?31:v)<<(j*5);
@@ -574,6 +814,11 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
         table[i+1]=(uint16_t)out;
         diff|=out^c;
     }
+    if (entry) {
+        entry->different=diff;
+        entry->contributors=contributors;
+    }
+submit_palette:
     hc_relief_stats[2]++;
     if (!diff) return original;
     hc_relief_stats[3]++;
@@ -600,7 +845,16 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
 
 uint16_t hc_relief_bind(uint16_t id, uint16_t original, uint16_t *destination)
 {
-    return bind_record(id,original,NULL,NULL,destination);
+    /* During quiet frames a base patch with no relief record cannot
+       change its palette. Avoid opening the lighting loop for every
+       visible face. Keep adjacent reuse scoped to the last ID. */
+    if (!bank) return original;
+    if (!pulse_count && id!=last_id && (evaluated>=24u || !lookup[id])) {
+        last_id=id;
+        last_palette=original;
+        return original;
+    }
+    return bind_record(id,original,NULL,NULL,destination,NULL);
 }
 
 #ifdef HC_NEAR32
@@ -610,7 +864,7 @@ void hc_relief_finish_batch(void)
     for (unsigned i=0;i<pending_count && used<24u && fallback_evaluated<8u;++i) {
         const PendingLight *request=pending_lights+i;
         uint16_t *out=request->destination;
-        *out=bind_record(request->id,*out,NULL,NULL,NULL);
+        *out=bind_record(request->id,*out,NULL,NULL,NULL,NULL);
     }
     pending_count=0;
     last_id=0xffff;
@@ -642,20 +896,20 @@ const uint32_t *hc_near_lookup(uint16_t id)
 
 /* Called only after a successful near lookup. A missing crop uses the
    original 32-square tile, with its own matching palette and normal table. */
-const uint32_t *hc_close_lookup(uint16_t id)
+bool hc_close_present(uint16_t id)
 {
-    if (!close_count) return NULL;
+    if (!close_count) return false;
     unsigned n=near_ids[id];
-    if (!n || n>near_count) return NULL;
+    if (!n || n>near_count) return false;
     unsigned k=close_ids[n-1];
-    return k && k<=close_count ? close_pool[k-1].clut_and_pixels : NULL;
+    return k && k<=close_count;
 }
 
 uint16_t hc_near_light(uint16_t id, uint16_t original, bool close_crop,
                        const PackedPatchCoord *corners, bool quad)
 {
     unsigned n=near_ids[id]-1;
-    const ReliefPatch *p=close_crop ? &close_pool[close_ids[n]-1].record : &near_pool[n].record;
+    const ReliefPatch *p=close_crop ? (const ReliefPatch *)close_data(close_ids[n]-1u) : &near_pool[n].record;
     if (!p->color[0] || (!pulse_count && !p->specular)) return original;
     int16_t sample[3];
     const int16_t *crop=NULL;
@@ -668,7 +922,10 @@ uint16_t hc_near_light(uint16_t id, uint16_t original, bool close_crop,
             if (detail_key[j]==p) return detail_clut[j];
     /* A detail palette has different indices from the same ID's fallback. */
     last_id=0xffff;
-    uint16_t result=bind_record(id,original,p,crop,NULL);
+    const uint16_t *baked=NULL;
+    if (bank->magic==0x4a524c41u || bank->magic==0x4a524c42u || bank->magic==0x4a524c43u)
+        baked=close_crop ? (const uint16_t *)(close_data(close_ids[n]-1u)+21u) : near_pool[n].palette;
+    uint16_t result=bind_record(id,original,p,crop,NULL,baked);
     if (!pulse_count && result!=original && detail_count<DETAIL_PALETTES) {
         detail_key[detail_count]=p;
         detail_clut[detail_count++]=result;

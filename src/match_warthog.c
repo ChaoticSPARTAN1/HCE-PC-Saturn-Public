@@ -488,6 +488,37 @@ static int alloc_vehicle_projectile(HcMatch *match, const uint32_t fresh[3]) {
     return recycle;
 }
 
+/* Rotate one plane of a bind-space point about its own node. */
+static HC_MW_COLD bool rotate_mount(int32_t *x, int32_t *y, int32_t px, int32_t py, uint16_t angle)
+{
+    if (!angle) return true;
+    const int32_t c = v_sine((uint16_t)(angle + 16384u)), s = v_sine(angle);
+    const int64_t dx = (int64_t)*x - px, dy = (int64_t)*y - py;
+    const int64_t rx = px + (c * dx - s * dy) / HC_SWEEP_ONE;
+    const int64_t ry = py + (s * dx + c * dy) / HC_SWEEP_ONE;
+    if (rx < INT32_MIN || rx > INT32_MAX || ry < INT32_MIN || ry > INT32_MAX) return false;
+    *x = (int32_t)rx;
+    *y = (int32_t)ry;
+    return true;
+}
+
+static HC_MW_COLD HcStatus vehicle_muzzle(const HcWarthogMotion *pose, const HcVehicleWeaponRules *w,
+                                         unsigned index, bool articulated, HcCollisionPoint *out)
+{
+    if (!w->muzzle_count) return HC_MISSING_SOURCE;
+    if (w->muzzle_count > 1u + sizeof w->muzzle_extra / sizeof w->muzzle_extra[0] ||
+        index >= w->muzzle_count) return HC_INTEGRITY;
+    HcCollisionPoint p = index ? w->muzzle_extra[index - 1u] : w->muzzle;
+    /* Match the pre-recoil hull transform. Rigid wing guns inherit chassis pitch only once. */
+    if (articulated &&
+        (!rotate_mount(&p.x, &p.z, w->pitch_pivot.x, w->pitch_pivot.z, (uint16_t)pose->turret_pitch) ||
+         !rotate_mount(&p.x, &p.y, w->yaw_pivot.x, w->yaw_pivot.y, (uint16_t)(pose->turret_yaw - pose->yaw))))
+        return HC_CAPACITY;
+    if (!rotate_mount(&p.y, &p.z, 0, 0, (uint16_t)pose->roll) ||
+        !rotate_mount(&p.x, &p.z, 0, 0, (uint16_t)pose->pitch)) return HC_CAPACITY;
+    return hc_warthog_offset(pose->position, pose->yaw, p, out);
+}
+
 HC_MW_COLD HcStatus hc_match_vehicle_fire(HcMatch *match, unsigned actor_slot, bool secondary,
                                           HcVehicleStepResult *result_opt)
 {
@@ -509,17 +540,12 @@ HC_MW_COLD HcStatus hc_match_vehicle_fire(HcMatch *match, unsigned actor_slot, b
     if (*wait_q16) return HC_OK;
 
     const HcVehicleClass vclass = (HcVehicleClass)car->source->chassis.vehicle_class;
-    uint16_t aim_yaw = (seat == HC_VSEAT_GUNNER || vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET) ?
-        car->motion.turret_yaw : car->motion.yaw;
-    int16_t aim_pitch = (seat == HC_VSEAT_GUNNER || vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET) ?
-        car->motion.turret_pitch : (vclass == HC_VCLASS_BANSHEE ? car->motion.pitch : 0);
-    HcCollisionPoint local_muzzle = w->muzzle;
-    if (!secondary && (vclass == HC_VCLASS_GHOST || vclass == HC_VCLASS_BANSHEE) && local_muzzle.y == 0) {
-        /* Alternate left/right wing plasma cannons on Ghost & Banshee. */
-        local_muzzle.y = (match->tick & 4u) ? 22000 : -22000;
-    }
+    const bool articulated = seat == HC_VSEAT_GUNNER || vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET;
+    const uint16_t aim_yaw = articulated ? car->motion.turret_yaw : car->motion.yaw;
+    const int16_t aim_pitch = articulated ? car->motion.turret_pitch : (vclass == HC_VCLASS_BANSHEE ? car->motion.pitch : 0);
+    uint8_t *muzzle = secondary ? &car->secondary_muzzle : &car->primary_muzzle;
     HcCollisionPoint origin;
-    HcStatus status = hc_warthog_offset(car->motion.position, aim_yaw, local_muzzle, &origin);
+    HcStatus status = vehicle_muzzle(&car->motion, w, *muzzle, articulated, &origin);
     if (status != HC_OK) return status;
 
     const uint8_t veh_wep = (uint8_t)hc_match_vehicle_weapon_id(car, secondary);
@@ -564,12 +590,18 @@ HC_MW_COLD HcStatus hc_match_vehicle_fire(HcMatch *match, unsigned actor_slot, b
         };
         fresh[(unsigned)slot_idx >> 5] |= UINT32_C(1) << ((unsigned)slot_idx & 31u);
     }
+    if (!(fresh[0] | fresh[1] | fresh[2])) return HC_OK;
+    if (++*muzzle == w->muzzle_count) *muzzle = 0;
     *wait_q16 = w->interval_q16;
     if (result_opt) {
-        if (secondary) result_opt->fired_secondary = 1;
-        else result_opt->fired_primary = 1;
+        if (secondary) {
+            result_opt->fired_secondary = 1;
+            result_opt->secondary_origin = origin;
+        } else {
+            result_opt->fired_primary = 1;
+            result_opt->primary_origin = origin;
+        }
         result_opt->weapon_id = w->weapon_id;
-        result_opt->muzzle_origin = origin;
     }
     return HC_OK;
 }

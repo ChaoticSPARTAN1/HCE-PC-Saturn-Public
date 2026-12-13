@@ -305,6 +305,7 @@ static void test_weapfx_1p_flashes_and_plasma_fx(void)
     const int sprites_before = jo_sprite_count();
     assert(hc_saturn_muzzle_open(1u, HC_XBOX, 0x3ffu, NULL) == HC_OK);
     assert(hc_saturn_muzzle_ready());
+    assert(!hc_saturn_plasma_offset(true));
     assert(mock_malloc_calls == 0u); /* 0 bytes High WRAM heap! */
     assert(jo_sprite_count() == sprites_before + 1);
     assert((hc_saturn_muzzle_weapon_mask() & (1u << HC_FLAMETHROWER)) == 0u);
@@ -847,8 +848,33 @@ static void test_first_flame_contact(void)
     assert(recorded_paint_count == 0u);
 }
 
+static void test_light_offsets(void)
+{
+    static uint8_t buf[65536];
+    uint32_t n = build_test_weapfx_bank(buf, sizeof(buf));
+    mock_disc_data = buf;
+    mock_disc_bytes = n + 24u;
+    put_be16(buf + 4, 2u);
+    put_be32(buf + 12, n + 24u);
+    for (unsigned i = 0; i < 12; ++i) put_be16(buf + n + i * 2u, i + 1u);
+    put_be32(buf + 16, hc_map_crc32(buf + 20, n + 4u));
+    assert(hc_saturn_muzzle_open(2u, HC_PC, 0x3ffu, NULL) == HC_OK);
+    assert(hc_saturn_plasma_offset(false)[0] == 7);
+    assert(hc_saturn_plasma_offset(true)[2] == 12);
+    hc_saturn_muzzle_close();
+    assert(!hc_saturn_plasma_offset(false));
+    assert(hc_saturn_muzzle_open(1u, HC_XBOX, 0x3ffu, NULL) == HC_OK);
+    assert(hc_saturn_plasma_offset(false)[0] == 1);
+    assert(hc_saturn_plasma_offset(true)[2] == 6);
+    hc_saturn_muzzle_close();
+    put_be16(buf + n, 0u);
+    put_be32(buf + 16, hc_map_crc32(buf + 20, n + 4u));
+    assert(hc_saturn_muzzle_open(1u, HC_XBOX, 0x3ffu, NULL) == HC_INTEGRITY);
+}
+
 int main(void)
 {
+    test_light_offsets();
     test_first_flame_contact();
     test_weapfx_1p_flashes_and_plasma_fx();
     test_rocket_owned_smoke_and_flamethrower_fix();

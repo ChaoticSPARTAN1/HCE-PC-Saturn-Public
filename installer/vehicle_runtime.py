@@ -7,7 +7,9 @@ from .cache_reader import SourceError
 from .gameplay_runtime import NTSC_TICKS
 from .gameplay_vehicle_sprites import DIRECTIONS, FRAME, HEADER, MAX_HEIGHT, MAX_WIDTH, _sha
 from .gameplay_vehicle_sources import (
+    MOUNT_LAYOUT,
     MULTIPLAYER_VARIANTS,
+    TRIGGER_MARKERS,
     VEHICLE_GRAVITY,
     WARTHOG_VARIANTS,
     vehicle_rules_lines,
@@ -121,7 +123,25 @@ def _weapon_id_for_trigger(variant, trigger_index, explosive):
     return 5  # HC_PLASMA_RIFLE (Ghost / Gun Turret)
 
 
-def _vehicle_weapon_entry(source, trigger, trigger_index, muzzle):
+def _mount_fields(weapon, index, count, pivots, fixed):
+    trigger = weapon["triggers"][index]
+    positions = trigger.get("bind_positions") or ()
+    nodes = weapon.get("mount_pivots")
+    if (trigger.get("marker") != TRIGGER_MARKERS[index] or len(positions) != count
+            or not isinstance(nodes, dict) or set(nodes) != set(pivots)):
+        raise SourceError("MISSING_SOURCE", "Prepare game assets again to bind original vehicle trigger markers")
+    xyz = [fixed(position) for position in positions]
+    if len(set(xyz)) != count or "{0,0,0}" in xyz:
+        raise SourceError("INTEGRITY", "Original vehicle trigger positions collapse at runtime precision")
+    fields = [f".muzzle = {xyz[0]}", f".muzzle_count = {count}"]
+    if count > 1:
+        fields.append(".muzzle_extra = {" + ", ".join(xyz[1:]) + "}")
+    for axis, name in zip(("yaw", "pitch"), pivots):
+        fields.append(f".{axis}_pivot = {fixed(nodes[name])}")
+    return ", ".join(fields)
+
+
+def _vehicle_weapon_entry(source, trigger, trigger_index, mount_fields):
     def q16(value):
         return round(value * 65536)
 
@@ -134,7 +154,7 @@ def _vehicle_weapon_entry(source, trigger, trigger_index, muzzle):
     impulse = round(dmg["acceleration"][0] * 65536 / NTSC_TICKS) if explosive else 0
     spread = round(trigger["spread"][1] * 65536 / math.tau)
     return (
-        f"{{{q16(muzzle[0])},{q16(muzzle[1])},{q16(muzzle[2])}}}",
+        mount_fields,
         int(trigger["interval_q16"]),
         q16(proj["initial_velocity"]),
         q16(proj["effective_range"]),
@@ -359,19 +379,17 @@ def warthog_drive_header(report, maps, supports=None):
             else:
                 passenger_cam_spec = None
                 passenger_cam = "{0,0,0}"
-            muzzle_anchor = gunner["bind_position"] if gunner else driver["bind_position"]
-            muzzle = [muzzle_anchor[0] + source["bounding_radius"], muzzle_anchor[1], muzzle_anchor[2]]
-            primary_ref = secondary_ref = None
-            mounted = source.get("weapons") or ()
-            if mounted:
-                trigs = mounted[0]["triggers"]
-                if trigs:
-                    wkey = _vehicle_weapon_entry(source, trigs[0], 0, muzzle)
-                    primary_ref = weapon_defs.setdefault(wkey, len(weapon_defs))
-                if len(trigs) > 1:
-                    wkey2 = _vehicle_weapon_entry(source, trigs[1], 1, muzzle)
-                    secondary_ref = weapon_defs.setdefault(wkey2, len(weapon_defs))
             vclass = source.get("vehicle_class", "HC_VCLASS_WARTHOG")
+            counts, pivots = MOUNT_LAYOUT[vclass]
+            mounted = source.get("weapons") or ()
+            if len(mounted) != 1 or len(mounted[0]["triggers"]) != len(counts):
+                raise SourceError("MISSING_SOURCE", "Original vehicle weapon inventory differs")
+            refs = [None, None]
+            for i, count in enumerate(counts):
+                mount_fields = _mount_fields(mounted[0], i, count, pivots, fixed)
+                wkey = _vehicle_weapon_entry(source, mounted[0]["triggers"][i], i, mount_fields)
+                refs[i] = weapon_defs.setdefault(wkey, len(weapon_defs))
+            primary_ref, secondary_ref = refs
             splatter = (
                 round(source["movement"]["maximum forward speed"] * 65536 / 2)
                 if vclass != "HC_VCLASS_TURRET" else 0
@@ -400,7 +418,7 @@ def warthog_drive_header(report, maps, supports=None):
          flesh, shield, b_in, b_out, b_core, b_imp, spread, pellets, explosive, wid) = wkey
         lines.append(
             f"static const HcVehicleWeaponRules vehicle_weapon_{windex} = {{"
-            f".muzzle = {muzzle_s}, .interval_q16 = {interval_q16}u, "
+            f"{muzzle_s}, .interval_q16 = {interval_q16}u, "
             f".velocity = {velocity}, .range = {rng}, .gravity = {gravity}, .radius = {radius}, "
             f".damage_min = {dmin}, .damage_max = {dmax}, .damage_base = {dbase}, "
             f".flesh_modifier = {flesh}, .shield_modifier = {shield}, "

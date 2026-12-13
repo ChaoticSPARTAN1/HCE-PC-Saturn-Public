@@ -10,7 +10,8 @@ typedef struct {
 } HcFloorRegion;
 const HcFloorRegion *hc_relief_floor(unsigned view, const uint16_t **links);
 const uint32_t *hc_near_lookup(uint16_t id);
-const uint32_t *hc_close_lookup(uint16_t id);
+bool hc_close_present(uint16_t id);
+const uint32_t *hc_close_pixels(uint16_t id);
 uint16_t hc_near_light(uint16_t id, uint16_t original, bool close_crop,
                        const PackedPatchCoord *corners, bool quad);
 #endif

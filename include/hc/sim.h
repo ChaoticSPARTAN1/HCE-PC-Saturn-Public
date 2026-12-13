@@ -280,7 +280,7 @@ typedef struct {
     uint8_t actor, target, weapon, grenade, material, effect_variant, weapon_slot, damage_flags;
     /* World impact normal faces the approach side and is scaled by 32767. */
     int16_t impact_normal[3];
-    uint8_t weapon_presented, team, pickup_kind, vehicle_weapon;
+    uint8_t weapon_presented, team, pickup_kind, vehicle_weapon, reload_partial;
 } HcMatchEvent;
 
 typedef struct { HcMatchEvent *items; size_t capacity, count; } HcMatchEvents;

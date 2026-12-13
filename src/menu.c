@@ -5,6 +5,23 @@
 static const char keyboard[]="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-. ";
 static const uint8_t scores[5]={5,10,15,25,50};
 static const uint8_t ctf_scores[5]={1,3,5,10,15};
+/* The original timed King and Oddball presets use two minutes. Keep the
+   shorter playtest choices in seconds, as used by the HUD and match rules. */
+static const uint8_t timed_scores[]={5,10,15,25,50,2*60};
+
+static unsigned score_choices(const HcMenuState *s, const uint8_t **limits) {
+    if (s->options.mode == HC_GAME_CTF) {
+        *limits = ctf_scores;
+        return sizeof(ctf_scores) / sizeof(ctf_scores[0]);
+    }
+    if (s->game_variant == HC_MENU_GAME_KOTH || s->game_variant == HC_MENU_GAME_ODDBALL) {
+        *limits = timed_scores;
+        return sizeof(timed_scores) / sizeof(timed_scores[0]);
+    }
+    *limits = scores;
+    return sizeof(scores) / sizeof(scores[0]);
+}
+
 static const HcMenuPresentation qualities[6]={
     {4,2,0,0,0},{4,2,0,1,0},{4,2,1,1,1},
     {2,1,1,2,1},{1,1,1,2,2},{0,0,1,2,2}
@@ -108,9 +125,10 @@ static HcStatus valid(const HcMenuState *s) {
        s->options.suicide>1 || s->options.ladders>1 || s->options.pistol_mode>1 || s->options.radial_weapon_cycle>1 ||
        s->presentation.vehicle_detail>4 || s->presentation.reference_view_scale>2 ||
        s->presentation.surface_detail>1 || s->presentation.effects>2 || s->presentation.decals>2) return HC_INTEGRITY;
-    const uint8_t *limits=s->options.mode==HC_GAME_CTF ? ctf_scores : scores;
-    for(i=0;i<5 && limits[i]!=s->options.score_limit;++i) {}
-    if(i==5) return HC_INTEGRITY;
+    const uint8_t *limits;
+    const unsigned count = score_choices(s, &limits);
+    for(i=0;i<count && limits[i]!=s->options.score_limit;++i) {}
+    if(i==count) return HC_INTEGRITY;
     for(i=0;i<HC_MENU_SCREEN_COUNT;++i) if(hc_menu_row_count((HcScreen)i) && s->row[i]>=hc_menu_row_count((HcScreen)i)) return HC_INTEGRITY;
     for(i=0;i<HC_HUMANS;++i) if(!name_valid(s->profiles[i].name) || s->profiles[i].color>=HC_MENU_COLORS ||
         s->control_options[i].aim_slowdown>1 || s->control_options[i].auto_vertical>1 ||
@@ -359,9 +377,10 @@ static void change_quick(HcMenuState *s,unsigned row,int delta) {
         break;
     case 3:if((delta<0 && s->options.difficulty) || (delta>0 && s->options.difficulty<3)) s->options.difficulty=(uint8_t)(s->options.difficulty+delta);break;
     case 4:{
-        const uint8_t *limits=s->options.mode==HC_GAME_CTF ? ctf_scores : scores;
-        for(i=0;i<5 && limits[i]!=s->options.score_limit;++i) {}
-        if((delta<0 && i) || (delta>0 && i<4)) s->options.score_limit=limits[(int)i+delta];
+        const uint8_t *limits;
+        const unsigned count = score_choices(s, &limits);
+        for(i=0;i<count && limits[i]!=s->options.score_limit;++i) {}
+        if((delta<0 && i) || (delta>0 && i+1<count)) s->options.score_limit=limits[(int)i+delta];
         break;
     }
     case 5:weapon=s->options.gun1;do weapon=(int)cycle((unsigned)weapon,delta,HC_WEAPONS);while(weapon==s->options.gun2);s->options.gun1=(HcWeaponId)weapon;break;

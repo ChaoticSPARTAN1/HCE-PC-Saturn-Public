@@ -16,8 +16,77 @@ static void expect(const VoiceLog *log, unsigned i, unsigned cue, unsigned liste
     assert(log->items[i].cue == cue && log->items[i].listeners == listeners);
 }
 
+static void return_during_respawn(void)
+{
+    const HcMatchRules rules = {.tick_hz = 30};
+    HcMatch match = {.config = {.rules = &rules, .variant = HC_MODE_CTF}, .phase = HC_MATCH_RUNNING};
+    HcMatchVoiceState state = {0};
+    HcMatchEvent items[2] = {0};
+    HcMatchEvents events = {items,2,0};
+    VoiceLog log = {0};
+    match.actors[0] = (HcMatchActor){.kind = HC_HUMAN, .respawn_at = 1276};
+    match.actors[1] = (HcMatchActor){.kind = HC_HUMAN, .alive = 1};
+    /* A return occurs between the second and last beep, on the same
+       timeline as a carrier death in a controller-driven match. */
+    for (match.tick = 1186; match.tick < 1300; ++match.tick) {
+        events.count = 0;
+        if (match.tick == 1219) {
+            events.count = 1;
+            items[0] = (HcMatchEvent){.kind = HC_MATCH_FLAG_RETURNED, .team = 1};
+        } else if (match.tick == 1276) {
+            match.actors[0].alive = 1;
+            events.count = 1;
+            items[0] = (HcMatchEvent){.kind = HC_MATCH_SPAWNED, .actor = 0};
+        }
+        hc_match_voice_tick(&state,&match,&events,record,&log);
+    }
+    assert(log.count == 5 && state.pending_returns == 0);
+    for (unsigned i=0; i<3; ++i) {
+        expect(&log,i,HC_VOICE_RESPAWN_COUNTDOWN,1);
+        assert(log.items[i].tick == 1186u + 30u*i);
+    }
+    expect(&log,3,HC_VOICE_RESPAWN,1);
+    expect(&log,4,HC_VOICE_BLUE_FLAG_RETURNED,3);
+    assert(log.items[4].tick == 1283);
+
+    /* A retake by red cancels the blue return, even during player two's countdown. */
+    log.count = 0;
+    match.actors[1].alive = 0;
+    match.actors[1].respawn_at = match.tick + 110;
+    items[0] = (HcMatchEvent){.kind = HC_MATCH_FLAG_RETURNED, .team = 1};
+    events.count = 1;
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    assert(log.count == 0 && state.pending_returns == 2);
+    ++match.tick;
+    items[0] = (HcMatchEvent){.kind = HC_MATCH_FLAG_TAKEN, .team = 0};
+    match.flags[1].state = HC_FLAG_CARRIED;
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    assert(log.count == 1 && !state.pending_returns);
+    expect(&log,0,HC_VOICE_RED_FLAG_TAKEN,3);
+
+    /* A dead bot cannot postpone a human listener's call. */
+    match.actors[1].kind = HC_BOT;
+    items[0] = (HcMatchEvent){.kind = HC_MATCH_FLAG_RETURNED, .team = 0};
+    ++match.tick;
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    expect(&log,1,HC_VOICE_RED_FLAG_RETURNED,1);
+
+    /* Returns held for a spawn must not follow the end of the match. */
+    match.actors[1].kind = HC_HUMAN;
+    ++match.tick;
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    assert(state.pending_returns == 1);
+    match.phase = HC_MATCH_FINISHED;
+    events.count = 0;
+    ++match.tick;
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    expect(&log,2,HC_VOICE_GAME_OVER,3);
+    assert(!state.pending_returns && log.count == 3);
+}
+
 int main(void)
 {
+    return_during_respawn();
     const HcMatchRules rules = {.tick_hz = 30};
     HcMatch match = {.config.rules = &rules, .phase = HC_MATCH_RUNNING};
     HcMatchVoiceState state = {0};
@@ -263,19 +332,19 @@ int main(void)
         state = (HcMatchVoiceState){0};
         log.count = 0;
         match.config.variant = (HcMatchVariant)mode;
-        match.config.score_limit = 65;
-        match.actors[0].score = 5;
+        match.config.score_limit = 120;
+        match.actors[0].score = 60;
         hc_match_voice_tick(&state,&match,&events,record,&log);
         expect(&log,0,HC_VOICE_ONE_MINUTE_TO_WIN,3);
         expect(&log,1,HC_VOICE_COUNTDOWN_TIMER_END,3);
         match.tick++;
         hc_match_voice_tick(&state,&match,&events,record,&log);
         assert(log.count == 2);
-        match.actors[0].score = 35;
+        match.actors[0].score = 90;
         hc_match_voice_tick(&state,&match,&events,record,&log);
         expect(&log,2,HC_VOICE_THIRTY_SECONDS_TO_WIN,3);
         expect(&log,3,HC_VOICE_COUNTDOWN_TIMER_END,3);
-        match.actors[0].score = 65;
+        match.actors[0].score = 120;
         hc_match_voice_tick(&state,&match,&events,record,&log);
         assert(log.count == 4);
         match.actors[0].score = 0;
@@ -299,6 +368,19 @@ int main(void)
         match.tick++;
         hc_match_voice_tick(&state,&match,&events,record,&log);
     }
+    /* The next tick may already be contested. Do not require a spare
+       uncontested tick between the control call and the first challenger. */
+    HcMatchVoiceState edge = state;
+    match.actors[2].position = (HcCollisionPoint){-10,0,0};
+    ++match.tick;
+    hc_match_voice_tick(&edge,&match,&events,record,&log);
+    expect(&log,1,HC_VOICE_HILL_CONTESTED,3);
+    ++match.tick;
+    hc_match_voice_tick(&edge,&match,&events,record,&log);
+    assert(log.count == 2);
+    match.tick -= 2;
+    match.actors[2].position = (HcCollisionPoint){500,0,0};
+    log.count = 1;
     expect(&log,0,HC_VOICE_HILL_CONTROLLED,3);
     match.tick++;
     hc_match_voice_tick(&state,&match,&events,record,&log);

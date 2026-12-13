@@ -126,6 +126,14 @@ static void __attribute__((interrupt_handler)) vertical_end_interrupt(void)
     __jo_core_restore_scu_mask();
 }
 
+/* VBlank-in prepares VDP2 for the scan beginning at VBlank-out.
+   Only a flip already requested from VDP1 can join that scan. A completed
+   draw in ready_tag still has to wait for its manual flip request. */
+int hc_saturn_scene_on_next_scan(uint32_t tag)
+{
+    return !tag || flip_tag == tag || hc_render_published_tag >= tag;
+}
+
 static HcStatus fail(HcStatus status)
 {
     scene.fault = status;
@@ -469,10 +477,16 @@ static inline __attribute__((always_inline)) int coordinate_pair(int x, int y)
 
 static inline __attribute__((always_inline)) int valid_quad_coords(const jo_vdp1_command *c)
 {
-    return (((uint32_t)(c->xa + 1024) | (uint32_t)(c->ya + 1024) |
-             (uint32_t)(c->xb + 1024) | (uint32_t)(c->yb + 1024) |
-             (uint32_t)(c->xc + 1024) | (uint32_t)(c->yc + 1024) |
-             (uint32_t)(c->xd + 1024) | (uint32_t)(c->yd + 1024)) & ~2047u) == 0u;
+    /* Every packed coordinate is a signed halfword. For an 11-bit
+       coordinate, bits 15 through 10 must match. Check each adjacent
+       pair together. The carry across halves is outside both masks. */
+    /* The scene arena and upload list are both word aligned. */
+    _Static_assert(offsetof(jo_vdp1_command,xa)==12 &&
+                   offsetof(jo_vdp1_command,yd)==26, "Packed VDP1 coordinates");
+    const SceneWord32 *pair=(const SceneWord32 *)c+3;
+    const uint32_t bad=(pair[0]^(pair[0]<<1)) | (pair[1]^(pair[1]<<1)) |
+                       (pair[2]^(pair[2]<<1)) | (pair[3]^(pair[3]<<1));
+    return (bad & 0xf800f800u)==0u;
 }
 
 static inline __attribute__((always_inline)) int valid_command(const jo_vdp1_command *command, int require_texture)
@@ -714,7 +728,15 @@ static __attribute__((optimize("O2"))) HcStatus draw_range(unsigned int view, co
                     if (wait_status != HC_OK) return wait_status;
                 }
                 scene.resolving = 1;
-                HcStatus status = scene.resolve(scene.resolve_context, list + draw_start, used - draw_start);
+                HcStatus status;
+#ifdef HC_RENDER_WORLD_CLIP
+                /* Only the complete patch residency check above can waive
+                   this wait. Reuse its result for this exact command list. */
+                if (!need_wait)
+                    status=hc_saturn_patch_bind_ready(scene.resolve_context, list+draw_start, used-draw_start);
+                else
+#endif
+                    status = scene.resolve(scene.resolve_context, list + draw_start, used - draw_start);
                 scene.resolving = 0;
                 if (status == HC_CAPACITY) record_fault(SCENE_RESOLVE, used - draw_start);
                 if (status != HC_OK) return status;

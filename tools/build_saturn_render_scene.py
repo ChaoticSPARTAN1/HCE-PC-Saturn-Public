@@ -522,7 +522,7 @@ def installed_frontend(root, expected, indices):
         extra = installed_report(root / "relief/MANIFEST.json", reports["relief/MANIFEST.json"], "saturn-relief-v1")
         if (extra.get("filter_lightmaps", False) is not combined["filter_lightmaps"] or
                 (combined["filter_lightmaps"] and (type(extra.get("lightmap_filter_version")) is not int or
-                                                  extra["lightmap_filter_version"] not in (1, 2, 3, 4, 5, 6, 7)))):
+                                                  extra["lightmap_filter_version"] not in (1, 2, 3, 4, 5, 6, 7, 8, 9)))):
             raise SourceError("INTEGRITY", "Lightmap filtering changed. Prepare game assets again.")
         if (extra.get("placement_priority", False) is not combined["placement_priority"] or
                 (combined["placement_priority"] and (type(extra.get("priority_version")) is not int or
@@ -530,11 +530,17 @@ def installed_frontend(root, expected, indices):
             raise SourceError("INTEGRITY", "Placement priority changed. Prepare game assets again.")
         if combined["terrain_detail"] and extra.get("terrain_version") != 1:
             raise SourceError("INTEGRITY", "Unsupported terrain data. Prepare game assets again.")
-        if extra.get("lightmap_filter_version") in (6, 7) and extra.get("albedo_filter_version") != 1:
+        if extra.get("lightmap_filter_version") in (6, 7, 8, 9) and extra.get("albedo_filter_version") != 1:
             raise SourceError("INTEGRITY", "Missing texture filter data. Prepare game assets again.")
-        if extra.get("lightmap_filter_version") in (5, 6, 7) and extra.get("attachment_version") != 1:
+        if extra.get("lightmap_filter_version") in (5, 6, 7, 8, 9) and extra.get("attachment_version") != 1:
             raise SourceError("INTEGRITY", "Missing effect lighting data. Prepare game assets again.")
-        if extra.get("lightmap_filter_version") == 7 and (
+        if extra.get("lightmap_filter_version") in (8, 9) and (
+                type(extra.get("diffuse_response_version")) is not int or extra["diffuse_response_version"] != 1):
+            raise SourceError("INTEGRITY", "Missing material response data. Prepare game assets again.")
+        if extra.get("lightmap_filter_version") == 9 and (
+                type(extra.get("fallback_light_version")) is not int or extra["fallback_light_version"] != 2):
+            raise SourceError("INTEGRITY", "Missing adaptive light mappings. Prepare game assets again.")
+        if extra.get("lightmap_filter_version") in (7, 8) and (
                 type(extra.get("fallback_light_version")) is not int or extra["fallback_light_version"] != 1):
             raise SourceError("INTEGRITY", "Missing fallback light data. Prepare game assets again.")
         if extra.get("terrain_detail", False) is not combined["terrain_detail"]:
@@ -673,13 +679,31 @@ def effect_fixture(pack, expected, world=False, timed=False, selected=None):
     return "\n".join(lines)
 
 
+def validate_hill_bank(data, hill_sha):
+    """Validate both animation tables, including the zero-filled sector tails."""
+    if (len(data) != 22528 or hashlib.sha256(data).hexdigest() != hill_sha or data[:8] != struct.pack(">4sI", b"HHL1", 9984)
+            or any(data[16:2048])):
+        raise SourceError("INTEGRITY", "Invalid hill texture bank")
+    for edition in range(2):
+        start = 2048 + edition * 10240
+        if (zlib.crc32(data[start:start+9984]) != struct.unpack_from(">I", data, 8+4*edition)[0]
+                or any(data[start+9984:start+10240])):
+            raise SourceError("INTEGRITY", "Invalid hill edition checksum")
+        for frame in range(24):
+            pos = start + frame*416
+            palette = struct.unpack_from(">16H", data, pos)
+            if (palette[0] or palette[15] or any(c and c < 0x8000 for c in palette) or
+                    not any(data[pos+32:pos+416])):
+                raise SourceError("INTEGRITY", "Invalid hill palette or empty frame")
+
+
 def validate_objective_bank(data):
     """Check both editions and every sprite before placing them on disc."""
-    if (len(data) < 2048 or len(data) > 384 * 1024 or
-            data[:16] != struct.pack(">4sIII", b"HCFL", 3, 24, len(data))):
+    if (len(data) < 2048 or len(data) > 768 * 1024 or
+            data[:16] != struct.pack(">4sIII", b"HCFL", 4, 24, len(data))):
         raise SourceError("INTEGRITY", "Expected the current held objective bank")
     row = struct.Struct(">4H4i3I")
-    if any(data[16 + 24 * row.size:1024]) or any(data[1832:2048]):
+    if any(data[16 + 24 * row.size:1024]) or any(data[1832 + 8 * 16:2048]):
         raise SourceError("INTEGRITY", "Unexpected objective metadata")
     for edition in range(2):
         begin = 1024 + edition * 400
@@ -711,6 +735,53 @@ def validate_objective_bank(data):
                     or (first_person and other[4:8] != (width, height, x, y))):
                 raise SourceError("INTEGRITY", "Shared objective textures differ")
         offset += (size + 2047) & ~2047
+    # Each edition has flag and skull swings in both viewport layouts.
+    for index in range(8):
+        start, length, meta_crc, payload_crc = struct.unpack_from(">4I", data, 1832 + 16 * index)
+        if (start != offset or length % 2048 or not 4096 <= length <= 17 * 2048 or
+                start + length > len(data)):
+            raise SourceError("INTEGRITY", "Invalid objective swing block bounds")
+        meta = data[start:start + 2048]
+        payload = data[start + 2048:start + length]
+        if zlib.crc32(meta) != meta_crc or zlib.crc32(payload) != payload_crc:
+            raise SourceError("INTEGRITY", "Invalid objective swing checksum")
+        fields = struct.unpack_from(">4s14H", meta)
+        magic, slot, fp_count, fp_key, fp_samples, tp_count, tp_key = fields[:7]
+        used = fields[11]
+        if (magic != b"SWG1" or slot != index or fp_samples != 7 or fields[7:11] != (5, 24, 32, 5)
+                or not 7 <= fp_count <= 64 or fp_key >= fp_count
+                or not 5 <= tp_count <= 64 or tp_key >= tp_count or any(fields[12:])
+                or any(meta[152:160]) or any(meta[170:176]) or any(meta[476:])):
+            raise SourceError("INTEGRITY", "Invalid objective swing metadata")
+        hidden, = struct.unpack_from(">Q", meta, 144)
+        if hidden >> fp_count:
+            raise SourceError("INTEGRITY", "Hidden objective frame outside source animation")
+        actor_frames = struct.unpack_from(">5H", meta, 160)
+        if actor_frames[-1] >= tp_count or any(a >= b for a, b in zip(actor_frames, actor_frames[1:])):
+            raise SourceError("INTEGRITY", "Invalid third-person swing frame order")
+        for gx, gy, rx, ry, dx, dy in struct.iter_unpack(">6h", meta[176:476]):
+            if (not -512 <= gx <= 768 or not -512 <= gy <= 768
+                    or any(abs(axis) > 256 for axis in (rx, ry, dx, dy))):
+                raise SourceError("INTEGRITY", "Invalid objective swing hand projection")
+
+        # The first 25 tiles use the actor palette. Each first-person crop
+        # follows immediately with its own 16-color palette and packed pixels.
+        cursor = 5 * 5 * 24 * 32 // 2
+        viewport = 112 if index & 1 else 224
+        previous = -1
+        for frame, units, tw, th, x, y, w, h in struct.iter_unpack(">8H", meta[32:144]):
+            end = cursor + 32 + tw * th // 2
+            if (not previous < frame < fp_count or units * 8 != cursor or end > len(payload)
+                    or tw % 8 or not 8 <= tw <= 160 or th % 2 or not 2 <= th <= 128
+                    or not w or not h or x + w > 320 or y + h > viewport):
+                raise SourceError("INTEGRITY", "Invalid first-person swing frame")
+            palette = struct.unpack_from(">16H", payload, cursor)
+            if palette[0] or min(palette[1:]) < 0x8000 or not any(payload[cursor + 32:end]):
+                raise SourceError("INTEGRITY", "Invalid swing palette or empty first-person frame")
+            previous, cursor = frame, end
+        if cursor != used or (used + 2047) // 2048 * 2048 != len(payload) or any(payload[used:]):
+            raise SourceError("INTEGRITY", "Unexpected objective swing payload or sector padding")
+        offset += length
     if offset != len(data):
         raise SourceError("INTEGRITY", "Unexpected objective bank length")
 
@@ -729,7 +800,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
           vent_pack=None, vent_pack_sha=None, profile=False, voice_pack=None, voice_sha=None, pvs_cache=False, selected=None, sandbox_cycle=False,
           combined_menu=None, shotgun_fixture=False, combined_shotgun=False, combined_sniper=False,
           output_dir=None, cancel=None,
-          announcer_pack=None, announcer_sha=None, ctf_flags_pack=None, ctf_flags_sha=None,
+          announcer_pack=None, announcer_sha=None, ctf_flags_pack=None, ctf_flags_sha=None, hill_pack=None, hill_sha=None,
           sequential_views=False, static_view_cache=False, impact_pack=None, impact_sha=None,
           meter_pack=None, meter_sha=None, meter_control=False, compact_rifle_display=False, vehicle_assets=None,
           vehicle_drive_report=None, teleporter_pack=None, teleporter_sha=None,
@@ -918,6 +989,10 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         allowed.add("MATCHANN.HVA")
     if ctf_flags_pack:
         allowed.add("CTFFLAG.HCF")
+    if bool(hill_pack) != bool(hill_sha) or (hill_pack and not ctf_flags_pack):
+        raise SourceError("INTEGRITY", "Hill effects require the checked objective bundle")
+    if hill_pack:
+        allowed.add("HILL.HFX")
     if reticle_pack:
         allowed.add("RETICLE.HUD")
     if ammo_pack:
@@ -1296,7 +1371,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         stage_disc_file("MATCHANN.HVA",data)
         flags.append("-DHC_SATURN_MATCH_VOICE_STREAM")
     if ctf_flags_pack:
-        if ctf_flags_pack.stat().st_size > 384 << 10:
+        if ctf_flags_pack.stat().st_size > 768 << 10:
             raise SourceError("CAPACITY", "CTF flag bank exceeds the build limit")
         data = ctf_flags_pack.read_bytes()
         if hashlib.sha256(data).hexdigest() != ctf_flags_sha:
@@ -1304,6 +1379,13 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         validate_objective_bank(data)
         stage_disc_file("CTFFLAG.HCF",data)
         flags.append("-DHC_RENDER_PROBE_CTF_FLAGS")
+    if hill_pack:
+        if hill_pack.stat().st_size != 22528:
+            raise SourceError("INTEGRITY", "Incorrect hill bank size")
+        data = hill_pack.read_bytes()
+        validate_hill_bank(data, hill_sha)
+        stage_disc_file("HILL.HFX", data)
+        flags.append("-DHC_RENDER_HILL")
         sources.append(target / "ctf_flag_layer.c")
     if reticle_pack:
         if reticle_pack.stat().st_size > 64 << 10:
@@ -1517,6 +1599,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         "ammo_hud_sha256": ammo_sha,
         "announcer_sha256": announcer_sha,
         "ctf_flags_sha256": ctf_flags_sha,
+        "hill_sha256": hill_sha,
         "rifle_display_sha256": rifle_sha,
         "rifle_display_control": rifle_control,
         "compact_rifle_display": compact_rifle_display,

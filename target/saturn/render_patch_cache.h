@@ -48,6 +48,8 @@ void hc_saturn_patch_cache_set_validated_bytes(HcSaturnPatchCache *, uint32_t ve
 uint32_t hc_saturn_patch_cache_active_budget(uint8_t *resident_out, uint32_t *evictions_out);
 HcStatus hc_saturn_patch_style(void *, const HcMapMaterial *, uint32_t, jo_3d_polygon_attribute *);
 HcStatus hc_saturn_patch_bind_batch(void *, jo_vdp1_command *, size_t);
+/* All slots present in the current batch. Recheck IDs and slot bounds. */
+HcStatus hc_saturn_patch_bind_ready(void *, jo_vdp1_command *, size_t);
 
 #ifdef HC_RENDER_WORLD_CLIP
 #include "world_clip.h"

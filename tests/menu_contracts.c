@@ -1,4 +1,5 @@
 #include "hc/menu.h"
+#include "hc/session.h"
 #include <assert.h>
 #include <string.h>
 
@@ -196,7 +197,34 @@ static void gametype_variants_and_all_weapons(void) {
         assert(hc_menu_clear_request(&s)==HC_OK);
     }
 }
+static void objective_score_choices(void) {
+    const HcMenuState initial = init();
+    for (unsigned variant=0; variant<HC_MENU_GAME_COUNT; ++variant) {
+        const int timed = variant == HC_MENU_GAME_KOTH || variant == HC_MENU_GAME_ODDBALL;
+        HcSession session;
+        HcSessionAction request;
+        assert(hc_session_init(&session,initial.profiles,0)==HC_OK);
+        HcMenuState *s=&session.menu;
+        assert(hc_menu_open(s,HC_QUICK_BATTLE)==HC_OK);
+        assert(hc_menu_select_variant(s,(HcMenuGameVariant)variant)==HC_OK);
+        s->row[HC_QUICK_BATTLE]=4;
+        for (unsigned i=0; i<6; ++i) act(s,HC_MENU_RIGHT);
+        const unsigned limit = timed ? 120u : (variant == HC_MENU_GAME_CTF ? 15u : 50u);
+        assert(s->options.score_limit==limit);
+        HcMenuState invalid=*s;
+        invalid.options.score_limit=timed ? 119 : 120;
+        assert(hc_menu_select_variant(&invalid,HC_MENU_GAME_SLAYER)==HC_INTEGRITY);
+        act(s,HC_MENU_LEFT);
+        if (timed) assert(s->options.score_limit==50);
+        act(s,HC_MENU_RIGHT);
+        s->row[HC_QUICK_BATTLE]=11;
+        assert(hc_session_action(&session,0,HC_MENU_CONFIRM,&request)==HC_OK);
+        assert(request.command==HC_SESSION_LOAD && session.launch.game_variant==variant);
+        assert(session.launch.options.score_limit==limit && session.launch.options.time_limit_seconds==600);
+    }
+}
 int main(void) {
+    objective_score_choices();
     navigation_and_all_rosters();weapon_cycle_and_solo_policy();profile_draft_and_keyboard();
     independent_controls_quality_and_failure_boundaries();vehicle_choices_follow_source_policy();
     gametype_variants_and_all_weapons();return 0;

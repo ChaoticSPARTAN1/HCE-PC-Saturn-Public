@@ -839,6 +839,33 @@ static HC_VEH_COLD void pick_hcvh_rows(uint16_t variants, const HcvhRow all_rows
     if (out_geom) *out_geom = total_geom;
 }
 
+/* Called once for validated disc geometry, after the bank checksum and
+   all face indices have passed. Only the private draw copy is compacted.
+   Keep each part in its original order and preserve pivots and bounds. */
+static HC_VEH_COLD void compact_draw_vertices(HcSaturnVehicleHybridModel *model,
+                                              jo_pos3D_fixed *verts, HcSaturnVehicleFace *faces)
+{
+    _Static_assert(HC_SATURN_VEHICLE_MAX_VERTS <= 256, "Draw index width");
+    uint8_t index[HC_SATURN_VEHICLE_MAX_VERTS] = {0};
+    for (unsigned f=0; f<model->faces_count; ++f)
+        for (unsigned j=0; j<4; ++j)
+            index[faces[f].v[j]]=1;
+    unsigned read=0, written=0;
+    for (unsigned part=0; part<HC_SATURN_VEHICLE_MAX_PARTS; ++part) {
+        const unsigned end=model->part_vert_end[part];
+        for (; read<end; ++read) {
+            if (!index[read]) continue;
+            if (written!=read) verts[written]=verts[read];
+            index[read]=(uint8_t)written++;
+        }
+        model->part_vert_end[part]=(uint16_t)written;
+    }
+    model->vertices_count=(uint16_t)written;
+    for (unsigned f=0; f<model->faces_count; ++f)
+        for (unsigned j=0; j<4; ++j)
+            faces[f].v[j]=index[faces[f].v[j]];
+}
+
 HC_VEH_COLD HcStatus hc_saturn_vehicles_budget_hybrid_disc(unsigned map, HcGameMode mode, HcBuffer scratch,
                                                            size_t *vram_bytes, unsigned *sprites,
                                                            size_t *geom_bytes)
@@ -1091,6 +1118,7 @@ HC_VEH_COLD HcStatus hc_saturn_vehicles_open_hybrid_disc(unsigned map, HcGameMod
         dm->wheel_table = wheel_table;
         dm->bounding_radius = r->bounding_radius;
         dm->ground_offset = r->ground_offset;
+        compact_draw_vertices(dm, verts, faces);
 
         LoadedHybridModel *lm = &hybrid_models[next_slot];
         for (unsigned p = 0u; p < r->palette_count; ++p)
@@ -1249,9 +1277,22 @@ static HC_VEH_COLD void project_hybrid_vert(const jo_pos3D_fixed *lp, const Hybr
         out->z_q1 = 0u;
         return;
     }
-    const jo_fixed vx = jo_fixed_dot((const jo_fixed *)lp, ctx->cols[0]) + ctx->tx;
-    const jo_fixed vy = jo_fixed_dot((const jo_fixed *)lp, ctx->cols[1]) + ctx->ty;
+    /* As in the map transform, overlap the two independent dot products
+       with the hardware divide. Both eyes retain their own focal length. */
+#ifdef __sh__
+    JO_SH2_DVSR = vz;
+    JO_SH2_DVDNTH = ctx->focal >> 16;
+    JO_SH2_DVDNTL = (uint32_t)ctx->focal << 16;
+    __asm__ volatile("" ::: "memory");
+#endif
+    jo_fixed vx = jo_fixed_dot((const jo_fixed *)lp, ctx->cols[0]) + ctx->tx;
+    jo_fixed vy = jo_fixed_dot((const jo_fixed *)lp, ctx->cols[1]) + ctx->ty;
+#ifdef __sh__
+    __asm__ volatile("" : "+r"(vx), "+r"(vy));
+    const jo_fixed inv_z = (jo_fixed)JO_SH2_DVDNTL;
+#else
     const jo_fixed inv_z = jo_fixed_div(ctx->focal, vz);
+#endif
     const int32_t sx = ctx->origin_x + jo_fixed_mult_to_int(vx, inv_z);
     const int32_t sy_px = ctx->origin_y + jo_fixed_mult_to_int(vy, inv_z);
     if (sx < -1024 || sx > 1023 || sy_px < -1024 || sy_px > 1023) {
@@ -1427,16 +1468,16 @@ static __attribute__((noinline)) HcStatus stage_hybrid_vehicle(const LoadedHybri
     }
     for (unsigned f = 0u; f < m->faces_count; ++f) {
         const HcSaturnVehicleFace *face = &m->faces[f];
-        const HybridProjVert v0 = pv[face->v[0]];
-        const HybridProjVert v1 = pv[face->v[1]];
-        const HybridProjVert v2 = pv[face->v[2]];
-        const HybridProjVert v3 = pv[face->v[3]];
-        if (!v0.z_q1 || !v1.z_q1 || !v2.z_q1 || !v3.z_q1) continue;
+        const HybridProjVert *v0 = &pv[face->v[0]];
+        const HybridProjVert *v1 = &pv[face->v[1]];
+        const HybridProjVert *v2 = &pv[face->v[2]];
+        const HybridProjVert *v3 = &pv[face->v[3]];
+        if (!v0->z_q1 || !v1->z_q1 || !v2->z_q1 || !v3->z_q1) continue;
 
-        short x0 = v0.sx, y0 = v0.sy;
-        short x1 = v1.sx, y1 = v1.sy;
-        short x2 = v2.sx, y2 = v2.sy;
-        short x3 = v3.sx, y3 = v3.sy;
+        short x0 = v0->sx, y0 = v0->sy;
+        short x1 = v1->sx, y1 = v1->sy;
+        short x2 = v2->sx, y2 = v2->sy;
+        short x3 = v3->sx, y3 = v3->sy;
 
         /* Viewport bounds reject. */
         if ((x0 < wl && x1 < wl && x2 < wl && x3 < wl) ||
@@ -1460,9 +1501,9 @@ static __attribute__((noinline)) HcStatus stage_hybrid_vehicle(const LoadedHybri
         /* Unbiased Z-sort depth: (z0+z1+z2+z3)/4 for native quads, (z0+z1+z2)/3 for triangles. */
         int z_int;
         if (flags & HC_VEHICLE_FACE_IS_TRI)
-            z_int = (int)((((uint32_t)v0.z_q1 + v1.z_q1 + v2.z_q1) * 21845u) >> 17);
+            z_int = (int)((((uint32_t)v0->z_q1 + v1->z_q1 + v2->z_q1) * 21845u) >> 17);
         else
-            z_int = (int)(((uint32_t)v0.z_q1 + v1.z_q1 + v2.z_q1 + v3.z_q1) >> 3);
+            z_int = (int)(((uint32_t)v0->z_q1 + v1->z_q1 + v2->z_q1 + v3->z_q1) >> 3);
         const int key = z_int + depth_bias;
         const uint8_t pal_id = (uint8_t)((face->meta >> 5) & 7u);
         const uint8_t sc = face->size_code;

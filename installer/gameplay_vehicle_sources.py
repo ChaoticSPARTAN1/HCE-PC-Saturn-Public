@@ -30,6 +30,16 @@ MULTIPLAYER_VEHICLE_SPECS = {
     ("pc", "vehicles\\c gun turret\\c gun turret_mp"): ("HC_GUN_TURRET", "HC_GUN_TURRET", "HC_VCLASS_TURRET"),
 }
 MULTIPLAYER_VARIANTS = tuple(spec[0] for spec in MULTIPLAYER_VEHICLE_SPECS.values())
+TRIGGER_MARKERS = ("primary trigger", "secondary trigger")
+# Expected marker inventories and the same articulated nodes as _vehicle_node_layout.
+# Ghost and Banshee geometry follows the hull as a single rigid part.
+MOUNT_LAYOUT = {
+    "HC_VCLASS_WARTHOG": ((1,), ("frame gun mount base", "frame gun")),
+    "HC_VCLASS_SCORPION": ((1, 1), ("frame turret rotator", "frame cannon")),
+    "HC_VCLASS_TURRET": ((3,), ("frame turret", "frame turret end")),
+    "HC_VCLASS_GHOST": ((2,), ()),
+    "HC_VCLASS_BANSHEE": ((2, 1), ()),
+}
 MODEL_CLASSES = {"mode", "mod2"}
 MAX_MASS_POINTS = 15
 MAX_SOURCE_BYTES = 8 << 20
@@ -121,6 +131,39 @@ class VehicleSource:
             raise SourceError("INTEGRITY", f"Original vehicle marker '{marker_name}' node differs")
         mount = point(transforms[first["node index"]], first["translation"])
         return marker_instances, mount
+
+    def _bind_trigger_markers(self, model, transforms, vehicle_class, weapons):
+        counts, pivots = MOUNT_LAYOUT[vehicle_class]
+        if len(weapons) != 1 or len(weapons[0]["triggers"]) != len(counts):
+            raise SourceError("UNSUPPORTED_FORMAT", "Original vehicle trigger inventory differs")
+        kind = self.definitions.fourcc_struct(model.group)
+        nodes = self.rows(model.address, kind, "nodes", 64)
+        names = [self.text(*node, "name") for node in nodes]
+        for name in pivots:
+            if names.count(name) != 1:
+                raise SourceError("MISSING_SOURCE", "Vehicle articulation node is missing or ambiguous")
+        weapons[0]["mount_pivots"] = {
+            name: point(transforms[names.index(name)], (0, 0, 0)) for name in pivots
+        }
+        for trigger, marker, count in zip(weapons[0]["triggers"], TRIGGER_MARKERS, counts):
+            instances = self.model_marker(model, marker)
+            # Preserve the authored order of multiple barrels within a permutation.
+            # Repeated copies for other permutations must describe the same set.
+            groups = {}
+            for inst in instances:
+                node = inst["node index"]
+                region = inst["region index"]
+                perm = inst["permutation index"]
+                if node >= len(transforms) or region != instances[0]["region index"] or perm < 0:
+                    raise SourceError("INTEGRITY", "Original vehicle trigger marker binding differs")
+                groups.setdefault(perm, []).append((node, inst["translation"], inst["rotation"]))
+            primary = groups.get(0, ())
+            if len(primary) != count or any(group != primary for group in groups.values()):
+                raise SourceError("UNSUPPORTED_FORMAT", "Vehicle trigger markers differ across permutations")
+            mounts = [point(transforms[node], xyz) for node, xyz, _ in primary]
+            if len(set(map(tuple, mounts))) != count:
+                raise SourceError("INTEGRITY", "Duplicate vehicle trigger marker position")
+            trigger.update(marker=marker, marker_instances=instances, bind_positions=mounts)
 
     def physics(self, tag, *, expected_points=None):
         root = {name: self.read(tag.address, "Physics", name, fmt) for name, fmt in
@@ -364,6 +407,7 @@ class VehicleSource:
         weapons = self._mounted_weapons(base)
         if not weapons:
             raise SourceError("MISSING_SOURCE", f"Original vehicle '{variant}' has no mounted weapon binding")
+        self._bind_trigger_markers(model, transforms, vehicle_class, weapons)
         driver_compat = {
             "seat": driver["seat"],
             "role": driver["role"],

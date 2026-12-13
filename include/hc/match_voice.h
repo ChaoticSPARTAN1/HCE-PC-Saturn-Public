@@ -70,6 +70,7 @@ typedef struct {
     uint16_t hill_ticks;
     uint16_t flag_ticks[HC_CTF_TEAMS];
     uint16_t previous_score[HC_ACTORS];
+    uint8_t pending_returns, spawn_tail;
 } HcMatchVoiceState;
 
 typedef struct {

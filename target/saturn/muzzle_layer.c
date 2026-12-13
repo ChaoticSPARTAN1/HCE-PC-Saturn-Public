@@ -153,7 +153,8 @@ static bool valid_dims(uint16_t w, uint16_t h)
 static HC_MUZZLE_OS HcStatus parse_header(const uint8_t hdr[WEAPFX_HEADER_BYTES], uint32_t file_bytes,
                                           uint16_t *out_sprites, uint32_t *out_slab_bytes, uint32_t *out_crc)
 {
-    if (memcmp(hdr, "HCWF", 4) != 0 || read_be16(hdr + 4) != 1u)
+    const unsigned version = read_be16(hdr + 4);
+    if (memcmp(hdr, "HCWF", 4) != 0 || (version != 1u && version != 2u))
         return HC_INTEGRITY;
     const uint16_t sprites = read_be16(hdr + 6);
     const uint32_t slab_bytes = read_be32(hdr + 8);
@@ -167,7 +168,7 @@ static HC_MUZZLE_OS HcStatus parse_header(const uint8_t hdr[WEAPFX_HEADER_BYTES]
     const uint32_t expected_bytes = WEAPFX_HEADER_BYTES +
                                     (uint32_t)sprites * WEAPFX_SPRITE_BYTES +
                                     WEAPFX_SLOTS_BYTES + anchor_bytes +
-                                    2u * slab_bytes;
+                                    2u * slab_bytes + (version == 2u ? 24u : 0u);
     if (declared_bytes != file_bytes || declared_bytes != expected_bytes)
         return HC_INTEGRITY;
     *out_sprites = sprites;
@@ -196,6 +197,14 @@ HC_MUZZLE_COLD HcStatus hc_saturn_muzzle_budget_disc(HcEdition edition, HcBuffer
     *bytes = slab_bytes;
     *sprites = 1u;
     return HC_OK;
+}
+
+static int16_t plasma_offsets[2][3];
+
+const int16_t *hc_saturn_plasma_offset(bool charge)
+{
+    unsigned i = charge ? 1u : 0u;
+    return weapfx_ready && plasma_offsets[i][0] ? plasma_offsets[i] : NULL;
 }
 
 HC_MUZZLE_COLD HcStatus hc_saturn_muzzle_open(unsigned views, HcEdition edition,
@@ -289,6 +298,16 @@ HC_MUZZLE_COLD HcStatus hc_saturn_muzzle_open(unsigned views, HcEdition edition,
         }
     }
 
+    int16_t parsed_offsets[2][3] = {{0}};
+    if (status == HC_OK && read_be16(hdr + 4) == 2u) {
+        uint8_t markers[24];
+        status = disc_copy(&file, &win, file.bytes - sizeof(markers), markers, sizeof(markers));
+        for (unsigned i = 0; status == HC_OK && i < 12u; ++i) {
+            int16_t value = read_bes16(markers + i * 2u);
+            if (value == INT16_MIN || (!(i % 3u) && value <= 0)) status = HC_INTEGRITY;
+            if (i / 6u == (unsigned)edition) parsed_offsets[(i / 3u) % 2u][i % 3u] = value;
+        }
+    }
     WeapFxAnchor parsed_anchors[2][HC_WEAPONS];
     const uint32_t ed_anchor_bytes = 2u * HC_WEAPONS * WEAPFX_ANCHOR_BYTES;
     const uint32_t anchor_offset = table_pos + (uint32_t)edition * ed_anchor_bytes;
@@ -370,6 +389,7 @@ HC_MUZZLE_COLD HcStatus hc_saturn_muzzle_open(unsigned views, HcEdition edition,
     vent_pp_count = slots_raw[2u * HC_WEAPONS + 3u];
     vent_pr_first = slots_raw[2u * HC_WEAPONS + 4u];
     vent_pr_count = slots_raw[2u * HC_WEAPONS + 5u];
+    memcpy(plasma_offsets, parsed_offsets, sizeof(plasma_offsets));
     memcpy(fx_anchors, parsed_anchors, sizeof(fx_anchors));
     sprite_total = spr_count;
     vram_slab_bytes = slab_bytes;

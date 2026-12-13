@@ -44,7 +44,9 @@ static inline __attribute__((always_inline)) unsigned div255(unsigned x) {
 
 #ifdef HC_RENDER_PROBE_COMBINED
 enum { HUD_REGIONS = 4, HUD_PIXELS = 5376, HUD_TINT_RATIO = 10,
-       SCORE_WIDTH = 250, SCORE_HEIGHT = 78, SCORE_TEXT_RUNS = 10 + 4 * HC_ACTORS,
+       LIVE_WIDTH = 150, LIVE_HEIGHT = 14, SCORE_WIDTH = 250, SCORE_HEIGHT = 78, SCORE_TEXT_RUNS = 10 + 4 * HC_ACTORS,
+       SCORE_HEAD_Y = 15, SCORE_FIRST_Y = 30, SCORE_STEP = 12, SCORE_TIMER_X = SCORE_WIDTH - 55,
+       SCORE_CLOCK = 1, SCORE_HEAD = 2, SCORE_ROW = 4, SCORE_ALL = 255,
        WHEEL_WIDTH = 250, WHEEL_HEIGHT = 64 };
 typedef struct {
     jo_vdp1_window clip;
@@ -60,7 +62,8 @@ typedef struct {
 typedef struct {
     ScoreRun runs[SCORE_TEXT_RUNS];
     const HcSaturnMenuAssets *font;
-    uint8_t count;
+    uint32_t standing[HC_ACTORS];
+    uint8_t slot[HC_ACTORS], actors, count, dirty_rows;
 } ScoreList;
 
 typedef struct {
@@ -159,20 +162,72 @@ static void score_pixel(void *context, int x, int y, uint16_t color, unsigned al
     const unsigned r = div255((color & 31u) * alpha);
     const unsigned g = div255((color >> 5 & 31u) * alpha);
     const unsigned b = div255((color >> 10 & 31u) * alpha);
-    destination->target[(unsigned)y * JO_VDP2_WIDTH + x] = JO_COLOR_SATURN_RGB(r,g,b);
+    volatile uint16_t *pixel = destination->target + (unsigned)y * JO_VDP2_WIDTH + x;
+    /* Coverage arrives in raster order. A one-pixel shadow stays inside the
+       same dirty rectangle and is overwritten by subsequent glyph pixels. */
+    if (alpha >= 96u && (unsigned)(x + 1) < destination->width && (unsigned)(y + 1) < destination->height)
+        pixel[JO_VDP2_WIDTH + 1] = JO_COLOR_SATURN_RGB(0,0,0);
+    *pixel = JO_COLOR_SATURN_RGB(r,g,b);
 }
 
-static void copy_score(const jo_vdp1_window *clip, unsigned eye, bool clear) {
-    if (clip->right < clip->left) return;
-    if (clear) {
+/* Mark the contour before drawing the font coverage. Only score digits
+   and the clock get the second pass, and only on a dirty score region.
+   Stay within this viewport even if a glyph extends beyond the text run. */
+static void score_edge(void *context, int x, int y, uint16_t color, unsigned alpha) {
+    ScoreDestination *destination = context;
+    (void)color;
+    if (alpha < 112u || (unsigned)x >= destination->width || (unsigned)y >= destination->height) return;
+    volatile uint16_t *p = destination->target + (unsigned)y * JO_VDP2_WIDTH + x;
+    const uint16_t black = JO_COLOR_SATURN_RGB(0,0,0);
+    if (x > 0) p[-1] = black;
+    if (y > 0) p[-(int)JO_VDP2_WIDTH] = black;
+    if ((unsigned)(x + 1) < destination->width) p[1] = black;
+    if ((unsigned)(y + 1) < destination->height) p[JO_VDP2_WIDTH] = black;
+}
+
+static bool roster_panel(const jo_vdp1_window *clip) {
+    return clip->right >= 0 && clip->bottom - clip->top + 1 == SCORE_HEIGHT;
+}
+
+/* The first two lines include lower-case descenders. Each profile row
+   uses the menu's uppercase keyboard and fits in a 12-pixel band. */
+static unsigned score_band(const ScoreRun *run) {
+    if (run->y >= SCORE_FIRST_Y) return SCORE_ROW << ((run->y - SCORE_FIRST_Y) / SCORE_STEP);
+    if (run->y == SCORE_HEAD_Y) return SCORE_HEAD;
+    return run->x >= SCORE_TIMER_X ? SCORE_CLOCK : 0;
+}
+
+static void clear_score(const jo_vdp1_window *clip, unsigned rows) {
+    if (rows == SCORE_ALL) {
         copy_region(clip, NULL, false);
         return;
     }
+    for (unsigned i = 0; i < 2 + HC_ACTORS; ++i) {
+        if (!(rows & (1u << i))) continue;
+        jo_vdp1_window band = *clip;
+        if (i == 0) band.left += SCORE_TIMER_X;
+        band.top += i < 2 ? i * SCORE_HEAD_Y : SCORE_FIRST_Y + (i - 2) * SCORE_STEP;
+        band.bottom = band.top + (i < 2 ? SCORE_HEAD_Y : SCORE_STEP) - 1;
+        copy_region(&band, NULL, false);
+    }
+}
+
+static void copy_score(const jo_vdp1_window *clip, unsigned eye, unsigned rows) {
+    if (clip->right < clip->left) return;
     volatile uint16_t *target = (volatile uint16_t *)JO_VDP2_VRAM_A0 + (unsigned)clip->top * JO_VDP2_WIDTH + clip->left;
     const ScoreList *score = &plane.score[eye];
     ScoreDestination destination = {target, clip->right - clip->left + 1, clip->bottom - clip->top + 1};
     for (unsigned i = 0; i < score->count; ++i) {
         const ScoreRun *run = &score->runs[i];
+        if (rows != SCORE_ALL && !(score_band(run) & rows)) continue;
+        /* A Q's shadow must not spill into the next independently cleared row. */
+        if (run->y >= SCORE_FIRST_Y) destination.height = run->y + SCORE_STEP;
+        if (run->text[0] >= '0' && run->text[0] <= '9') {
+            const char *end = run->text;
+            while ((*end >= '0' && *end <= '9') || *end == ':') ++end;
+            if (!*end)
+                hc_saturn_menu_text_pixels(score->font, run->x, run->y, run->text, run->color, score_edge, &destination);
+        }
         hc_saturn_menu_text_pixels(score->font, run->x, run->y, run->text, run->color, score_pixel, &destination);
     }
 }
@@ -484,9 +539,12 @@ static void publish_plane(void) {
     uint32_t tag = plane.pending_tag;
     if (!tag || hc_render_published_tag < tag) return;
     for (unsigned eye = 0; eye < HC_HUMANS; ++eye) {
-        const bool waypoint_changed = (plane.waypoint_dirty & (1u << eye)) != 0;
+        const bool roster = roster_panel(&plane.scores[eye]);
+        const bool previous_roster = roster_panel(&plane.visible_scores[eye]);
+        const bool transition = roster != previous_roster;
+        const bool waypoint_changed = transition || (plane.waypoint_dirty & (1u << eye)) != 0;
         const bool score_changed = (plane.score_dirty & (1u << eye)) != 0;
-        const bool damage_changed = (plane.damage_dirty & (1u << eye)) != 0;
+        const bool damage_changed = transition || (plane.damage_dirty & (1u << eye)) != 0;
         const bool arm_changed = (plane.arm_dirty & (1u << eye)) != 0;
         const bool wheel_changed = (plane.wheel_dirty & (1u << eye)) != 0;
         if (waypoint_changed && plane.visible_waypoints[eye].right >= 0) {
@@ -494,8 +552,9 @@ static void publish_plane(void) {
             restore_hud_overlap(&plane.visible_waypoints[eye], eye);
         }
         if (score_changed && plane.visible_scores[eye].right >= 0) {
-            copy_score(&plane.visible_scores[eye], eye, true);
-            restore_hud_overlap(&plane.visible_scores[eye], eye);
+            const unsigned rows = roster && previous_roster ? plane.score[eye].dirty_rows : SCORE_ALL;
+            clear_score(&plane.visible_scores[eye], rows);
+            if (rows == SCORE_ALL) restore_hud_overlap(&plane.visible_scores[eye], eye);
         }
         if (wheel_changed && plane.visible_wheels[eye].right >= 0 && plane.wheels[eye].right < 0) {
             copy_region(&plane.visible_wheels[eye], NULL, false);
@@ -505,7 +564,7 @@ static void publish_plane(void) {
         jo_vdp1_window live_arm_clip = {.right = -1};
         const int16_t latched_dx = plane.arm_dx[eye];
         const int16_t latched_dy = plane.arm_dy[eye];
-        if (plane.arm_mask && plane.arm_mode[eye] != HC_FP_ARM_FX_NONE) {
+        if (!roster && plane.arm_mask && plane.arm_mode[eye] != HC_FP_ARM_FX_NONE) {
             if (!hc_saturn_fp_arm_mask_bounds_offset(plane.arm_mask, plane.arm_views, eye,
                                                      (HcWeaponId)plane.arm_weapon[eye],
                                                      (HcFpPose)plane.arm_pose[eye],
@@ -534,10 +593,22 @@ static void publish_plane(void) {
                 arm_cleared = true;
             }
         }
+        /* Hide only instruments touching the roster. Their backing pixels
+           stay current, so releasing the panel restores the latest state. */
+        if (transition && roster) restore_hud_overlap(&plane.scores[eye], eye);
         const bool region_changed = plane.dirty[eye] != 0;
+        bool score_overlap = false;
         for (unsigned i = 0; i < HUD_REGIONS; ++i) {
             if (!(plane.dirty[eye] & (1u << i))) continue;
             const HudRegion *region = &plane.regions[eye][i];
+            const jo_vdp1_window *panel = &plane.scores[eye];
+            const bool overlaps = region->clip.left <= panel->right && region->clip.right >= panel->left &&
+                region->clip.top <= panel->bottom && region->clip.bottom >= panel->top;
+            if (overlaps) score_overlap = true;
+            if (roster && overlaps) {
+                if (transition) copy_region(&region->clip, NULL, false);
+                continue;
+            }
             copy_region(&region->clip, &plane.pixels[region->offset], false);
             ++hc_player_hud_publish[1];
         }
@@ -558,7 +629,7 @@ static void publish_plane(void) {
         }
         if (damage_changed || ((score_changed || waypoint_changed || arm_cleared || wheel_changed) && plane.damage_dir_mask[eye])) {
             const uint8_t prev_mask = plane.visible_damage_dir[eye];
-            const uint8_t next_mask = plane.damage_dir_mask[eye];
+            const uint8_t next_mask = roster ? 0u : plane.damage_dir_mask[eye];
             const bool overlap_redraw = score_changed || waypoint_changed || arm_cleared || wheel_changed;
             const uint16_t red_bar = JO_COLOR_SATURN_RGB(31, 4, 4);
             for (unsigned q = 0; q < 4u; ++q) {
@@ -569,12 +640,19 @@ static void publish_plane(void) {
             }
             plane.visible_damage_dir[eye] = next_mask;
         }
-        if (waypoint_changed || ((region_changed || score_changed || arm_changed || arm_cleared || wheel_changed) && plane.waypoints[eye].right >= 0)) {
+        if (roster) plane.visible_waypoints[eye].right = -1;
+        else if (waypoint_changed || ((region_changed || score_changed || arm_changed || arm_cleared || wheel_changed) && plane.waypoints[eye].right >= 0)) {
             copy_region(&plane.waypoints[eye], plane.waypoint_pixels[eye], true);
             plane.visible_waypoints[eye] = plane.waypoints[eye];
         }
-        if (score_changed || ((region_changed || waypoint_changed || arm_changed || arm_cleared || wheel_changed) && plane.scores[eye].right >= 0)) {
-            copy_score(&plane.scores[eye], eye, false);
+        /* A disjoint radar or reticle update leaves the score intact.
+           Repainting its outline over live text during scanout can briefly
+           cover a digit. Preserve the full repaint for overlapping layers. */
+        const bool score_region = score_overlap || (region_changed && plane.waypoints[eye].right >= 0);
+        if (score_changed || (!roster && (score_region || waypoint_changed || damage_changed ||
+            arm_changed || arm_cleared || wheel_changed) && plane.scores[eye].right >= 0)) {
+            copy_score(&plane.scores[eye], eye, roster ? plane.score[eye].dirty_rows : SCORE_ALL);
+            plane.score[eye].dirty_rows = 0;
             plane.visible_scores[eye] = plane.scores[eye];
         }
         if ((wheel_changed || region_changed || waypoint_changed || score_changed || arm_changed || arm_cleared) &&
@@ -1202,6 +1280,7 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_plane(const HcSat
         plane.visible_waypoints[eye].right = -1;
         plane.scores[eye].right = -1;
         plane.visible_scores[eye].right = -1;
+        plane.score[eye].dirty_rows = 0;
         plane.arm_clips[eye].right = -1;
         plane.visible_arm_clips[eye].right = -1;
         plane.arm_fx_sig[eye] = 0u;
@@ -1261,7 +1340,7 @@ static void score_timer(ScoreList *list, unsigned seconds) {
     value[1] += (char)(minutes % 10u);
     value[3] += (char)(rest / 10u);
     value[4] += (char)(rest % 10u);
-    score_text(list, SCORE_WIDTH - hc_saturn_menu_text_width(list->font, value), 2, value, 0xffffu);
+    score_text(list, SCORE_WIDTH - 5 - hc_saturn_menu_text_width(list->font, value), 0, value, 0xffffu);
 }
 
 static const char *hud_mode_title(HcMatchVariant variant) {
@@ -1277,7 +1356,7 @@ static const char *hud_mode_title(HcMatchVariant variant) {
 /* Keep the score in the gap between the two original corner instruments.
    Refresh just this line on changes. Opening the roster reuses its layer. */
 static void live_score(const HcMatch *match, const HcSaturnMenuAssets *font, unsigned eye) {
-    enum { WIDTH = 150, HEIGHT = 14 };
+    enum { WIDTH = LIVE_WIDTH, HEIGHT = LIVE_HEIGHT };
     const HcMatchVariant mode = hud_resolved_variant(&match->config);
     const bool teams = hud_is_team_variant(&match->config);
     const HcMatchActor *viewer = &match->actors[eye];
@@ -1311,7 +1390,7 @@ static void live_score(const HcMatch *match, const HcSaturnMenuAssets *font, uns
     const uint16_t a = teams ? JO_COLOR_SATURN_RGB(31,12,13) : 0xffffu;
     const uint16_t b = JO_COLOR_SATURN_RGB(14,21,31);
     char num[6];
-    int end = WIDTH - 1 - hc_saturn_menu_text_width(font, score_number(right_value, num));
+    int end = WIDTH - 5 - hc_saturn_menu_text_width(font, score_number(right_value, num));
     score_text(line, 1, 1, first, a);
     score_value(line, 4 + hc_saturn_menu_text_width(font, first), 1, left_value, a);
     const int room_start = 4 + hc_saturn_menu_text_width(font, first) +
@@ -1352,10 +1431,10 @@ static void update_score(const HcMatch *match, const HcSession *session, const H
             if (clip->right >= 0 && plane.score_seconds[eye] == UINT32_MAX - 1u &&
                 plane.score_revision[eye] == rev) return;
             const jo_vdp1_window *bounds = &__jo_vdp1_windows[eye];
-            const int left = bounds->left + (bounds->right - bounds->left + 1 - SCORE_WIDTH) / 2;
-            const int top = bounds->top + (bounds->bottom - bounds->top + 1 - SCORE_HEIGHT) / 2;
-            *clip = (jo_vdp1_window){.left = left, .top = top, .right = left + SCORE_WIDTH - 1,
-                                     .bottom = top + SCORE_HEIGHT - 1};
+            const int left = bounds->left + (bounds->right - bounds->left + 1 - LIVE_WIDTH) / 2;
+            const int top = bounds->top + (bounds->bottom - bounds->top + 1 - LIVE_HEIGHT) / 2;
+            *clip = (jo_vdp1_window){.left = left, .top = top, .right = left + LIVE_WIDTH - 1,
+                                     .bottom = top + LIVE_HEIGHT - 1};
             plane.score_seconds[eye] = UINT32_MAX - 1u;
             plane.score_revision[eye] = rev;
             ScoreList *pixels = &plane.score[eye];
@@ -1370,8 +1449,8 @@ static void update_score(const HcMatch *match, const HcSession *session, const H
                 memcpy(banner + len, digits, dlen + 1u);
             }
             const int tw = hc_saturn_menu_text_width(font, banner);
-            const int tx = tw < SCORE_WIDTH ? (SCORE_WIDTH - tw) / 2 : 0;
-            score_text(pixels, tx, (SCORE_HEIGHT - 9) / 2, banner, JO_COLOR_SATURN_RGB(31, 28, 12));
+            const int tx = tw < LIVE_WIDTH ? (LIVE_WIDTH - tw) / 2 : 0;
+            score_text(pixels, tx, 1, banner, JO_COLOR_SATURN_RGB(31, 28, 12));
             plane.score_dirty |= 1u << eye;
             hc_player_hud_score_probe[eye] = 0;
             return;
@@ -1393,13 +1472,12 @@ static void update_score(const HcMatch *match, const HcSession *session, const H
     const uint32_t limit_seconds = seconds > 5999u && seconds != UINT32_MAX ? 5999u : seconds;
     const HcMatchVariant variant = hud_resolved_variant(&match->config);
     const bool teams = hud_is_team_variant(&match->config);
-    uint32_t revision = ((uint32_t)match->team_score[0] * 65536u + match->team_score[1]) ^ ((uint32_t)variant << 24);
+    const uint32_t revision = ((uint32_t)match->team_score[0] << 16) | match->team_score[1];
     uint8_t order[HC_ACTORS];
     unsigned count = 0;
     for (unsigned i = 0; i < HC_ACTORS; ++i) {
         const HcMatchActor *actor = &match->actors[i];
         if (actor->kind == HC_EMPTY) continue;
-        revision = revision * 65599u + ((uint32_t)actor->score << 16 | actor->deaths);
         unsigned j = count++;
         while (j && match->actors[order[j - 1]].score < actor->score) {
             order[j] = order[j - 1];
@@ -1407,8 +1485,24 @@ static void update_score(const HcMatch *match, const HcSession *session, const H
         }
         order[j] = i;
     }
-    revision &= UINT32_C(0x7FFFFFFF);
-    if (clip->right >= 0 && plane.score_seconds[eye] == limit_seconds && plane.score_revision[eye] == revision) return;
+    ScoreList *pixels = &plane.score[eye];
+    unsigned rows = 0;
+    if (!roster_panel(clip) || pixels->actors != count) rows = SCORE_ALL;
+    if (plane.score_seconds[eye] != limit_seconds) rows |= SCORE_CLOCK;
+    if (teams && plane.score_revision[eye] != revision) rows |= SCORE_HEAD;
+    for (unsigned rank = 0; rank < count; ++rank) {
+        const HcMatchActor *actor = &match->actors[order[rank]];
+        const uint32_t value = ((uint32_t)actor->score << 16) | actor->deaths;
+        if (pixels->slot[rank] != order[rank] || pixels->standing[rank] != value)
+            rows |= SCORE_ROW << rank;
+        pixels->slot[rank] = order[rank];
+        pixels->standing[rank] = value;
+    }
+    if (!rows) return;
+    /* A newer scene may replace a queued one before VBlank. Accumulate
+       every changed band until the final prepared list is published. */
+    pixels->dirty_rows |= rows;
+    pixels->actors = count;
     const jo_vdp1_window *bounds = &__jo_vdp1_windows[eye];
     const int left = bounds->left + (bounds->right - bounds->left + 1 - SCORE_WIDTH) / 2;
     const int top = bounds->top + (bounds->bottom - bounds->top + 1 - SCORE_HEIGHT) / 2;
@@ -1416,15 +1510,14 @@ static void update_score(const HcMatch *match, const HcSession *session, const H
                             .bottom = top + SCORE_HEIGHT - 1};
     plane.score_seconds[eye] = limit_seconds;
     plane.score_revision[eye] = revision;
-    ScoreList *pixels = &plane.score[eye];
     pixels->count = 0;
     pixels->font = font;
     static const char *const bots[] = {"BOT 1", "BOT 2", "BOT 3", "BOT 4"};
     const uint16_t blue = JO_COLOR_SATURN_RGB(14,21,31), red = JO_COLOR_SATURN_RGB(31,12,13);
-    score_text(pixels, 3, 2, hud_mode_title(variant), 0xffffu);
+    score_text(pixels, 3, 0, hud_mode_title(variant), 0xffffu);
     score_timer(pixels, limit_seconds);
-    score_text(pixels, 129, 2, "Goal", blue);
-    score_value(pixels, 163, 2, match->config.score_limit, 0xffffu);
+    score_text(pixels, 122, 0, "Goal", blue);
+    score_value(pixels, 158, 0, match->config.score_limit, 0xffffu);
     if (teams) {
         score_text(pixels, 3, 15, "Red", red);
         score_value(pixels, 33, 15, match->team_score[0], red);
@@ -1444,7 +1537,7 @@ static void update_score(const HcMatch *match, const HcSession *session, const H
         const char *name = port < HC_HUMANS ? session->menu.profiles[port].name :
             bots[slot >= session->launch.options.roster.humans ? slot - session->launch.options.roster.humans : slot];
         const uint16_t color = teams ? actor->team == 0 ? red : blue : slot == eye ? 0xffffu : blue;
-        const int y = 28 + 12 * (int)rank;
+        const int y = SCORE_FIRST_Y + SCORE_STEP * (int)rank;
         score_value(pixels, 3, y, rank + 1u, color);
         char shown[HC_PROFILE_NAME + 1];
         size_t length = strlen(name);
@@ -1454,7 +1547,7 @@ static void update_score(const HcMatch *match, const HcSession *session, const H
         while (length && hc_saturn_menu_text_width(font, shown) > 120) shown[--length] = 0;
         score_text(pixels, 18, y, shown, color);
         score_value(pixels, 147, y, actor->score, color);
-        score_value(pixels, 209, y, actor->deaths, color);
+        score_value(pixels, 198, y, actor->deaths, color);
     }
     plane.score_dirty |= 1u << eye;
     hc_player_hud_score_probe[eye] = count;
@@ -1926,6 +2019,14 @@ static void stage_waypoint(HcSaturnHudPaint *paint, const HcSaturnPlayerHud *hud
     const HcSaturnHudElement *element = &hud->elements[waypoint_element(paint->waypoint)];
     paint->waypoint_x = (int16_t)(window->center_x + sx - element->width / 2);
     paint->waypoint_y = (int16_t)(window->center_y + sy_screen - element->height / 2);
+#ifdef HC_RENDER_PROBE_COMBINED
+    /* Reserve the top score strip independently for each viewport. Keep
+       the projected bearing and only move icons that cross the strip. */
+    const int start = window->left + (window->right - window->left + 1 - LIVE_WIDTH) / 2;
+    if (paint->waypoint_x < start + LIVE_WIDTH && paint->waypoint_x + element->width > start &&
+        paint->waypoint_y <= window->top + LIVE_HEIGHT)
+        paint->waypoint_y = (int16_t)(window->top + LIVE_HEIGHT + 1);
+#endif
 }
 
 static void add_blip_dir(HcSaturnHudPaint *paint, const HcSaturnPlayerHud *hud, const HcMatchActor *viewer,

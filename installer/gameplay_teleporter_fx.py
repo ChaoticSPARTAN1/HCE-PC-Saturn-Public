@@ -173,7 +173,7 @@ def _evaluate_generic_shader_pixel(maps, stages, u, v, time_s, anim_value):
     for stage in stages:
         lo = stage["color0_lower"]  # (a, r, g, b)
         hi = stage["color0_upper"]
-        t = anim_value if (stage["flags"] & 4) else 0.0
+        t = stage.get("hill_phase", anim_value if (stage["flags"] & 4) else 0.0)
         c0 = (
             lo[0] + (hi[0] - lo[0]) * t,
             lo[1] + (hi[1] - lo[1]) * t,
@@ -533,7 +533,7 @@ def _cook_edition_frames(reader, definitions, edition, resources, palette, frame
     return _entrance_frames(eval_pixel, shader_meta, extent, model_tag, model_sha, scen_tag, width, height, frame_count, edition, check)
 
 
-def _shader_sampler(reader, definitions, shader_tag, resources, palette, frame_count, check):
+def _shader_sampler(reader, definitions, shader_tag, resources, palette, frame_count, check, *, hill=False):
     shader_struct = definitions.fourcc_struct(shader_tag.group)
     bitmap_evidence = []
 
@@ -573,6 +573,9 @@ def _shader_sampler(reader, definitions, shader_tag, resources, palette, frame_c
             stages.append({
                 "flags": u16("flags"),
                 "color0_lower": c4("color0 animation lower bound"),
+                "color_wave": u16("color0 animation function"),
+                "color_period": struct.unpack("<f", reader.read(
+                    addr + slayout["color0 animation period"][0], 4))[0],
                 "color0_upper": c4("color0 animation upper bound"),
                 "color1": c4("color1"),
                 "in_a": u16("input a"),
@@ -611,10 +614,30 @@ def _shader_sampler(reader, definitions, shader_tag, resources, palette, frame_c
         ]
         if not periods:
             raise SourceError("INTEGRITY", "Xbox teleporter shader has no animated plasma maps")
-        cycle_s = min(periods)
+        if hill and sorted(periods) != [1.0, 3.0, 3.0]:
+            raise SourceError("UNSUPPORTED_FORMAT", "Unexpected hill shader slide periods")
+        cycle_s = max(periods) if hill else min(periods)
 
         def eval_pixel(u, v, frame_idx):
             time_s = frame_idx * (cycle_s / frame_count)
+            if hill:
+                # The hill's final combiner uses jitter. Use repeatable samples
+                # within the authored range. The third stage's spark multiplies
+                # map 2, which has no binding in this two-map shader.
+                for stage in stages:
+                    fn = stage["color_wave"]
+                    if fn == 9:
+                        period = stage["color_period"]
+                        if period != 0.5:
+                            raise SourceError("UNSUPPORTED_FORMAT", "Unexpected hill jitter period")
+                        step = int(time_s / period)
+                        key = struct.pack(">II", shader_tag.datum, step)
+                        stage["hill_phase"] = zlib.crc32(key) / 4294967295
+                    elif fn == 11 and stage["in_c"] == 7 and len(maps) == 2:
+                        stage["hill_phase"] = 0.0
+                    elif fn != 0:
+                        raise SourceError("UNSUPPORTED_FORMAT", "Unsupported hill constant animation")
+                return _evaluate_generic_shader_pixel(maps, stages, u, v, time_s, 0.0)
             # Smoothly pulse between the tag's authored lower and upper color0 bounds.
             anim_val = 0.25 * (1.0 - math.cos(math.tau * frame_idx / frame_count))
             return _evaluate_generic_shader_pixel(maps, stages, u, v, time_s, anim_val)
@@ -668,7 +691,9 @@ def _shader_sampler(reader, definitions, shader_tag, resources, palette, frame_c
         ]
         if not periods:
             raise SourceError("INTEGRITY", "PC teleporter shader has no animated plasma maps")
-        cycle_s = min(periods)
+        if hill and sorted(periods) != [1.0, 3.0, 3.0]:
+            raise SourceError("UNSUPPORTED_FORMAT", "Unexpected hill shader slide periods")
+        cycle_s = max(periods) if hill else min(periods)
 
         def eval_pixel(u, v, frame_idx):
             time_s = frame_idx * (cycle_s / frame_count)
