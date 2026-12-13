@@ -1264,22 +1264,15 @@ static HC_VEH_COLD void project_hybrid_vert(const jo_pos3D_fixed *lp, const Hybr
     out->z_q1 = (uint16_t)(zq ? zq : 1u);
 }
 
-static __attribute__((noinline)) HcStatus stage_hybrid_vehicle(const LoadedHybridModel *loaded, HcCollisionPoint position,
-                                     uint16_t yaw, int16_t pitch, int16_t roll,
-                                     uint16_t turret_yaw, int16_t turret_pitch, int32_t barrel_recoil_q16,
-                                     int32_t cosine, int32_t sine, uint8_t wheel_spin, int16_t steering,
-                                     HcCollisionPoint camera, const jo_vdp1_window *window)
+static HC_VEH_OS bool push_vehicle_matrix(const HcSaturnVehicleHybridModel *m, HcCollisionPoint position,
+                                            uint16_t yaw, int16_t pitch, int16_t roll)
 {
-    const HcSaturnVehicleHybridModel *m = loaded->model;
-    const int32_t focal = __jo_vdp1_projection_distance;
-    if (focal <= 0) return HC_OK;
-
     const int64_t tx = (int64_t)position.x * 16;
     const int64_t ty = -(int64_t)position.z * 16 + m->ground_offset;
     const int64_t tz = (int64_t)position.y * 16;
     if (tx < INT32_MIN || tx > INT32_MAX || ty < INT32_MIN || ty > INT32_MAX ||
         tz < INT32_MIN || tz > INT32_MAX)
-        return HC_NOT_READY;
+        return false;
 
     jo_3d_push_matrix();
     jo_3d_translate_matrix_fixed((jo_fixed)tx, (jo_fixed)ty, (jo_fixed)tz);
@@ -1299,6 +1292,60 @@ static __attribute__((noinline)) HcStatus stage_hybrid_vehicle(const LoadedHybri
             mat[2][c] = rx;
         }
     }
+
+    return true;
+}
+
+#ifdef HC_MATCH_WARTHOGS
+/* Return the minimum shift needed to keep the driver's tires in view.
+   Use the same pose, lens and wheel sprite extents as the actual draw. */
+HC_VEH_COLD int hc_saturn_driver_overflow(const HcMatchWarthog *car, const jo_vdp1_window *window)
+{
+    if (!placed || !car || car->source->chassis.vehicle_class != HC_VCLASS_WARTHOG) return 0;
+    const LoadedHybridModel *loaded = NULL;
+    for (unsigned i = 0; i < placed->count; ++i) {
+        const VehicleSite *site = &vehicle_sites[placed->first + i];
+        if (site->source != car->site || site->variant >= HC_VEHICLE_COUNT) continue;
+        const int slot = hybrid_slot_for_kind[site->variant];
+        if (slot >= 0) loaded = &hybrid_models[slot];
+        break;
+    }
+    if (!loaded || !loaded->ready || loaded->wheel_slot < 0 || !loaded->model->has_wheels) return 0;
+    const HcSaturnVehicleHybridModel *m = loaded->model;
+    if (!push_vehicle_matrix(m, car->motion.position, car->motion.yaw, car->motion.pitch, car->motion.roll))
+        return 0;
+    int overflow = 0;
+    const int lower = window->bottom - window->center_y;
+    for (unsigned i = 0; i < HC_SATURN_VEHICLE_WHEELS; ++i) {
+        jo_pos3D_fixed center;
+        jo_3d_transform_point(&m->wheel_centers[i], &center);
+        if (center.z <= __jo_vdp1_near_z || center.z <= (__jo_vdp1_projection_distance >> 14)) {
+            overflow = 0;
+            break;
+        }
+        const int32_t inv_z = jo_fixed_div(__jo_vdp1_projection_distance, center.z);
+        const int bottom = (int)((((int64_t)center.y + m->wheel_radius) * inv_z) >> 32) - 1;
+        if (bottom > lower + overflow) overflow = bottom - lower;
+    }
+    jo_3d_pop_matrix();
+    /* A wall can force the camera inside the vehicle. Never move the
+       projection axis outside its window in that case. */
+    return overflow < window->center_y - window->top ? overflow : 0;
+}
+#endif
+
+static __attribute__((noinline)) HcStatus stage_hybrid_vehicle(const LoadedHybridModel *loaded, HcCollisionPoint position,
+                                     uint16_t yaw, int16_t pitch, int16_t roll,
+                                     uint16_t turret_yaw, int16_t turret_pitch, int32_t barrel_recoil_q16,
+                                     int32_t cosine, int32_t sine, uint8_t wheel_spin, int16_t steering,
+                                     HcCollisionPoint camera, const jo_vdp1_window *window)
+{
+    const HcSaturnVehicleHybridModel *m = loaded->model;
+    const int32_t focal = __jo_vdp1_projection_distance;
+    if (focal <= 0) return HC_OK;
+
+    if (!push_vehicle_matrix(m, position, yaw, pitch, roll)) return HC_NOT_READY;
+    jo_fixed (*mat)[3] = __jo_3d_current_matrix();
 
     /* Pre-transpose the 3x3 rotation matrix once per vehicle for SH-2 MAC.L dot products. */
     HybridProjCtx ctx;

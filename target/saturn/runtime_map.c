@@ -70,6 +70,13 @@ static HcStatus read_teleporters(HcSaturnRuntimeMap *map, const HcSaturnDiscStre
         if (status == HC_OK) map->ctf_available = 1;
         else if (status == HC_MISSING_SOURCE) status = HC_OK;
     }
+    if (status == HC_OK) {
+        HcCollisionPoint *hill = reserve(arena, HC_MATCH_HILL_LIMIT * sizeof(*hill));
+        if (!hill) return HC_CAPACITY;
+        status = hc_match_read_objectives(&flags, hill, &map->objectives);
+        if (status != HC_OK) return status;
+        arena->used -= (HC_MATCH_HILL_LIMIT - map->objectives.count) * sizeof(*hill);
+    }
     if (status == HC_OK) status = hc_map_teleporters(&flags, NULL, 0, &count);
     if (status != HC_OK || !count) return status;
     teleporters = reserve(arena, count * sizeof(*teleporters));
@@ -151,6 +158,7 @@ static HcStatus read_world_tables(HcSaturnRuntimeMap *map, const HcSaturnDiscStr
         };
     }
     map->spawns = spawns;
+    arena->used -= (spawn_table.count - map->spawn_count) * sizeof(*spawns);
     if (!map->spawn_count) return HC_MISSING_SOURCE;
     status = read_section(map, service, arena, HC_MAP_PICKUPS, UINT32_MAX, &entry, &data);
     if (status == HC_OK) status = hc_map_pickups_open(&entry, data, entry.bytes, &map->pickups);

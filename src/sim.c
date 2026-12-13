@@ -1,4 +1,7 @@
 #include "hc/sim.h"
+#ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
+#include "../target/saturn/weapon_impact_layer.h"
+#endif
 #ifdef HC_RELIEF
 #include "../target/saturn/relief.h"
 #endif
@@ -441,38 +444,50 @@ static int spawn_occupied(const HcMatch *match, unsigned slot, HcCollisionPoint 
     return 0;
 }
 
+/* ScenarioSpawnType is shared by starting locations and equipment. */
+static int scenario_type(const int16_t types[4], HcMatchVariant variant) {
+    enum { SLAYER = 2, ODDBALL = 3, KING = 4, EXCEPT_CTF = 13, EXCEPT_RACE_CTF = 14 };
+    const int wanted = variant == HC_MODE_CTF ? HC_MAP_SPAWN_TYPE_CTF :
+        variant == HC_MODE_KOTH ? KING : variant == HC_MODE_ODDBALL ? ODDBALL : SLAYER;
+    for (unsigned i = 0; i < 4; ++i)
+        if (types[i] == wanted || types[i] == HC_MAP_SPAWN_TYPE_ALL_GAMES ||
+            (variant != HC_MODE_CTF && (types[i] == EXCEPT_CTF || types[i] == EXCEPT_RACE_CTF))) return 1;
+    return 0;
+}
+
 static HcStatus respawn(HcMatch *match, unsigned slot, HcActorKind kind) {
     HcMatchActor *actor = &match->actors[slot];
     const HcMatchConfig *config = &match->config;
     const HcMatchBipedRules *rules = &config->rules->biped;
     HcMatchVariant variant = resolved_variant(config);
-    unsigned ctf_spawns = variant == HC_MODE_CTF && config->source_spawns.count > 0;
-    size_t count = ctf_spawns ? config->source_spawns.count : config->spawn_count;
+    const int scenario_spawns = config->source_spawns.count &&
+        (variant == HC_MODE_CTF || variant == HC_MODE_KOTH || variant == HC_MODE_ODDBALL);
+    size_t count = scenario_spawns ? config->source_spawns.count : config->spawn_count;
     size_t first = ((size_t)slot + actor->generation) % count;
     actor->team = is_team_variant(variant) ? (uint8_t)(slot % HC_CTF_TEAMS) : HC_MATCH_NO_SLOT;
     for (size_t i = 0; i < count; ++i) {
         size_t index = (first + i) % count;
         HcMatchSpawn source;
         const HcMatchSpawn *spawn;
-        if (ctf_spawns) {
+        if (scenario_spawns) {
             HcMapSpawn row;
             HcStatus status = hc_map_spawn_at(&config->source_spawns,(uint32_t)index,&row);
             if (status != HC_OK) return status;
-            if (row.team != actor->team || row.bsp > 0) continue;
-            unsigned eligible = 0;
-            for (unsigned t = 0; t < 4; ++t)
-                eligible |= row.types[t] == HC_MAP_SPAWN_TYPE_CTF || row.types[t] == HC_MAP_SPAWN_TYPE_ALL_GAMES;
-            if (!eligible) continue;
+            if (row.bsp > 0 || !scenario_type(row.types, variant)) continue;
             source = (HcMatchSpawn){{row.position[0],row.position[1],row.position[2]},row.source_index,row.yaw};
-            const int32_t *base = config->ctf_bases[actor->team].position;
-            const int32_t *other = config->ctf_bases[actor->team ^ 1u].position;
-            int64_t a = 0, b = 0;
-            for (unsigned axis = 0; axis < 3; ++axis) {
-                int64_t own = (int64_t)row.position[axis] - base[axis], enemy = (int64_t)row.position[axis] - other[axis];
-                a += own * own;
-                b += enemy * enemy;
+            if (!in_world(source.position)) return HC_INTEGRITY;
+            if (variant == HC_MODE_CTF) {
+                if (row.team != actor->team) continue;
+                const int32_t *base = config->ctf_bases[actor->team].position;
+                const int32_t *other = config->ctf_bases[actor->team ^ 1u].position;
+                int64_t a = 0, b = 0;
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    int64_t own = (int64_t)row.position[axis] - base[axis], enemy = (int64_t)row.position[axis] - other[axis];
+                    a += own * own;
+                    b += enemy * enemy;
+                }
+                if (a > b) continue;
             }
-            if (a > b) continue;
             spawn = &source;
         } else spawn = &config->spawns[index];
         HcCollisionPoint position = spawn->position;
@@ -536,59 +551,12 @@ static HcStatus respawn(HcMatch *match, unsigned slot, HcActorKind kind) {
     return HC_NOT_READY;
 }
 
-enum {
-    PICKUP_TYPE_NONE = 0,
-    PICKUP_TYPE_CTF = 1,
-    PICKUP_TYPE_SLAYER = 2,
-    PICKUP_TYPE_ODDBALL = 3,
-    PICKUP_TYPE_KOTH = 4,
-    PICKUP_TYPE_ALL_GAMES = 12,
-    PICKUP_TYPE_ALL_EXCEPT_CTF = 13,
-    PICKUP_TYPE_ALL_EXCEPT_RACE_CTF = 14
-};
-
 static int pickup_matches_variant(const HcMapPickup *pickup, HcMatchVariant variant) {
-    int any_type = 0;
-    for (unsigned t = 0; t < 4u; ++t) {
-        if (pickup->types[t] != PICKUP_TYPE_NONE) { any_type = 1; break; }
+    if (pickup->selector_flags & HC_MAP_PICKUP_SLAYER) {
+        if (variant == HC_MODE_SLAYER || variant == HC_MODE_TEAM_SLAYER || variant == HC_MODE_DEFAULT ||
+            !(pickup->types[0] || pickup->types[1] || pickup->types[2] || pickup->types[3])) return 1;
     }
-    if (!any_type) return (pickup->selector_flags & HC_MAP_PICKUP_SLAYER) != 0;
-    switch (variant) {
-    case HC_MODE_CTF:
-        for (unsigned t = 0; t < 4u; ++t) {
-            if (pickup->types[t] == PICKUP_TYPE_CTF || pickup->types[t] == PICKUP_TYPE_ALL_GAMES)
-                return 1;
-        }
-        return 0;
-    case HC_MODE_KOTH:
-        for (unsigned t = 0; t < 4u; ++t) {
-            if (pickup->types[t] == PICKUP_TYPE_KOTH || pickup->types[t] == PICKUP_TYPE_ALL_GAMES ||
-                pickup->types[t] == PICKUP_TYPE_ALL_EXCEPT_CTF ||
-                pickup->types[t] == PICKUP_TYPE_ALL_EXCEPT_RACE_CTF)
-                return 1;
-        }
-        return 0;
-    case HC_MODE_ODDBALL:
-        for (unsigned t = 0; t < 4u; ++t) {
-            if (pickup->types[t] == PICKUP_TYPE_ODDBALL || pickup->types[t] == PICKUP_TYPE_ALL_GAMES ||
-                pickup->types[t] == PICKUP_TYPE_ALL_EXCEPT_CTF ||
-                pickup->types[t] == PICKUP_TYPE_ALL_EXCEPT_RACE_CTF)
-                return 1;
-        }
-        return 0;
-    case HC_MODE_DEFAULT:
-    case HC_MODE_SLAYER:
-    case HC_MODE_TEAM_SLAYER:
-    default:
-        if (pickup->selector_flags & HC_MAP_PICKUP_SLAYER) return 1;
-        for (unsigned t = 0; t < 4u; ++t) {
-            if (pickup->types[t] == PICKUP_TYPE_SLAYER || pickup->types[t] == PICKUP_TYPE_ALL_GAMES ||
-                pickup->types[t] == PICKUP_TYPE_ALL_EXCEPT_CTF ||
-                pickup->types[t] == PICKUP_TYPE_ALL_EXCEPT_RACE_CTF)
-                return 1;
-        }
-        return 0;
-    }
+    return scenario_type(pickup->types, variant);
 }
 
 /* Pure-integer IEEE-754 positive float ratio w1 / (w0 + w1) scaled to Q0.8 (1..255). */
@@ -775,6 +743,67 @@ void hc_match_weapon_site_current(const HcMatch *match, size_t index, uint8_t *k
     if (weapon) *weapon = use_alt ? site->alt_weapon : site->weapon;
 }
 
+static int64_t hill_turn(HcCollisionPoint a, HcCollisionPoint b, HcCollisionPoint p) {
+    return (int64_t)(b.x - a.x) * (p.y - a.y) - (int64_t)(b.y - a.y) * (p.x - a.x);
+}
+
+/* The scenario stores unordered hill flags. Wrap the primary set once
+   during loading, retaining only its counterclockwise boundary in map RAM. */
+HC_SIM_COLD HcStatus hc_match_read_objectives(const HcMapTable *flags,
+        HcCollisionPoint hill[HC_MATCH_HILL_LIMIT], HcMatchObjectives *out) {
+    enum { BALL_SPAWN = 2, HILL_FLAG = 8 };
+    HcCollisionPoint points[HC_MATCH_HILL_LIMIT];
+    HcMatchObjectives result = {0};
+    unsigned n = 0, start = 0;
+    int64_t x = 0, y = 0, z = 0;
+    if (!flags || !hill || !out) return HC_INVALID_ARGUMENT;
+    for (uint32_t i = 0; i < flags->count; ++i) {
+        HcMapFlag row;
+        HcStatus status = hc_map_flag_at(flags, i, &row);
+        if (status != HC_OK) return status;
+        if (row.usage_id || (row.type != BALL_SPAWN && row.type != HILL_FLAG)) continue;
+        HcCollisionPoint p = {row.position[0], row.position[1], row.position[2]};
+        if (!in_world(p)) return HC_INTEGRITY;
+        if (row.type == BALL_SPAWN) {
+            if (!result.has_ball) result.ball = p;
+            result.has_ball = 1;
+            continue;
+        }
+        if (n == HC_MATCH_HILL_LIMIT) return HC_CAPACITY;
+        if (!n || p.z < result.low_z) result.low_z = p.z;
+        if (!n || p.z > result.high_z) result.high_z = p.z;
+        if (!n || p.x < points[start].x || (p.x == points[start].x && p.y < points[start].y)) start = n;
+        x += p.x;
+        y += p.y;
+        z += p.z;
+        points[n++] = p;
+    }
+    if (n >= 3) {
+        result.center = (HcCollisionPoint){(int32_t)sim_sdiv64(x, n), (int32_t)sim_sdiv64(y, n),
+                                           (int32_t)sim_sdiv64(z, n)};
+        unsigned at = start;
+        do {
+            if (result.count == n) return HC_INTEGRITY;
+            hill[result.count++] = points[at];
+            unsigned next = at;
+            for (unsigned j = 0; j < n; ++j) {
+                int64_t side = hill_turn(points[at], points[next], points[j]);
+                if (side < 0 || (!side &&
+                    (match_magnitude(points[j].x - points[at].x) > match_magnitude(points[next].x - points[at].x) ||
+                     match_magnitude(points[j].y - points[at].y) > match_magnitude(points[next].y - points[at].y))))
+                    next = j;
+            }
+            at = next;
+        } while (at != start);
+        if (result.count >= 3) result.vertices = hill;
+        else result.count = 0;
+    }
+    *out = result;
+    return HC_OK;
+}
+
+static int floor_height_at(const HcMatch *, int32_t, int32_t, int32_t, int32_t, int32_t *);
+
 HC_SIM_COLD HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config) {
     HcRosterLayout layout;
 #ifndef __sh__
@@ -798,6 +827,8 @@ HC_SIM_COLD HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config)
         config->grenade_site_count > HC_MATCH_GRENADE_SITES || (config->grenade_site_count && !config->grenade_sites) ||
         config->weapon_site_count > HC_MATCH_WEAPON_SITES || (config->weapon_site_count && !config->weapon_sites) ||
         config->hill_radius < 0 || config->hill_radius > MATCH_WORLD_BOUND ||
+        (config->source_spawns.count && (!config->source_spawns.records ||
+            config->source_spawns.stride != HC_MAP_SPAWN_BYTES || config->source_spawns.count > UINT16_MAX)) ||
         config->has_min_walkable_z > 1 || config->has_void_kill_z > 1 || config->void_ledge_guard > 1 ||
         (config->has_min_walkable_z && match_magnitude(config->min_walkable_z) > MATCH_WORLD_BOUND) ||
         (config->has_void_kill_z && match_magnitude(config->void_kill_z) > MATCH_WORLD_BOUND) ||
@@ -810,6 +841,12 @@ HC_SIM_COLD HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config)
         config->time_limit_ticks > UINT32_MAX - config->rules->respawn_ticks - config->rules->suicide_penalty_ticks)
         return HC_INVALID_ARGUMENT;
     variant = resolved_variant(config);
+    if (variant == HC_MODE_CTF || variant == HC_MODE_ODDBALL) {
+        if (!config->rules->objective_melee || !config->rules->pickup_radius) return HC_MISSING_SOURCE;
+        const HcMatchObjectiveMelee *bash = &config->rules->objective_melee[variant == HC_MODE_ODDBALL];
+        if (!bash->melee_ticks || bash->melee_key >= bash->melee_ticks ||
+            !valid_damage(&bash->melee_damage)) return HC_INTEGRITY;
+    }
     if (is_team_variant(variant) && config->roster.humans + config->roster.bots < 2)
         return HC_INVALID_ARGUMENT;
     if (variant == HC_MODE_CTF && (!config->ctf_bases ||
@@ -914,13 +951,35 @@ HC_SIM_COLD HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config)
             if (row->usage_id != (int16_t)team || row->type != HC_MAP_FLAG_CTF || !in_world(base)) return HC_INTEGRITY;
         }
     } else if (variant == HC_MODE_ODDBALL) {
-        HcCollisionPoint base = config->hill_radius > 0 ? config->hill_position : config->spawns[0].position;
-        if (!in_world(base)) return HC_INTEGRITY;
+        if (!config->objectives || !config->objectives->has_ball)
+            return HC_MISSING_SOURCE;
+        if (!in_world(config->objectives->ball)) return HC_INTEGRITY;
+    } else if (variant == HC_MODE_KOTH) {
+        const HcMatchObjectives *o = config->objectives;
+        if (!o && !config->hill_radius) return HC_MISSING_SOURCE;
+        if (o && (!o->vertices || o->count < 3 || o->count > HC_MATCH_HILL_LIMIT)) return HC_MISSING_SOURCE;
+        if (o) {
+            if (!in_world(o->center) || o->low_z > o->high_z) return HC_INTEGRITY;
+            for (unsigned i = 0; i < o->count; ++i)
+                if (!in_world(o->vertices[i])) return HC_INTEGRITY;
+        } else if (!in_world(config->hill_position)) return HC_INTEGRITY;
     }
 #ifdef __sh__
     memset(m, 0, sizeof(*m));
 #endif
     m->config = *config;
+    if (variant == HC_MODE_KOTH && config->objectives) {
+        /* A hill can straddle a void. Use an authored boundary point for
+           guidance when the mean of its markers has no supporting floor. */
+        const HcMatchObjectives *o = config->objectives;
+        const int32_t height = config->rules->biped.height[0];
+        HcCollisionPoint goal = o->center;
+        for (unsigned i = 0; !floor_height_at(m, goal.x, goal.y, goal.z + height, goal.z - height, NULL); ++i) {
+            if (i == o->count) return HC_MISSING_SOURCE;
+            goal = o->vertices[i];
+        }
+        m->config.hill_position = goal;
+    }
     m->random = config->seed;
     m->phase = HC_MATCH_RUNNING;
     m->winner = HC_MATCH_NO_SLOT;
@@ -929,11 +988,11 @@ HC_SIM_COLD HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config)
         for (unsigned team = 0; team < HC_CTF_TEAMS; ++team) {
             const HcMapFlag *row = &config->ctf_bases[team];
             HcCollisionPoint base = {row->position[0],row->position[1],row->position[2]};
-            m->flags[team] = (HcMatchFlag){base,base,0,HC_FLAG_AT_BASE,HC_MATCH_NO_SLOT};
+            m->flags[team] = (HcMatchFlag){base,base,0,HC_FLAG_AT_BASE,HC_MATCH_NO_SLOT,0,0};
         }
     } else if (variant == HC_MODE_ODDBALL) {
-        HcCollisionPoint base = config->hill_radius > 0 ? config->hill_position : config->spawns[0].position;
-        m->flags[0] = (HcMatchFlag){base, base, 0, HC_FLAG_AT_BASE, HC_MATCH_NO_SLOT};
+        HcCollisionPoint base = config->objectives->ball;
+        m->flags[0] = (HcMatchFlag){base,base,0,HC_FLAG_AT_BASE,HC_MATCH_NO_SLOT,0,0};
     }
     for (unsigned i = 0; i < HC_ACTORS; ++i) {
         if (layout.actors[i] == HC_EMPTY) continue;
@@ -2046,11 +2105,43 @@ static void reset_flag(HcMatchFlag *flag) {
     flag->state = HC_FLAG_AT_BASE;
     flag->carrier = HC_MATCH_NO_SLOT;
     flag->dropped_at = 0;
+    flag->release_mask = flag->falling = 0;
 }
 
 static int flag_in_reach(HcCollisionPoint actor, HcCollisionPoint position, int32_t radius) {
     int64_t x = (int64_t)actor.x - position.x, y = (int64_t)actor.y - position.y, z = (int64_t)actor.z - position.z;
     return x*x + y*y + z*z < (int64_t)radius*radius;
+}
+
+static int pickup_reachable(const HcMatch *, HcCollisionPoint, HcCollisionPoint, int32_t);
+
+static HcStatus drop_objective(HcMatch *match, uint8_t slot, unsigned index, HcMatchEvents *events) {
+    HcMatchActor *actor = &match->actors[slot];
+    HcMatchFlag *flag = &match->flags[index];
+    flag->state = HC_FLAG_DROPPED;
+    flag->carrier = HC_MATCH_NO_SLOT;
+    flag->position = actor->position;
+    flag->dropped_at = match->tick;
+    flag->falling = 1;
+    /* A voluntary release must not immediately trigger walk-over pickup.
+       Other players remain eligible, including a teammate taking a pass. */
+    flag->release_mask = actor->alive ? (uint8_t)(1u << slot) : 0;
+    actor->melee_wait = 0;
+    actor->hill_ticks = 0;
+    return flag_event(events, HC_MATCH_FLAG_DROPPED, actor->position, slot,
+        resolved_variant(&match->config) == HC_MODE_CTF ? (uint8_t)index : HC_MATCH_NO_SLOT);
+}
+
+static void take_objective(HcMatch *match, uint8_t slot, HcMatchFlag *flag) {
+    HcMatchActor *actor = &match->actors[slot];
+    flag->state = HC_FLAG_CARRIED;
+    flag->carrier = slot;
+    flag->position = actor->position;
+    flag->dropped_at = 0;
+    flag->release_mask = flag->falling = 0;
+    actor->hill_ticks = actor->melee_wait = actor->switch_wait = 0;
+    match->bots[slot].waypoint = UINT16_MAX;
+    match->bots[slot].refresh_tick = 0;
 }
 
 static HcStatus update_flags(HcMatch *match, uint8_t slot, HcMatchEvents *events) {
@@ -2059,7 +2150,8 @@ static HcStatus update_flags(HcMatch *match, uint8_t slot, HcMatchEvents *events
     if (carried < HC_CTF_TEAMS) {
         HcMatchFlag *flag = &match->flags[carried];
         flag->position = actor->position;
-        if (flag_in_reach(actor->position,match->flags[actor->team].base,MATCH_ONE)) {
+        if (pickup_reachable(match, actor->position, match->flags[actor->team].base, MATCH_ONE)) {
+            actor->melee_wait = 0;
             if (match->team_score[actor->team] != UINT16_MAX) ++match->team_score[actor->team];
             if (actor->score != UINT16_MAX) ++actor->score;
             reset_flag(flag);
@@ -2070,18 +2162,16 @@ static HcStatus update_flags(HcMatch *match, uint8_t slot, HcMatchEvents *events
     const int32_t radius = match->config.rules->pickup_radius;
     for (unsigned team = 0; team < HC_CTF_TEAMS; ++team) {
         HcMatchFlag *flag = &match->flags[team];
-        if (flag->state == HC_FLAG_CARRIED || !flag_in_reach(actor->position,flag->position,radius)) continue;
+        if (flag->state == HC_FLAG_CARRIED || (flag->release_mask & (1u << slot)) ||
+            (team == actor->team && flag->state == HC_FLAG_AT_BASE) ||
+            !pickup_reachable(match, actor->position, flag->position, radius)) continue;
         if (team == actor->team) {
-            if (flag->state == HC_FLAG_AT_BASE) continue;
             reset_flag(flag);
             HcStatus status = flag_event(events,HC_MATCH_FLAG_RETURNED,flag->position,slot,(uint8_t)team);
             if (status != HC_OK) return status;
         } else {
-            int first_take = flag->state == HC_FLAG_AT_BASE;
-            flag->state = HC_FLAG_CARRIED;
-            flag->carrier = slot;
-            flag->position = actor->position;
-            if (first_take) return flag_event(events,HC_MATCH_FLAG_TAKEN,actor->position,slot,actor->team);
+            take_objective(match, slot, flag);
+            return flag_event(events,HC_MATCH_FLAG_TAKEN,actor->position,slot,actor->team);
         }
     }
     return HC_OK;
@@ -2099,27 +2189,34 @@ static HcStatus update_oddball(HcMatch *match, uint8_t slot, HcMatchEvents *even
         return HC_OK;
     }
     if (ball->state != HC_FLAG_CARRIED) {
-        int32_t radius = match->config.rules->pickup_radius ? match->config.rules->pickup_radius : MATCH_ONE;
-        if (flag_in_reach(actor->position, ball->position, radius)) {
-            ball->state = HC_FLAG_CARRIED;
-            ball->carrier = slot;
-            ball->position = actor->position;
-            actor->hill_ticks = 0;
+        int32_t radius = match->config.rules->pickup_radius;
+        if (!(ball->release_mask & (1u << slot)) &&
+            pickup_reachable(match, actor->position, ball->position, radius)) {
+            take_objective(match, slot, ball);
             return flag_event(events, HC_MATCH_FLAG_TAKEN, actor->position, slot, HC_MATCH_NO_SLOT);
         }
     }
     return HC_OK;
 }
 
+int hc_match_in_hill(const HcMatchConfig *config, HcCollisionPoint position) {
+    const HcMatchObjectives *o = config->objectives;
+    if (!o) return flag_in_reach(position, config->hill_position, config->hill_radius);
+    /* Admit the standing body at the marker elevation, including slopes,
+       without counting players on another floor above or below it. */
+    const int32_t height = config->rules->biped.height[0];
+    if (!o->count || (int64_t)position.z + height < o->low_z || (int64_t)position.z - height > o->high_z) return 0;
+    for (unsigned i = 0, j = o->count - 1u; i < o->count; j = i++)
+        if (hill_turn(o->vertices[j], o->vertices[i], position) < 0) return 0;
+    return 1;
+}
+
 static void update_koth(HcMatch *match) {
-    HcCollisionPoint center = match->config.hill_radius > 0 ?
-        match->config.hill_position : match->config.spawns[0].position;
-    int32_t radius = match->config.hill_radius > 0 ? match->config.hill_radius : 2 * MATCH_ONE;
     uint8_t occupant = HC_MATCH_NO_SLOT;
     unsigned count = 0;
     for (unsigned i = 0; i < HC_ACTORS; ++i) {
         if (!match->actors[i].alive) continue;
-        if (flag_in_reach(match->actors[i].position, center, radius)) {
+        if (hc_match_in_hill(&match->config, match->actors[i].position)) {
             occupant = (uint8_t)i;
             ++count;
         }
@@ -2137,7 +2234,8 @@ HcStatus hc_match_cycle_test_weapon(HcMatch *match, uint8_t slot_index, HcMatchE
     if (!match || !events || (events->capacity && !events->items) || events->count > events->capacity)
         return HC_INVALID_ARGUMENT;
     if (match->phase != HC_MATCH_RUNNING || !match->config.test_weapon_mask ||
-        slot_index >= match->config.roster.humans || !match->actors[slot_index].alive)
+        slot_index >= match->config.roster.humans || !match->actors[slot_index].alive ||
+        carried_flag(match, slot_index) < HC_CTF_TEAMS)
         return HC_NOT_READY;
 #ifdef HC_MATCH_WARTHOGS
     if (hc_match_warthog_driver(match,slot_index)) return HC_NOT_READY;
@@ -3044,11 +3142,11 @@ static HcStatus spawn_dropped_weapon(HcMatch *match, HcCollisionPoint position,
         }
     }
     if (index >= HC_MATCH_DROPPED_WEAPONS) return HC_OK;
-    if (match->config.collision && match->config.collision_scratch) {
-        HcStatus snap = snap_point_to_floor(match->config.collision, match->config.collision_scratch,
-                                            &position, 3277, 262144);
-        if (snap != HC_OK) return snap;
-    }
+    /* Release from the same stance-dependent origin as a live shot. The
+       camera has already switched to its chase offset after a death. */
+    const int32_t height = stance_value(match->config.rules->biped.eye_height,
+                                        match->actors[actor_slot].stance);
+    if (!point_add(position, (HcCollisionPoint){0, 0, height}, &position)) return HC_CAPACITY;
     dropped.fire_wait = 0;
     dropped.reload_wait = 0;
     dropped.reload_phase = HC_RELOAD_NONE;
@@ -3060,9 +3158,87 @@ static HcStatus spawn_dropped_weapon(HcMatch *match, HcCollisionPoint position,
         .position = position,
         .despawn_at = match->tick > UINT32_MAX - lifetime ? UINT32_MAX : match->tick + lifetime,
         .weapon = dropped,
-        .active = 1
+        .active = 1, .fall_tick = 1
     };
     return emit_event(events, HC_MATCH_WEAPON_DROPPED, position, actor_slot, HC_MATCH_NO_SLOT, dropped.id);
+}
+
+/* Dropped weapons, flags and skulls share the same swept gravity step.
+   HC_NOT_READY indicates an item fell out of the playable world. */
+static HC_SIM_COLD HcStatus fall_item(const HcMatchConfig *config, HcCollisionPoint *position,
+                                      uint32_t tick, int *landed) {
+    const int32_t lower = config->has_void_kill_z ? config->void_kill_z : -MATCH_WORLD_BOUND;
+    if (position->z <= lower) return HC_NOT_READY;
+    const uint32_t speed = (uint32_t)config->rules->biped.gravity * tick;
+    const uint32_t remaining = (uint32_t)(position->z - lower);
+    HcCollisionPoint end = *position;
+    end.z -= (int32_t)(speed < remaining ? speed : remaining);
+    HcSweepHit hit;
+    HcStatus status = hc_collision_sweep(config->collision, *position, end,
+                                         (HcSweepBody){0, 0}, config->collision_scratch, &hit);
+    if (status != HC_OK) return status;
+    *landed = hit.hit;
+    if (hit.hit) {
+        if (hit.fraction)
+            position->z -= scale_q16(position->z - end.z, (int32_t)hit.fraction - 1);
+    } else if (speed >= remaining) return HC_NOT_READY;
+    else *position = end;
+    return HC_OK;
+}
+
+/* Advance once per match tick, even if no actors are alive. */
+static HC_SIM_COLD HcStatus update_dropped_weapons(HcMatch *match) {
+    const HcMatchConfig *config = &match->config;
+    const int32_t lower = config->has_void_kill_z ? config->void_kill_z : -MATCH_WORLD_BOUND;
+    for (unsigned i = 0; i < HC_MATCH_DROPPED_WEAPONS; ++i) {
+        HcMatchDroppedWeapon *drop = &match->dropped_weapons[i];
+        if (!drop->active) continue;
+        if (match->tick >= drop->despawn_at || drop->position.z < lower) {
+            drop->active = 0;
+            continue;
+        }
+        if (!drop->fall_tick) continue;
+        int landed;
+        HcStatus status = fall_item(config, &drop->position, drop->fall_tick, &landed);
+        if (status == HC_NOT_READY) drop->active = 0;
+        else if (status != HC_OK) return status;
+        else if (landed) drop->fall_tick = 0;
+        else ++drop->fall_tick;
+    }
+    return HC_OK;
+}
+
+static HC_SIM_COLD HcStatus update_dropped_objectives(HcMatch *match, HcMatchVariant variant,
+                                                      HcMatchEvents *events) {
+    const HcMatchConfig *config = &match->config;
+    const unsigned count = variant == HC_MODE_CTF ? HC_CTF_TEAMS : 1;
+    for (unsigned team = 0; team < count; ++team) {
+        HcMatchFlag *item = &match->flags[team];
+        if (item->state != HC_FLAG_DROPPED) continue;
+        const uint32_t age = match->tick - item->dropped_at;
+        int expired = age > (uint32_t)CTF_RETURN_SECONDS * config->rules->tick_hz;
+        if (!expired && age && item->falling) {
+            int landed;
+            HcStatus status = fall_item(config, &item->position, age, &landed);
+            if (status == HC_NOT_READY) expired = 1;
+            else if (status != HC_OK) return status;
+            else if (landed) item->falling = 0;
+        }
+        if (expired) {
+            reset_flag(item);
+            HcStatus status = flag_event(events, HC_MATCH_FLAG_RETURNED, item->position, HC_MATCH_NO_SLOT,
+                variant == HC_MODE_CTF ? (uint8_t)team : HC_MATCH_NO_SLOT);
+            if (status != HC_OK) return status;
+        } else if (item->release_mask) {
+            for (unsigned slot = 0; slot < HC_ACTORS; ++slot) {
+                if (!(item->release_mask & (1u << slot))) continue;
+                const HcMatchActor *actor = &match->actors[slot];
+                if (!actor->alive || !flag_in_reach(actor->position, item->position, config->rules->pickup_radius))
+                    item->release_mask = 0;
+            }
+        }
+    }
+    return HC_OK;
 }
 
 static HcStatus kill_actor(HcMatch *match, uint8_t target, uint8_t attacker, uint8_t weapon,
@@ -3106,20 +3282,34 @@ static HcStatus kill_actor(HcMatch *match, uint8_t target, uint8_t attacker, uin
     if (status == HC_OK) {
         ev->grenade = grenade;
         unsigned carried = carried_flag(match,target);
-        if (carried < HC_CTF_TEAMS) {
-            HcMatchFlag *flag = &match->flags[carried];
-            flag->state = HC_FLAG_DROPPED;
-            flag->carrier = HC_MATCH_NO_SLOT;
-            flag->position = actor->position;
-            flag->dropped_at = match->tick;
-            status = flag_event(events,HC_MATCH_FLAG_DROPPED,actor->position,target,
-                variant == HC_MODE_CTF ? (uint8_t)carried : HC_MATCH_NO_SLOT);
-        }
+        if (carried < HC_CTF_TEAMS) status = drop_objective(match, target, carried, events);
     }
     if (status == HC_OK && match->config.rules->pickup_radius > 0 && active_copy.id < HC_WEAPONS)
         status = spawn_dropped_weapon(match, actor->position, active_copy, target, events);
     return status;
 }
+
+#ifdef HC_MATCH_WARTHOGS
+static HcStatus vehicle_step(HcMatch *match, unsigned slot, const HcActions *actions,
+                             HcVehicleStepResult *result, bool *consumed, HcMatchEvents *events) {
+    HcStatus status = hc_match_vehicle_motion_step(match, slot, actions, result, consumed);
+    if (status != HC_OK || !result->splattered_mask) return status;
+    for (unsigned v = 0; v < HC_ACTORS; ++v) {
+        if (!(result->splattered_mask & (1u << v))) continue;
+        match->actors[v].shields = 0;
+        status = kill_actor(match, (uint8_t)v, (uint8_t)slot, HC_MATCH_NO_SLOT, HC_MATCH_NO_SLOT, events);
+        if (status != HC_OK) return status;
+    }
+    return HC_OK;
+}
+
+HcStatus hc_match_vehicle_step(HcMatch *match, unsigned slot, const HcActions *actions,
+                               HcVehicleStepResult *result, bool *consumed) {
+    HcVehicleStepResult local;
+    HcMatchEvents discard = {&hc_sim_discard_event, 1, 0};
+    return vehicle_step(match, slot, actions, result ? result : &local, consumed, &discard);
+}
+#endif
 
 static HcStatus apply_damage(HcMatch *match, uint8_t target, uint8_t attacker, uint8_t weapon_id, uint8_t grenade,
                              HcMatchDamage rules, int32_t scale, int emp, HcMatchEvents *events) {
@@ -3462,7 +3652,8 @@ static int pickup_reachable(const HcMatch *match, HcCollisionPoint from, HcColli
 
 int hc_match_weapon_use(const HcMatch *match, uint8_t slot) {
     if (!match || match->phase != HC_MATCH_RUNNING || slot >= HC_ACTORS ||
-        !match->actors[slot].alive || !match->config.rules || !match->config.rules->pickup_radius)
+        !match->actors[slot].alive || !match->config.rules || !match->config.rules->pickup_radius ||
+        carried_flag(match, slot) < HC_CTF_TEAMS)
         return 0;
     const HcMatchActor *actor = &match->actors[slot];
     if (actor->weapons[1].id == HC_MATCH_NO_SLOT) return 0;
@@ -3478,7 +3669,7 @@ int hc_match_weapon_use(const HcMatch *match, uint8_t slot) {
     }
     for (unsigned d = 0; d < HC_MATCH_DROPPED_WEAPONS; ++d) {
         const HcMatchDroppedWeapon *drop = &match->dropped_weapons[d];
-        if (!drop->active || match->tick >= drop->despawn_at) continue;
+        if (!drop->active || drop->fall_tick || match->tick >= drop->despawn_at) continue;
         if (drop->weapon.id == actor->weapons[0].id || drop->weapon.id == actor->weapons[1].id) continue;
         if (pickup_reachable(match, actor->position, drop->position, radius)) return 1;
     }
@@ -3613,8 +3804,7 @@ static HcStatus update_weapon_pickups(HcMatch *match, uint8_t slot, const HcMatc
 
     for (unsigned d = 0; d < HC_MATCH_DROPPED_WEAPONS; ++d) {
         HcMatchDroppedWeapon *drop = &match->dropped_weapons[d];
-        if (!drop->active) continue;
-        if (match->tick >= drop->despawn_at) { drop->active = 0; continue; }
+        if (!drop->active || drop->fall_tick) continue;
         if (!pickup_in_range(actor->position, drop->position, radius)) continue;
         const HcMatchWeaponRules *wr = &rules->weapons[drop->weapon.id];
         unsigned match_slot = 2;
@@ -3678,7 +3868,8 @@ static HcStatus update_weapon_pickups(HcMatch *match, uint8_t slot, const HcMatc
     return HC_OK;
 }
 
-static HcStatus update_melee(HcMatch *match, uint8_t slot, HcMatchEvents *events) {
+static HcStatus update_melee(HcMatch *match, uint8_t slot, const HcMatchObjectiveMelee *bash,
+                              HcMatchEvents *events) {
     HcMatchActor *actor = &match->actors[slot];
     uint8_t id = actor->weapons[actor->active_weapon].id, target = HC_MATCH_NO_SLOT;
     const HcMatchWeaponRules *weapon = &match->config.rules->weapons[id];
@@ -3687,7 +3878,9 @@ static HcStatus update_melee(HcMatch *match, uint8_t slot, HcMatchEvents *events
     int32_t cosine, sine, pitch_cosine, pitch_sine, velocity, scale;
     HcStatus status;
     if (!actor->melee_wait) return HC_OK;
-    if (actor->melee_wait-- != weapon->melee_ticks - weapon->melee_key) return HC_OK;
+    const unsigned hit_frame = bash ? bash->melee_ticks - bash->melee_key : weapon->melee_ticks - weapon->melee_key;
+    if (actor->melee_wait-- != hit_frame) return HC_OK;
+    const HcMatchDamage *damage = bash ? &bash->melee_damage : &weapon->melee_damage;
     status = hc_match_camera(match, slot, &origin);
     if (status != HC_OK) return status;
     cosine = match_cosine(actor->yaw);
@@ -3755,7 +3948,7 @@ static HcStatus update_melee(HcMatch *match, uint8_t slot, HcMatchEvents *events
         int64_t dx = (int64_t)victim->position.x - actor->position.x;
         int64_t dy = (int64_t)victim->position.y - actor->position.y;
         int64_t behind_dot = dx * tc + dy * ts;
-        if (facing_dot > 16384 && behind_dot > 0 && weapon->melee_damage.maximum > 0) {
+        if (facing_dot > 16384 && behind_dot > 0 && damage->maximum > 0) {
             /* Halo CE back-smack: lethal melee assassination from behind target's facing cone. */
             int32_t lethal = match->config.rules->biped.shields + match->config.rules->biped.vitality;
             HcMatchDamage back_smack = {
@@ -3771,7 +3964,7 @@ static HcStatus update_melee(HcMatch *match, uint8_t slot, HcMatchEvents *events
     else if (velocity <= 0) scale = 0;
     else if (velocity >= scale) scale = MATCH_ONE;
     else scale = (int32_t)sim_udiv64((uint64_t)(uint32_t)velocity * MATCH_ONE, (uint64_t)(uint32_t)scale);
-    return apply_damage(match, target, slot, id, HC_MATCH_NO_SLOT, weapon->melee_damage, scale, 0, events);
+    return apply_damage(match, target, slot, id, HC_MATCH_NO_SLOT, *damage, scale, 0, events);
 }
 
 static HcStatus blast_visible(HcMatch *match, HcCollisionPoint origin, HcCollisionPoint center,
@@ -3891,6 +4084,23 @@ static HcStatus emit_world_impact(HcMatch *match, const HcMatchProjectile *proje
     HcPointContact point;
     uint8_t material;
     HcCollisionPoint start = projectile->position;
+#ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
+    const bool flame = projectile->weapon == HC_FLAMETHROWER && !projectile->vehicle_weapon;
+    HcSweepHit ray;
+    if (flame && !hit->fraction) {
+        /* An initial sphere overlap has no point contact. Locate only a surface
+           within the original radius in the firing direction. Never advance
+           the projectile, apply more damage or reach behind the first wall. */
+        const HcCollisionPoint v = projectile->velocity;
+        const uint32_t speed = match_length(v.x, v.y, v.z);
+        if (!speed || !point_add(start, scaled_direction(v, speed, radius), &end) ||
+            hc_collision_sweep(match->config.collision, start, end, (HcSweepBody){0,0},
+                match->config.collision_scratch, &ray) != HC_OK || !ray.hit)
+            return HC_OK;
+        hit = &ray;
+        radius = 0;
+    }
+#endif
     if (radius && hit->normal_valid) {
         HcCollisionPoint offset = {
             (int32_t)(-(int64_t)radius*hit->normal[0]/MATCH_NORMAL_ONE),
@@ -3902,6 +4112,13 @@ static HcStatus emit_world_impact(HcMatch *match, const HcMatchProjectile *proje
     }
     HcStatus status = hc_collision_point_contact(match->config.collision,start,end,hit,&point);
     if (status == HC_OK) status = hc_collision_contact_material(match->config.contact_materials, &point, &material);
+#ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
+    if (flame) {
+        if (status == HC_OK)
+            hc_saturn_weapon_flame_contact(projectile->owner, match->tick, point.position, material);
+        return HC_OK;
+    }
+#endif
     if (status == HC_NOT_READY || status == HC_MISSING_SOURCE) return HC_OK;
     if (status != HC_OK) return status;
     HcMatchEvent *event = NULL;
@@ -4231,8 +4448,11 @@ static HcStatus update_projectiles(HcMatch *match, HcMatchEvents *events) {
                 trace_end.y != projectile->trace_start.y || trace_end.z != projectile->trace_start.z;
         }
         if (world.hit && target == HC_MATCH_NO_SLOT &&
-                (!radius || bolt || is_explosive) &&
-                match->config.contact_materials) {
+                (!radius || bolt || is_explosive
+#ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
+                    || (!projectile->vehicle_weapon && weapon->burn_ready)
+#endif
+                ) && match->config.contact_materials) {
             status = emit_world_impact(match, projectile, end, &world, radius, events);
             if (status != HC_OK) return status;
         }
@@ -4365,8 +4585,14 @@ static HcCollisionPoint rotate_attachment(HcCollisionPoint offset, uint16_t yaw)
 static HcStatus grenade_blast(HcMatch *match, HcMatchGrenadeProjectile *p,
                               const HcGrenadeProjectileRule *rules, HcMatchEvents *events) {
     uint8_t target = p->state == HC_GRENADE_ATTACHED ? p->target : HC_MATCH_NO_SLOT;
-    HcStatus status = grenade_event(events, HC_MATCH_GRENADE_DETONATED, p->position, p->owner,
-                                    target, p->type, p->material);
+    HcMatchEvent *event = NULL;
+    HcStatus status = grenade_event_out(events, HC_MATCH_GRENADE_DETONATED, p->position, p->owner,
+                                       target, p->type, p->material, &event);
+    if (status == HC_OK && p->state == HC_GRENADE_REST && p->target == HC_MATCH_NO_SLOT) {
+        event->impact_normal[0] = (int16_t)p->attachment.x;
+        event->impact_normal[1] = (int16_t)p->attachment.y;
+        event->impact_normal[2] = (int16_t)p->attachment.z;
+    }
     if (status == HC_OK)
         status = apply_blast(match, p->position, p->owner, HC_MATCH_NO_SLOT, p->type, &rules->blast, events);
     if (status == HC_OK && target != HC_MATCH_NO_SLOT && match->actors[target].alive &&
@@ -4507,6 +4733,10 @@ static HcStatus grenade_motion(HcMatch *match, HcMatchGrenadeProjectile *p, cons
                 else if (!elapsed && attempt >= 2) break;
             }
         }
+        /* A resting world contact has no actor attachment. Retain its support
+           normal for presentation without changing the point sweep or damage. */
+        if (p->state == HC_GRENADE_REST && target == HC_MATCH_NO_SLOT)
+            p->attachment = scaled_direction(normal, 1u << 30, INT16_MAX);
     }
     return HC_OK;
 }
@@ -4706,12 +4936,16 @@ static HC_SIM_COLD uint16_t bot_find_waypoint(HcMatch *match, unsigned slot, HcC
     return UINT16_MAX;
 }
 
-static HC_SIM_COLD uint16_t bot_open_heading(HcMatch *match, unsigned slot, uint16_t desired) {
+static HC_SIM_COLD uint16_t bot_open_heading(HcMatch *match, unsigned slot,
+                                             uint16_t desired, int flank) {
     const HcMatchActor *actor = &match->actors[slot];
     const HcMatchBot *bot = &match->bots[slot];
     HcSweepBody body = body_for(match, actor);
     HcCollisionPoint chest;
-    const int sign = bot_strafe_dir(bot) ? -1 : 1;
+    /* Follow one side of an obstruction long enough to round a corner.
+       Reverse periodically so a dead end cannot pin the bot indefinitely. */
+    const int sign = flank ? ((slot + match->tick / (match->config.rules->tick_hz * 8u)) & 1u ? 1 : -1) :
+        bot_strafe_dir(bot) ? -1 : 1;
     const int offsets[8] = {
         0, 6144 * sign, -6144 * sign, 12288 * sign, -12288 * sign,
         16384 * sign, -16384 * sign, 32768
@@ -4727,7 +4961,7 @@ static HC_SIM_COLD uint16_t bot_open_heading(HcMatch *match, unsigned slot, uint
     /* Probe chest-height forward clearance + downward floor support from head height (so thin
        uphill ramps are never shot under); check midpoint & ocean floor on bounded maps. */
     for (unsigned i = 0; i < 8u; ++i) {
-        uint16_t heading = (uint16_t)(desired + offsets[i]);
+        uint16_t heading = (uint16_t)(desired + (flank ? (int)i * sign * 8192 : offsets[i]));
         HcCollisionPoint end, mid_pt, far_pt;
         int32_t mid_fz = 0, far_fz = 0;
         HcCollisionPoint step = {(int32_t)((int64_t)match_cosine(heading) * distance / 32768),
@@ -4985,7 +5219,8 @@ static HC_SIM_COLD void bot_find_traversal(HcMatch *match, unsigned slot, HcColl
     bot_set_trav_age(bot, 0u);
 }
 
-static HC_SIM_COLD void bot_refresh(HcMatch *match, unsigned slot, HcCollisionPoint eye) {
+/* Return a jump request only for a blocked objective approach. */
+static HC_SIM_COLD int bot_refresh(HcMatch *match, unsigned slot, HcCollisionPoint eye) {
     const BotSkillProfile *skill = bot_skill_profile(match->config.bot_difficulty);
     const HcMatchActor *actor = &match->actors[slot];
     const HcMatchWeaponRules *weapon = &match->config.rules->weapons[actor->weapons[actor->active_weapon].id];
@@ -5048,6 +5283,24 @@ static HC_SIM_COLD void bot_refresh(HcMatch *match, unsigned slot, HcCollisionPo
             }
         }
     }
+    /* Keep aim on visible opponents while routing movement to the objective. */
+    HcCollisionPoint seek_pos = {0};
+    int objective = 0;
+    if (variant == HC_MODE_CTF) {
+        const HcMatchFlag *enemy = &match->flags[actor->team ^ 1u];
+        const HcMatchFlag *home = &match->flags[actor->team];
+        seek_pos = enemy->carrier == slot ? home->base :
+            home->state == HC_FLAG_DROPPED ||
+            (home->state == HC_FLAG_CARRIED && enemy->state == HC_FLAG_CARRIED) ?
+            home->position : enemy->position;
+        objective = 1;
+    } else if (variant == HC_MODE_KOTH) {
+        seek_pos = match->config.hill_position;
+        objective = 1;
+    } else if (variant == HC_MODE_ODDBALL && match->flags[0].carrier != slot) {
+        seek_pos = match->flags[0].position;
+        objective = 1;
+    }
     if (bot->enemy != HC_MATCH_NO_SLOT) {
         HcCollisionPoint delta = difference(bot_target(match, bot->enemy), eye);
         uint64_t dist_sq = squared_length(delta);
@@ -5068,11 +5321,11 @@ static HC_SIM_COLD void bot_refresh(HcMatch *match, unsigned slot, HcCollisionPo
             if ((random_word(match) % 3u) == 0) bot_flip_strafe_dir(bot);
         }
         HcCollisionPoint pickup_pos = {0};
-        if (actor->vitality < match->config.rules->biped.vitality / 2 &&
+        if (!objective && actor->vitality < match->config.rules->biped.vitality / 2 &&
             bot_find_pickup(match, slot, eye, &pickup_pos)) {
             HcCollisionPoint pdelta = difference(pickup_pos, actor->position);
             desired = bearing(pdelta.x, pdelta.y);
-        } else {
+        } else if (!objective) {
             const int sdir = bot_strafe_dir(bot);
             desired = bearing(delta.x, delta.y);
             if (dist_sq < (uint64_t)(close / 2) * (close / 2))
@@ -5083,43 +5336,35 @@ static HC_SIM_COLD void bot_refresh(HcMatch *match, unsigned slot, HcCollisionPo
                 desired = (uint16_t)(desired + (sdir ? 3072u : (uint16_t)-3072));
         }
     } else {
-        HcCollisionPoint target;
         bot->aim_yaw_offset = 0;
         bot->aim_pitch_offset = 0;
         bot->reaction_wait = 0;
-        if (variant == HC_MODE_CTF) {
-            unsigned carrying = carried_flag(match,(uint8_t)slot);
-            target = carrying < HC_CTF_TEAMS ? match->flags[actor->team].base : match->flags[actor->team ^ 1u].position;
-            HcCollisionPoint delta = difference(target,actor->position);
-            if (match_magnitude(delta.z) <= (uint32_t)body_for(match,actor).height) {
-                target.z += match->config.rules->biped.eye_height[0];
-                if (in_world(target) && bot_clear(match,eye,target,(HcSweepBody){0,0})) {
-                    bot->heading = bot_open_heading(match,slot,bearing(delta.x,delta.y));
-                    return;
-                }
-            }
-        } else if (variant == HC_MODE_KOTH || variant == HC_MODE_ODDBALL) {
-            target = variant == HC_MODE_KOTH ?
-                (match->config.hill_radius > 0 ? match->config.hill_position : match->config.spawns[0].position) :
-                match->flags[0].position;
+    }
+    if (objective || bot->enemy == HC_MATCH_NO_SLOT) {
+        HcCollisionPoint target = seek_pos;
+        if (objective) {
             HcCollisionPoint delta = difference(target, actor->position);
-            if (match_magnitude(delta.z) <= (uint32_t)body_for(match, actor).height) {
-                target.z += match->config.rules->biped.eye_height[0];
-                if (in_world(target) && bot_clear(match, eye, target, (HcSweepBody){0, 0})) {
-                    bot->heading = bot_open_heading(match, slot, bearing(delta.x, delta.y));
-                    return;
-                }
+
+            /* Approach around cover without requiring sight of the marker.
+               Keep the ladder/portal search for stalls and nearby floor changes. */
+            if (bot->traversal_kind == BOT_TRAVERSAL_NONE && bot->stalled < 3 &&
+                (match_magnitude(delta.z) <= (uint32_t)body_for(match, actor).height * 3u ||
+                 fast_dist3(delta) > 8u * MATCH_ONE)) {
+                desired = bearing(delta.x, delta.y);
+                bot->heading = bot_open_heading(match, slot, desired, 1);
+                bot->waypoint = UINT16_MAX;
+                return bot->heading != desired || bot->stalled;
             }
         }
-        HcCollisionPoint seek_pos = {0}, pickup_pos = {0};
-        const int have_seek = bot_seek_enemy_zone(match, slot, &seek_pos);
+        HcCollisionPoint pickup_pos = {0};
+        const int have_seek = objective || bot_seek_enemy_zone(match, slot, &seek_pos);
         const int urgent_pickup = actor->vitality < match->config.rules->biped.vitality / 2;
-        if ((urgent_pickup || (((match->tick >> 3) + slot) & 1u) == 0u) &&
+        if (!objective && (urgent_pickup || (((match->tick >> 3) + slot) & 1u) == 0u) &&
             bot_find_pickup(match, slot, eye, &pickup_pos)) {
             HcCollisionPoint delta = difference(pickup_pos, actor->position);
             desired = bearing(delta.x, delta.y);
-            bot->heading = bot_open_heading(match, slot, desired);
-            return;
+            bot->heading = bot_open_heading(match, slot, desired, 0);
+            return 0;
         }
         if (bot->waypoint != UINT16_MAX) {
             HcCollisionPoint delta = difference(match->config.spawns[bot->waypoint].position, actor->position);
@@ -5167,7 +5412,8 @@ static HC_SIM_COLD void bot_refresh(HcMatch *match, unsigned slot, HcCollisionPo
             if (!actor->velocity.x && !actor->velocity.y) desired = (uint16_t)(desired + 8192);
         }
     }
-    bot->heading = bot_open_heading(match, slot, desired);
+    bot->heading = bot_open_heading(match, slot, desired, 0);
+    return 0;
 }
 
 static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refreshed) {
@@ -5208,7 +5454,7 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
         int32_t x = actor->position.x - link->exit[0], y = actor->position.y - link->exit[1];
         uint16_t away = x || y ? bearing(x,y) : actor->yaw;
         if (((match->tick + slot) & 3u) == 0u)
-            bot->heading = bot_open_heading(match, slot, away);
+            bot->heading = bot_open_heading(match, slot, away, 0);
         uint16_t direction = (uint16_t)(bot->heading - actor->yaw);
         action.move_y = (int16_t)(match_cosine(direction) * HC_AXIS_ONE / 32768);
         action.move_x = (int16_t)(-match_sine(direction) * HC_AXIS_ONE / 32768);
@@ -5234,7 +5480,7 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
     }
     if (deciding) {
         if (bot_refreshed) *bot_refreshed = 1;
-        bot_refresh(match, slot, eye);
+        if (bot_refresh(match, slot, eye) && actor->grounded) action.pressed |= HC_ACTION_BIT(HC_JUMP);
     }
     desired = bot->heading;
     uint32_t enemy_horizontal = 0;
@@ -5262,7 +5508,8 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
     action.look_y = bot_axis(pitch_error, rules->turn_pitch, limit);
     const int plasma = active->id == HC_PLASMA_PISTOL && plasma_pistol_active(&match->config);
     const int battery = weapon->ammo_kind == HC_WEAP_AMMO_BATTERY;
-    const int can_shoot = !actor->switch_wait && !actor->melee_wait &&
+    const int carrying = carried_flag(match, (uint8_t)slot) < HC_CTF_TEAMS;
+    const int can_shoot = !carrying && !actor->switch_wait && !actor->melee_wait &&
                           !bot->reaction_wait && !bot->fire_cooldown;
     const int ready = plasma ?
         deciding && !active->overheated && active->age < MATCH_FIRE_RATE_ONE :
@@ -5274,7 +5521,7 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
         active->loaded >= weapon->rounds_per_shot && active->fire_wait <= MATCH_ONE;
     const uint64_t melee_reach = (uint64_t)(MATCH_ONE * 13 / 10) * (MATCH_ONE * 13 / 10);
     const int want_melee = have_enemy && tolerance && !actor->switch_wait && !actor->melee_wait &&
-        !bot->reaction_wait && weapon->melee_ticks && enemy_dist_sq < melee_reach &&
+        !bot->reaction_wait && (carrying || weapon->melee_ticks) && enemy_dist_sq < melee_reach &&
         match_magnitude(yaw_error) < 6000u;
     const int want_fire = have_enemy && !want_melee && tolerance && can_shoot && ready &&
         match_magnitude(yaw_error + (int32_t)action.look_x * rules->turn_yaw / HC_AXIS_ONE) <= (uint32_t)tolerance &&
@@ -5304,7 +5551,7 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
         if (want_melee) {
             action.pressed |= HC_ACTION_BIT(HC_MELEE);
             did_combat_special = 1;
-        } else if (deciding && !bot->grenade_cooldown && !actor->throw_frame &&
+        } else if (!carrying && deciding && !bot->grenade_cooldown && !actor->throw_frame &&
                    match->config.rules->grenade_physics && match->config.contact_materials &&
                    actor->grenades[HC_FRAG] &&
                    enemy_horizontal >= (uint32_t)(4 * MATCH_ONE) &&
@@ -5334,7 +5581,7 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
     if (tolerance && deciding && actor->grounded && (random_word(match) & 15u) == 0u)
         action.pressed |= HC_ACTION_BIT(HC_JUMP);
     if (plasma) action.released |= action.pressed & HC_ACTION_BIT(HC_FIRE);
-    {
+    if (!carrying) {
         const HcMatchWeapon *other = &actor->weapons[actor->active_weapon ^ 1u];
         int other_ready = 0;
         if (other->id < HC_WEAPONS) {
@@ -5353,6 +5600,8 @@ static HcActions bot_actions(HcMatch *match, unsigned slot, uint8_t *bot_refresh
         }
     }
     {
+        if (match->config.variant == HC_MODE_KOTH && hc_match_in_hill(&match->config, actor->position))
+            return action;
         uint16_t yaw = (uint16_t)(actor->yaw - (int32_t)action.look_x * rules->turn_yaw / HC_AXIS_ONE);
         uint16_t direction = (uint16_t)(bot->heading - yaw);
         int32_t speed = tolerance ? HC_AXIS_ONE / 2 : HC_AXIS_ONE * 3 / 4;
@@ -5421,6 +5670,8 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
     next = *match;
 #endif
     ++m->tick;
+    status = update_dropped_weapons(m);
+    if (status != HC_OK) return status;
     if (m->config.bots_enabled && m->config.roster.bots) {
         uint8_t bot_refreshed = 0;
         resolved = *input;
@@ -5487,7 +5738,7 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
             vactions.pressed = pressed;
             if (vactions.look_x == INT16_MIN || vactions.move_x == INT16_MIN)
                 return HC_INVALID_ARGUMENT;
-            status = hc_match_vehicle_step(m, i, &vactions, &vresult, &vehicle_handled[i]);
+            status = vehicle_step(m, i, &vactions, &vresult, &vehicle_handled[i], &pending);
             if (status != HC_OK) return status;
             if (vresult.fired_primary || vresult.fired_secondary) {
                 const HcMatchWarthog *vcar = hc_match_vehicle_occupant(m, i, NULL);
@@ -5508,14 +5759,6 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
                                             HC_MATCH_NO_SLOT, swid, &ev);
                     if (status != HC_OK) return status;
                     ev->vehicle_weapon = (uint8_t)hc_match_vehicle_weapon_id(vcar, true);
-                }
-            }
-            if (vresult.splattered_mask) {
-                for (unsigned v = 0; v < HC_ACTORS; ++v) {
-                    if (!(vresult.splattered_mask & (1u << v))) continue;
-                    status = emit_event(&pending, HC_MATCH_DIED, m->actors[v].position, (uint8_t)i,
-                                        (uint8_t)v, HC_MATCH_NO_SLOT);
-                    if (status != HC_OK) return status;
                 }
             }
             if (vehicle_handled[i]) continue;
@@ -5551,6 +5794,19 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
                 in_passenger = 1;
             }
 #endif
+            uint32_t objective_pressed = input->actors[i].pressed;
+            if (variant == HC_MODE_CTF || variant == HC_MODE_ODDBALL) {
+                for (unsigned j = 0; j < input->transition_counts[i]; ++j)
+                    objective_pressed |= input->transitions[i][j].pressed;
+                if (m->actors[i].kind == HC_HUMAN && (objective_pressed & HC_ACTION_BIT(HC_SWITCH_WEAPON))) {
+                    unsigned held = carried_flag(m, (uint8_t)i);
+                    if (held < HC_CTF_TEAMS) {
+                        status = drop_objective(m, (uint8_t)i, held, &pending);
+                        if (status != HC_OK) return status;
+                        continue;
+                    }
+                }
+            }
             if (variant == HC_MODE_CTF) {
                 status = update_flags(m,(uint8_t)i,&pending);
                 if (status != HC_OK) return status;
@@ -5564,28 +5820,25 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
                 /* Flag/Oddball carriers cannot fire guns or throw grenades,
                    but can perform melee bash attacks. Clear buffered weapon
                    inputs while update_weapons() is skipped. */
+                status = set_actor_zoom(m, (uint8_t)i, 0, &pending);
+                if (status != HC_OK) return status;
+                m->actors[i].throw_frame = 0;
                 for (unsigned w = 0; w < 2u; ++w) {
+                    m->actors[i].weapons[w].charge_ticks = 0;
                     set_weapon_fire_buffer(&m->actors[i].weapons[w], 0);
                     set_weapon_melee_buffer(&m->actors[i].weapons[w], 0);
                 }
                 if (!in_passenger) {
                     HcMatchActor *carrier = &m->actors[i];
-                    uint32_t melee_pressed = input->actors[i].pressed;
-                    for (unsigned j = 0; j < input->transition_counts[i]; ++j)
-                        melee_pressed |= input->transitions[i][j].pressed;
-                    if ((melee_pressed & HC_ACTION_BIT(HC_MELEE)) && !carrier->melee_wait) {
+                    const HcMatchObjectiveMelee *bash = &m->config.rules->objective_melee[variant == HC_MODE_ODDBALL];
+                    if ((objective_pressed & HC_ACTION_BIT(HC_MELEE)) && !carrier->melee_wait) {
                         const uint8_t wid = carrier->weapons[carrier->active_weapon].id;
-                        const uint16_t mticks = wid < HC_WEAPONS ? m->config.rules->weapons[wid].melee_ticks : 0;
-                        if (mticks) {
-                            status = set_actor_zoom(m, (uint8_t)i, 0, &pending);
-                            if (status != HC_OK) return status;
-                            carrier->melee_wait = mticks;
-                            status = emit_event(&pending, HC_MATCH_MELEE, carrier->position,
-                                                (uint8_t)i, HC_MATCH_NO_SLOT, wid);
-                            if (status != HC_OK) return status;
-                        }
+                        carrier->melee_wait = bash->melee_ticks;
+                        status = emit_event(&pending, HC_MATCH_MELEE, carrier->position,
+                                            (uint8_t)i, HC_MATCH_NO_SLOT, wid);
+                        if (status != HC_OK) return status;
                     }
-                    status = update_melee(m, (uint8_t)i, &pending);
+                    status = update_melee(m, (uint8_t)i, bash, &pending);
                     if (status != HC_OK) return status;
                 }
                 continue;
@@ -5599,7 +5852,7 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
                 if (status != HC_OK) return status;
             }
             if (!in_passenger) {
-                status = update_melee(m, (uint8_t)i, &pending);
+                status = update_melee(m, (uint8_t)i, NULL, &pending);
                 if (status != HC_OK) return status;
             }
             status = update_weapons(m, (uint8_t)i, input, &pending);
@@ -5613,23 +5866,9 @@ HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatch
             status = update_thrown_grenades(m,&pending);
             if (status != HC_OK) return status;
         }
-        if (variant == HC_MODE_CTF) {
-            for (unsigned team = 0; team < HC_CTF_TEAMS; ++team) {
-                HcMatchFlag *flag = &m->flags[team];
-                if (flag->state != HC_FLAG_DROPPED ||
-                    m->tick - flag->dropped_at <= (uint32_t)CTF_RETURN_SECONDS * m->config.rules->tick_hz) continue;
-                reset_flag(flag);
-                status = flag_event(&pending,HC_MATCH_FLAG_RETURNED,flag->position,HC_MATCH_NO_SLOT,(uint8_t)team);
-                if (status != HC_OK) return status;
-            }
-        } else if (variant == HC_MODE_ODDBALL) {
-            HcMatchFlag *ball = &m->flags[0];
-            if (ball->state == HC_FLAG_DROPPED &&
-                m->tick - ball->dropped_at > (uint32_t)CTF_RETURN_SECONDS * m->config.rules->tick_hz) {
-                reset_flag(ball);
-                status = flag_event(&pending, HC_MATCH_FLAG_RETURNED, ball->position, HC_MATCH_NO_SLOT, HC_MATCH_NO_SLOT);
-                if (status != HC_OK) return status;
-            }
+        if (variant == HC_MODE_CTF || variant == HC_MODE_ODDBALL) {
+            status = update_dropped_objectives(m, variant, &pending);
+            if (status != HC_OK) return status;
         } else if (variant == HC_MODE_KOTH) {
             update_koth(m);
         }

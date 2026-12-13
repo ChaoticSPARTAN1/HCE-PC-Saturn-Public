@@ -673,6 +673,48 @@ def effect_fixture(pack, expected, world=False, timed=False, selected=None):
     return "\n".join(lines)
 
 
+def validate_objective_bank(data):
+    """Check both editions and every sprite before placing them on disc."""
+    if (len(data) < 2048 or len(data) > 384 * 1024 or
+            data[:16] != struct.pack(">4sIII", b"HCFL", 3, 24, len(data))):
+        raise SourceError("INTEGRITY", "Expected the current held objective bank")
+    row = struct.Struct(">4H4i3I")
+    if any(data[16 + 24 * row.size:1024]) or any(data[1832:2048]):
+        raise SourceError("INTEGRITY", "Unexpected objective metadata")
+    for edition in range(2):
+        begin = 1024 + edition * 400
+        expected, = struct.unpack_from(">I", data, 1824 + 4 * edition)
+        if zlib.crc32(data[begin:begin + 400]) != expected:
+            raise SourceError("INTEGRITY", "Invalid objective grip checksum")
+    offset = 2048
+    for i in range(24):
+        edition, slot, w, h, width, height, x, y, start, size, crc = row.unpack_from(data, 16 + i * row.size)
+        first_person = slot >= 6
+        if slot in (6, 7):
+            max_width, max_size = 160, 35840
+        else:
+            max_width, max_size = 128, (17408 if first_person else 9216)
+        if first_person:
+            viewport = 112 if slot >= 9 else 224
+            valid = (width > 0 and height > 0 and 0 <= x <= 320 - width and 0 <= y <= viewport - height)
+        else:
+            valid = (0 < width <= 131072 and 0 < height <= 131072 and 0 <= x <= width and 0 <= y <= height)
+        if ((edition, slot) != divmod(i, 12) or w % 8 or not 8 <= w <= max_width or not 1 <= h <= 128
+                or not valid or size > max_size
+                or start != offset or size != w * h * 2 or start + size > len(data)
+                or zlib.crc32(data[start:start + size]) != crc):
+            raise SourceError("INTEGRITY", "Invalid objective sprite or checksum")
+        shared = {3: 0, 4: 1, 5: 2, 7: 6, 10: 9}.get(slot)
+        if shared is not None:
+            other = row.unpack_from(data, 16 + (12 * edition + shared) * row.size)
+            if (other[2:4] != (w, h) or data[other[8]:other[8] + size] != data[start:start + size]
+                    or (first_person and other[4:8] != (width, height, x, y))):
+                raise SourceError("INTEGRITY", "Shared objective textures differ")
+        offset += (size + 2047) & ~2047
+    if offset != len(data):
+        raise SourceError("INTEGRITY", "Unexpected objective bank length")
+
+
 def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=False,
           test_list_limit=None, fail_second=False, effect_pack=None, effect_sha=None, effect_control=False,
           effect_prepared=False, effect_live=False, effect_timed=False, interactive=False,
@@ -1249,14 +1291,17 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         data = announcer_pack.read_bytes()
         if hashlib.sha256(data).hexdigest() != announcer_sha:
             raise SourceError("INTEGRITY", "Announcer bank differs from the cook")
+        if data[:16] != struct.pack(">4sIII", b"HCVA", 1, 19, 38):
+            raise SourceError("MISSING_SOURCE", "Prepare game assets again for objective score audio.")
         stage_disc_file("MATCHANN.HVA",data)
         flags.append("-DHC_SATURN_MATCH_VOICE_STREAM")
     if ctf_flags_pack:
-        if ctf_flags_pack.stat().st_size > 132 << 10:
+        if ctf_flags_pack.stat().st_size > 384 << 10:
             raise SourceError("CAPACITY", "CTF flag bank exceeds the build limit")
         data = ctf_flags_pack.read_bytes()
         if hashlib.sha256(data).hexdigest() != ctf_flags_sha:
             raise SourceError("INTEGRITY", "CTF flag bank differs from the cook")
+        validate_objective_bank(data)
         stage_disc_file("CTFFLAG.HCF",data)
         flags.append("-DHC_RENDER_PROBE_CTF_FLAGS")
         sources.append(target / "ctf_flag_layer.c")
@@ -1416,7 +1461,8 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
     run(cc.with_name("sh-elf-objcopy.exe"), "-O", "binary", elf, cd / "0.BIN")
     record_generated_member("0.BIN")
     notices = target / "THIRD-PARTY-NOTICES.txt"
-    stage_disc_file("NOTICES.TXT", notices.read_bytes())
+    # Checkout line endings must not change the disc image.
+    stage_disc_file("NOTICES.TXT", notices.read_bytes().replace(b"\r\n", b"\n"))
     for path in (*cd.iterdir(), cd):
         os.utime(path, (1794268800, 1794268800))
     if set(inventory) != allowed or {path.name for path in cd.iterdir()} != allowed:

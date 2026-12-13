@@ -119,5 +119,8 @@ HcStatus hc_saturn_vehicles_set_pose(uint16_t site_source, const HcSaturnVehicle
 void hc_saturn_vehicles_clear_poses(void);
 /* Read cumulative hybrid LOD and VRAM statistics for the active map. */
 void hc_saturn_vehicles_stats(HcSaturnVehicleStats *out);
+#ifdef HC_MATCH_WARTHOGS
+int hc_saturn_driver_overflow(const HcMatchWarthog *car, const jo_vdp1_window *window);
+#endif
 
 #endif

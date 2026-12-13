@@ -29,7 +29,12 @@ static void fixture(uint8_t data[140], HcCollisionWireView *view) {
 }
 
 static HcMatchRules fixture_rules(void) {
+    static const HcMatchObjectiveMelee objective_melee[2] = {
+        {5, 2, {47 * ONE, 47 * ONE, ONE, ONE, 47 * ONE}},
+        {4, 1, {43 * ONE, 43 * ONE, ONE, ONE, 43 * ONE}}
+    };
     HcMatchRules rules = {0};
+    rules.objective_melee = objective_melee;
     rules.biped = (HcMatchBipedRules){
         .forward_speed={ONE/8, ONE/16}, .backward_speed={ONE/8, ONE/16},
         .strafe_speed={ONE/8, ONE/16}, .acceleration={ONE/8, ONE/16},
@@ -465,6 +470,7 @@ static void impact_contract(HcMatchConfig config) {
                 stuck_position = event->position;
             } else if (event->kind == HC_MATCH_GRENADE_DETONATED) {
                 assert(stuck_at && event->target == 1 && event->grenade == HC_PLASMA_GRENADE && event->material == 22);
+                assert(!event->impact_normal[0] && !event->impact_normal[1] && !event->impact_normal[2]);
                 assert(match.tick-stuck_at == physics.projectiles[HC_PLASMA_GRENADE].fuse_ticks);
                 assert(event->position.x < stuck_position.x);
                 ++detonated;
@@ -1570,6 +1576,125 @@ static void ammo_economy_and_powerups_contract(HcMatchConfig config) {
     assert(acquired_after_camo);
 }
 
+static void objective_carrier_contract(HcMatchConfig config) {
+    HcMatchRules rules = *config.rules;
+    const HcMapFlag bases[2] = {
+        {{0, 0, ONE/8}, 0, 0, 0, HC_MAP_FLAG_CTF, 0},
+        {{2*ONE, 0, ONE/8}, 1, 0, 0, HC_MAP_FLAG_CTF, 1}
+    };
+    const HcMatchObjectives objectives = {.ball = {2*ONE, 0, ONE/8}, .has_ball = 1};
+    HcMatchEvent items[HC_MATCH_EVENT_CAPACITY];
+    HcMatchEvents events = {items, HC_MATCH_EVENT_CAPACITY, 0};
+    HcMatch match;
+    config.rules = &rules;
+    config.roster = (HcRoster){2, 0, HC_GAMEPLAY};
+    config.objectives = &objectives;
+    config.ctf_bases = bases;
+    config.score_limit = 10;
+    config.time_limit_ticks = 1200;
+    rules.pickup_radius = ONE/2;
+    for (unsigned ball = 0; ball < 2; ++ball) {
+        HcActions controls[HC_ACTORS] = {{0}};
+        HcMatchFlag *item = &match.flags[ball ? 0 : 1];
+        HcMatchActor *runner = &match.actors[0], *opponent = &match.actors[1];
+        config.variant = ball ? HC_MODE_ODDBALL : HC_MODE_CTF;
+        const HcMatchObjectiveMelee *profiles = rules.objective_melee;
+        const HcMatchObjectiveMelee *bash = &profiles[ball];
+        rules.objective_melee = NULL;
+        assert(hc_match_begin(&match, &config) == HC_MISSING_SOURCE);
+        rules.objective_melee = profiles;
+        assert(hc_match_begin(&match, &config) == HC_OK);
+        runner->position = objectives.ball;
+        opponent->position = (HcCollisionPoint){2*ONE + 3*ONE/5, 0, ONE/8};
+        opponent->yaw = 32768;
+        opponent->shields = 0;
+        opponent->shield_wait = rules.biped.shield_delay;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(item->state == HC_FLAG_CARRIED && item->carrier == 0);
+        /* Carrier melee uses objective damage and key frame even when
+           the stowed firearm has no melee rule in this fixture. */
+        controls[0].pressed = HC_ACTION_BIT(HC_MELEE) | HC_ACTION_BIT(HC_FIRE);
+        for (unsigned t = 0; t <= bash->melee_key; ++t) {
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            controls[0].pressed = 0;
+            assert(runner->melee_wait == bash->melee_ticks - t - 1);
+            assert(opponent->vitality == rules.biped.vitality -
+                   (t == bash->melee_key ? bash->melee_damage.base : 0));
+            for (size_t e = 0; e < events.count; ++e) assert(items[e].kind != HC_MATCH_FIRED);
+        }
+        /* A short switch chord between simulation ticks is a release.
+           No inventory swap or instant pickup by the same player. */
+        HcActions edges[2] = {{.pressed = HC_ACTION_BIT(HC_SWITCH_WEAPON)},
+                              {.released = HC_ACTION_BIT(HC_SWITCH_WEAPON)}};
+        HcMatchInput sub = {.actors = controls, .transitions = {edges}, .transition_counts = {2}};
+        opponent->position.y = 3*ONE;
+        assert(hc_match_tick_inputs(&match, &sub, &events) == HC_OK);
+        assert(item->state == HC_FLAG_DROPPED && item->carrier == HC_MATCH_NO_SLOT);
+        assert(items[0].kind == HC_MATCH_FLAG_DROPPED && items[0].actor == 0);
+        assert(!runner->melee_wait && !runner->active_weapon && !runner->hill_ticks);
+        for (unsigned i = 0; i < rules.tick_hz; ++i)
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(item->state == HC_FLAG_DROPPED && !runner->score && !item->falling);
+        runner->position.y = ONE;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        runner->position.y = 0;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(item->carrier == 0 && items[0].kind == HC_MATCH_FLAG_TAKEN);
+        /* A carrier killed away from either base drops the objective.
+           The opposing player can return the flag or take the skull. */
+        runner->position = (HcCollisionPoint){2*ONE, 0, ONE/8};
+        runner->shields = 0;
+        runner->vitality = ONE;
+        opponent->position = (HcCollisionPoint){4*ONE, 0, ONE/8};
+        controls[1].pressed = controls[1].held = HC_ACTION_BIT(HC_FIRE);
+        for (unsigned t = 0; t < 5 && runner->alive; ++t) {
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            controls[1] = (HcActions){0};
+        }
+        assert(!runner->alive && item->state == HC_FLAG_DROPPED && !item->release_mask);
+        assert(item->dropped_at == match.tick && !opponent->score);
+        opponent->position = item->position;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(ball ? item->carrier == 1 : item->state == HC_FLAG_AT_BASE);
+
+        /* Dropping mid-jump settles at the floor. An abandoned item
+           eventually resets to its original source marker. */
+        assert(hc_match_begin(&match, &config) == HC_OK);
+        runner->position = objectives.ball;
+        opponent->position = (HcCollisionPoint){4*ONE, 0, ONE/8};
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        runner->position.z = 2*ONE;
+        controls[0].pressed = HC_ACTION_BIT(HC_SWITCH_WEAPON);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        controls[0].pressed = 0;
+        runner->position.y = 2*ONE;
+        assert(item->falling && item->position.z > ONE);
+        for (unsigned t = 0; t < 30 && item->falling; ++t)
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(!item->falling && item->position.z >= 0 && item->position.z < ONE/8);
+        match.tick = item->dropped_at + 17u * rules.tick_hz;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(item->state == HC_FLAG_AT_BASE && item->position.z == objectives.ball.z);
+
+        /* A bot carrying either objective can defend itself despite the
+           stowed firearm having no melee profile. */
+        HcMatchConfig bot_config = config;
+        bot_config.roster = (HcRoster){1, 1, HC_GAMEPLAY};
+        bot_config.bots_enabled = 1;
+        assert(hc_match_begin(&match, &bot_config) == HC_OK);
+        item = &match.flags[0];
+        opponent->position = item->base;
+        opponent->yaw = 0;
+        runner->position = item->base;
+        runner->position.x += 3 * ONE / 4;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(item->carrier == 1);
+        match.bots[1].reaction_wait = 1;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(item->carrier == 1 && opponent->melee_wait == bash->melee_ticks - 1);
+    }
+}
+
 static void gametypes_and_chiron_teleporters_contract(HcMatchConfig config) {
     HcMatchRules rules = *config.rules;
     HcMatch match;
@@ -1634,12 +1759,26 @@ static void gametypes_and_chiron_teleporters_contract(HcMatchConfig config) {
     /* Move Team 0 (actor 0) onto Team 1's flag -> take! */
     match.actors[0].position = (HcCollisionPoint){3 * ONE, 0, ONE / 8};
     match.actors[1].position = (HcCollisionPoint){3 * ONE, 2 * ONE, ONE / 8};
+    match.actors[0].zoom_level = 1;
     assert(hc_match_tick(&match, controls, &events) == HC_OK);
     assert(match.flags[1].state == HC_FLAG_CARRIED && match.flags[1].carrier == 0);
+    assert(!match.actors[0].zoom_level);
     /* Return actor 0 to Team 0's base -> capture & win! */
     match.actors[0].position = (HcCollisionPoint){0, 0, ONE / 8};
     assert(hc_match_tick(&match, controls, &events) == HC_OK);
     assert(match.team_score[0] == 1 && match.phase == HC_MATCH_FINISHED && match.winning_team == 0);
+
+    /* The carrier can return to base with a visible opponent in pursuit. */
+    config.roster = (HcRoster){1, 1, HC_GAMEPLAY};
+    config.bots_enabled = 1;
+    assert(hc_match_begin(&match, &config) == HC_OK);
+    match.actors[0].position = (HcCollisionPoint){0, 3 * ONE, ONE / 8};
+    match.actors[1].position = (HcCollisionPoint){0, 0, ONE / 8};
+    for (unsigned t = 0; t < 90 && match.phase == HC_MATCH_RUNNING; ++t)
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(match.team_score[1] == 1 && match.winning_team == 1);
+    config.roster = (HcRoster){2, 0, HC_GAMEPLAY};
+    config.bots_enabled = 0;
 
     /* 3. KOTH: uncontested hill scores, contested hill pauses. */
     config.variant = HC_MODE_KOTH;
@@ -1656,14 +1795,70 @@ static void gametypes_and_chiron_teleporters_contract(HcMatchConfig config) {
         assert(hc_match_tick(&match, controls, &events) == HC_OK);
     assert(match.actors[0].score == 1 && match.phase == HC_MATCH_FINISHED && match.winner == 0);
 
-    /* 4. Oddball: pickup, hold to score, drop on death. */
+    /* Nonsequential hill markers, an interior point, a secondary hill,
+       and a duplicate ball ID must not change the active primary markers. */
+    uint8_t rows[8][HC_MAP_FLAG_BYTES] = {{0}};
+    const int xy[8][2] = {{-2,-1},{2,1},{-2,1},{2,-1},{0,0},{8,9},{1,0},{4,0}};
+    HcCollisionPoint hill[HC_MATCH_HILL_LIMIT];
+    HcMatchObjectives objectives;
+    HcMapTable flags = {rows[0], 8, HC_MAP_FLAG_BYTES};
+    for (unsigned i = 0; i < 8; ++i) {
+        put_u32(rows[i], xy[i][0] * ONE);
+        put_u32(rows[i] + 4, xy[i][1] * ONE);
+        put_u32(rows[i] + 8, ONE / 8);
+        put_u32(rows[i] + 12, i);
+        rows[i][23] = i < 6 ? 8 : 2;
+        rows[i][25] = i == 5;
+    }
+    assert(hc_match_read_objectives(&flags, hill, &objectives) == HC_OK);
+    assert(objectives.count == 4 && objectives.has_ball && objectives.ball.x == ONE);
+    config.hill_radius = 0;
+    assert(hc_match_begin(&match, &config) == HC_MISSING_SOURCE);
+    config.objectives = &objectives;
+    assert(hc_match_begin(&match, &config) == HC_OK);
+    assert(hc_match_in_hill(&match.config, (HcCollisionPoint){2 * ONE, ONE, ONE / 8}));
+    assert(!hc_match_in_hill(&match.config, (HcCollisionPoint){0, ONE + 1, ONE / 8}));
+    assert(!hc_match_in_hill(&match.config, (HcCollisionPoint){0, 0, 3 * ONE}));
+    config.roster = (HcRoster){1, 1, HC_GAMEPLAY};
+    config.bots_enabled = 1;
+    assert(hc_match_begin(&match, &config) == HC_OK);
+    match.actors[0].position = (HcCollisionPoint){0, 3 * ONE, ONE / 8};
+    match.actors[1].position = (HcCollisionPoint){3 * ONE, 0, ONE / 8};
+    for (unsigned t = 0; t < 90 && match.phase == HC_MATCH_RUNNING; ++t)
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(match.actors[1].score == 1 && match.winner == 1);
+    config.roster = (HcRoster){2, 0, HC_GAMEPLAY};
+    config.bots_enabled = 0;
+
+    /* 4. Oddball uses its own source marker independently of the player and hill. */
     config.variant = HC_MODE_ODDBALL;
     config.score_limit = 1;
+    config.objectives = NULL;
+    assert(hc_match_begin(&match, &config) == HC_MISSING_SOURCE);
+    config.objectives = &objectives;
     assert(hc_match_begin(&match, &config) == HC_OK);
+    match.actors[1].position = (HcCollisionPoint){3 * ONE, 0, ONE / 8};
+    assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(match.flags[0].state == HC_FLAG_AT_BASE && match.flags[0].base.x == ONE);
+    match.actors[0].position = objectives.ball;
+    match.actors[0].zoom_level = 1;
+    match.actors[0].throw_frame = 1;
+    match.actors[0].weapons[0].charge_ticks = 1;
     for (unsigned t = 0; t < (unsigned)rules.tick_hz + 2u && match.phase == HC_MATCH_RUNNING; ++t)
         assert(hc_match_tick(&match, controls, &events) == HC_OK);
     assert(match.flags[0].state == HC_FLAG_CARRIED && match.flags[0].carrier == 0 &&
            match.actors[0].score == 1 && match.phase == HC_MATCH_FINISHED);
+    assert(!match.actors[0].zoom_level && !match.actors[0].throw_frame &&
+           !match.actors[0].weapons[0].charge_ticks);
+    config.roster = (HcRoster){1, 1, HC_GAMEPLAY};
+    config.bots_enabled = 1;
+    assert(hc_match_begin(&match, &config) == HC_OK);
+    match.actors[0].position = (HcCollisionPoint){0, 3 * ONE, ONE / 8};
+    match.actors[1].position = (HcCollisionPoint){3 * ONE, 0, ONE / 8};
+    for (unsigned t = 0; t < 90 && match.phase == HC_MATCH_RUNNING; ++t)
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(match.actors[1].score == 1 && match.winner == 1 && match.flags[0].carrier == 1);
+    config.objectives = NULL;
 
     /* 5. Chiron-style chained multi-hop teleporters + bot anti-loop cooldown. */
     const HcMapTeleporter chain[4] = {
@@ -1849,6 +2044,21 @@ static void vehicle_multiclass_contract(HcMatchConfig config) {
 
     /* Drive Warthog forward: wheel spin, ground settle, passenger sync, splatter Actor 3, stop before Warthog #11! */
     HcActions drive_fwd = {.move_y = HC_AXIS_ONE};
+    {
+        HcMatch objective = match;
+        objective.config.variant = HC_MODE_CTF;
+        objective.actors[0].team = 0;
+        objective.actors[3].team = 1;
+        objective.flags[0].state = HC_FLAG_CARRIED;
+        objective.flags[0].carrier = 3;
+        for (unsigned t = 0; t < 20 && objective.actors[3].alive; ++t) {
+            ++objective.tick;
+            assert(hc_match_vehicle_step(&objective, 0, &drive_fwd, &step_res, &consumed) == HC_OK);
+        }
+        assert(!objective.actors[3].alive && objective.actors[3].deaths == 1);
+        assert(objective.flags[0].state == HC_FLAG_DROPPED && objective.flags[0].carrier == HC_MATCH_NO_SLOT);
+        assert(objective.flags[0].dropped_at == objective.tick && !objective.team_score[0] && !objective.actors[0].score);
+    }
     unsigned splattered = 0;
     for (unsigned t = 0; t < 20; ++t) {
         ++match.tick;
@@ -2026,7 +2236,7 @@ static void vehicle_multiclass_contract(HcMatchConfig config) {
     }
 
     /* 5. Gun Turret: stationary chassis, 360-deg yaw, clamped pitch, mounted fire, and
-          authentic Open CE camera pivot + 9-point track + 2P split-screen pullback. */
+          shared camera pivot and 9-point track for both viewport layouts. */
     static const HcVehicleCameraTrack shade_track = {{
         { 11233, 0, 163788}, {-66820, 0, 148478}, {-117342, 0, 114328},
         {-136394, 0, 72149}, {-134218, 0, 27650}, {-115619, 0, 7818},
@@ -2046,13 +2256,13 @@ static void vehicle_multiclass_contract(HcMatchConfig config) {
     assert(hc_match_warthog_add(&match, 50, (HcCollisionPoint){0, 0, ONE / 4}, 1000, &turret_src) == HC_OK);
     assert(hc_match_vehicle_step(&match, 0, &use_act, &step_res, &consumed) == HC_OK && consumed);
     /* Verify level Shade Turret camera sits behind & above the glowing upper pod, and
-       2P split-screen pullback extends cleanly along the camera arm. */
+       changing viewport layout leaves the seat eye and aim unchanged. */
     {
         HcCollisionPoint eye_1p, fwd_1p, eye_2p, fwd_2p;
         assert(hc_match_warthog_camera_ex(&match, 0, false, &eye_1p, &fwd_1p) == HC_OK);
         assert(hc_match_warthog_camera_ex(&match, 0, true, &eye_2p, &fwd_2p) == HC_OK);
         assert(eye_1p.z > ONE); /* Above the pod (0.25 + 0.726 + 0.422 ~ 1.40 wu). */
-        assert(eye_2p.z > eye_1p.z); /* Split-screen 1.1875x pullback along track arm. */
+        assert(eye_2p.x == eye_1p.x && eye_2p.y == eye_1p.y && eye_2p.z == eye_1p.z);
         assert(fwd_1p.x == fwd_2p.x && fwd_1p.y == fwd_2p.y && fwd_1p.z == fwd_2p.z);
     }
     HcActions turret_act = {
@@ -3113,7 +3323,33 @@ static void combat_responsiveness_and_grenade_fallback_contract(HcMatchConfig co
         for (unsigned t = 0; t < 20 && !detonated; ++t) {
             assert(hc_match_tick(&match, controls, &events) == HC_OK);
             for (size_t e = 0; e < events.count; ++e)
-                if (events.items[e].kind == HC_MATCH_GRENADE_DETONATED) ++detonated;
+                if (events.items[e].kind == HC_MATCH_GRENADE_DETONATED) {
+                    assert(events.items[e].position.z == 0);
+                    assert(events.items[e].impact_normal[0] == 0 && events.items[e].impact_normal[1] == 0);
+                    assert(events.items[e].impact_normal[2] == 0);
+                    ++detonated;
+                }
+        }
+        assert(detonated == 1);
+        /* A proper crossing retains its support normal, without moving damage. */
+        assert(hc_match_begin(&match, &gcfg) == HC_OK);
+        match.thrown[0] = (HcMatchGrenadeProjectile){
+            .position = {ONE, 0, 90}, .velocity = {0, 0, -234},
+            .owner_generation = match.actors[0].generation,
+            .fuse = fg->fuse_ticks, .state = HC_GRENADE_FLIGHT, .type = HC_FRAG,
+            .owner = 0, .target = HC_MATCH_NO_SLOT, .ignore_actor = HC_MATCH_NO_SLOT,
+            .material = HC_MATCH_NO_SLOT
+        };
+        detonated = 0;
+        for (unsigned t = 0; t < 20 && !detonated; ++t) {
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            for (size_t e = 0; e < events.count; ++e) {
+                if (events.items[e].kind != HC_MATCH_GRENADE_DETONATED) continue;
+                assert(events.items[e].position.z >= 0 && events.items[e].position.z < 5);
+                assert(events.items[e].impact_normal[0] == 0 && events.items[e].impact_normal[1] == 0);
+                assert(events.items[e].impact_normal[2] == INT16_MAX);
+                ++detonated;
+            }
         }
         assert(detonated == 1);
     }
@@ -3609,6 +3845,110 @@ static void overhang_fixture(uint8_t data[104], HcCollisionWireView *view) {
     assert(hc_collision_wire_open(data, 104, &limits, view) == HC_OK);
 }
 
+static void dropped_weapon_contract(HcMatchConfig config) {
+    HcMatchRules rules = *config.rules;
+    HcMatch match;
+    HcActions controls[HC_ACTORS] = {{0}};
+    HcMatchEvent items[HC_MATCH_EVENT_CAPACITY];
+    HcMatchEvents events = {items, HC_MATCH_EVENT_CAPACITY, 0};
+    rules.pickup_radius = ONE / 2;
+    rules.respawn_ticks = 120;
+    rules.weapons[HC_ROCKET_LAUNCHER] = rules.weapons[HC_PISTOL];
+    config.rules = &rules;
+    assert(sizeof(HcMatchDroppedWeapon) == 56);
+
+    /* Human and bot opponents release the active slot, preserving partial ammo. */
+    for (unsigned bot = 0; bot < 2; ++bot) {
+        config.roster = (HcRoster){2 - bot, bot, HC_GAMEPLAY};
+        config.bots_enabled = (uint8_t)bot;
+        assert(hc_match_begin(&match, &config) == HC_OK);
+        HcMatchActor *victim = &match.actors[1];
+        victim->position = (HcCollisionPoint){2 * ONE, 0, 2 * ONE};
+        victim->shields = 0;
+        victim->vitality = 10 * ONE;
+        victim->active_weapon = 1;
+        victim->weapons[1] = (HcMatchWeapon){.id = HC_ROCKET_LAUNCHER, .loaded = 1, .reserve = 3};
+        match.projectiles[0] = (HcMatchProjectile){
+            .position = {ONE, 0, 2 * ONE + ONE / 2}, .velocity = {2 * ONE, 0, 0},
+            .range_left = 4 * ONE, .owner_generation = match.actors[0].generation,
+            .active = 1, .owner = 0, .weapon = HC_PISTOL
+        };
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(!victim->alive);
+        HcMatchDroppedWeapon *drop = &match.dropped_weapons[0];
+        int32_t release = victim->position.z + rules.biped.eye_height[0];
+        assert(drop->active && drop->position.z == release && drop->weapon.id == HC_ROCKET_LAUNCHER);
+        HcMatchActor *collector = &match.actors[0];
+        collector->position = victim->position;
+        collector->position.z = ONE / 8;
+        for (int t = 1; t <= 32 && drop->fall_tick; ++t) {
+            assert(!hc_match_weapon_use(&match, 0));
+            assert(hc_match_tick(&match, controls, &events) == HC_OK);
+            if (drop->fall_tick)
+                assert(drop->position.z == release - rules.biped.gravity * t * (t + 1) / 2);
+        }
+        assert(drop->active && !drop->fall_tick && drop->position.z >= 0 && drop->position.z <= 64);
+        int32_t settled = drop->position.z;
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        assert(drop->position.z == settled && hc_match_weapon_use(&match, 0));
+
+        /* Walk-over with a free slot takes the exact weapon. A duplicate
+           scavenges only the rounds that fit and leaves the rest behind. */
+        HcMatch walk = match;
+        walk.actors[0].weapons[1].id = HC_MATCH_NO_SLOT;
+        assert(!hc_match_weapon_use(&walk, 0));
+        assert(hc_match_tick(&walk, controls, &events) == HC_OK);
+        HcMatchWeapon *taken = &walk.actors[0].weapons[1];
+        assert(!walk.dropped_weapons[0].active && taken->id == HC_ROCKET_LAUNCHER &&
+               taken->loaded == 1 && taken->reserve == 3);
+        walk = match;
+        *taken = drop->weapon;
+        taken->reserve = rules.weapons[taken->id].reserve_maximum - 2;
+        assert(hc_match_tick(&walk, controls, &events) == HC_OK);
+        assert(taken->reserve == rules.weapons[taken->id].reserve_maximum);
+        assert(walk.dropped_weapons[0].active && walk.dropped_weapons[0].weapon.loaded == 1 &&
+               walk.dropped_weapons[0].weapon.reserve == 1);
+
+        controls[0].pressed = HC_ACTION_BIT(HC_USE);
+        assert(hc_match_tick(&match, controls, &events) == HC_OK);
+        controls[0].pressed = 0;
+        assert(collector->weapons[0].id == HC_ROCKET_LAUNCHER &&
+               collector->weapons[0].loaded == 1 && collector->weapons[0].reserve == 3);
+        assert(drop->active && drop->fall_tick && drop->weapon.id == HC_PISTOL);
+    }
+
+    /* A long fall clears a ledge to the lower deck. An unsupported drop exits the world. */
+    uint8_t data[176];
+    HcCollisionWireView view;
+    deck_void_fixture(data, &view);
+    config.roster = (HcRoster){1, 0, HC_GAMEPLAY};
+    config.bots_enabled = 0;
+    config.collision = &view;
+    config.has_void_kill_z = 1;
+    config.void_kill_z = -12 * ONE;
+    assert(hc_match_begin(&match, &config) == HC_OK);
+    HcMatchDroppedWeapon *drop = match.dropped_weapons;
+    drop[0] = (HcMatchDroppedWeapon){.position = {3 * ONE, 0, 5 * ONE}, .active = 1,
+        .fall_tick = 1, .despawn_at = 100, .weapon = {.id = HC_ROCKET_LAUNCHER}};
+    drop[1] = drop[0];
+    drop[1].position.x = 6 * ONE;
+    for (unsigned t = 0; t < 60; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(drop[0].active && !drop[0].fall_tick && !drop[1].active);
+    assert(drop[0].position.z >= -5 * ONE / 2 && drop[0].position.z <= -5 * ONE / 2 + 64);
+
+    beach_fixture(data, &view);
+    HcMatchSpawn beach_spawn = {{0, 0, 2 * ONE + ONE / 8}, 0, 0};
+    config.spawns = &beach_spawn;
+    config.spawn_count = 1;
+    assert(hc_match_begin(&match, &config) == HC_OK);
+    drop[0] = (HcMatchDroppedWeapon){.position = {3 * ONE, 0, 5 * ONE}, .active = 1,
+        .fall_tick = 1, .despawn_at = 40, .weapon = {.id = HC_ROCKET_LAUNCHER}};
+    for (unsigned t = 0; t < 39; ++t) assert(hc_match_tick(&match, controls, &events) == HC_OK);
+    assert(drop[0].active && !drop[0].fall_tick);
+    assert(drop[0].position.z >= 9 * ONE / 8 - 1 && drop[0].position.z <= 9 * ONE / 8 + 64);
+    assert(hc_match_tick(&match, controls, &events) == HC_OK && !drop[0].active);
+}
+
 static void rc_v21_bounds_nav_and_pickups_contract(HcMatchConfig config) {
     HcMatchRules rules = *config.rules;
     HcMatch match;
@@ -3845,7 +4185,7 @@ static void rc_v21_bounds_nav_and_pickups_contract(HcMatchConfig config) {
         assert(match.actors[0].position.z < stuck.z && match.actors[0].position.x > 0);
     }
 
-    /* 4. Non-levitating pickup floor snapping + levitate flag preservation + dropped weapon snap. */
+    /* 4. Non-levitating pickup floor snapping + levitate flag preservation. */
     {
         HcMatchRules prules = rules;
         HcMatchPowerupRules ppow = {
@@ -3909,30 +4249,6 @@ static void rc_v21_bounds_nav_and_pickups_contract(HcMatchConfig config) {
         assert(wsites[2].position.z >= 0 && wsites[2].position.z <= 64);
         assert(gsites[0].position.z >= 0 && gsites[0].position.z <= 64);
         assert(gsites[1].position.z == ONE);
-
-        /* Mid-air dropped weapon snaps down onto collision floor. */
-        HcMatchConfig dcfg = config;
-        dcfg.rules = &prules;
-        dcfg.roster = (HcRoster){2, 0, HC_GAMEPLAY};
-        dcfg.bots_enabled = 0;
-        dcfg.weapon_sites = wsites;
-        dcfg.weapon_site_count = wcount;
-        dcfg.grenade_sites = gsites;
-        dcfg.grenade_site_count = gcount;
-        assert(hc_match_begin(&match, &dcfg) == HC_OK);
-        match.actors[1].position = (HcCollisionPoint){2 * ONE, 0, 2 * ONE};
-        match.actors[1].shields = 0;
-        match.actors[1].vitality = 10 * ONE;
-        match.projectiles[0] = (HcMatchProjectile){
-            .position = {ONE, 0, 2 * ONE + ONE / 2}, .velocity = {2 * ONE, 0, 0},
-            .range_left = 4 * ONE, .owner_generation = match.actors[0].generation,
-            .active = 1, .owner = 0, .weapon = HC_PISTOL
-        };
-        memset(controls, 0, sizeof(controls));
-        assert(hc_match_tick(&match, controls, &events) == HC_OK);
-        assert(!match.actors[1].alive);
-        assert(match.dropped_weapons[0].active);
-        assert(match.dropped_weapons[0].position.z >= 0 && match.dropped_weapons[0].position.z <= 64);
     }
 }
 
@@ -3975,11 +4291,13 @@ int main(void) {
     zoom_and_graduated_loadouts_contract(config);
     ammo_economy_and_powerups_contract(config);
     gametypes_and_chiron_teleporters_contract(config);
+    objective_carrier_contract(config);
     melee_backsmack_and_bot_nav_contract(config);
     responsiveness_and_fastpath_contract(config);
     flesh_hit_los_and_vehicle_visual_contract(config);
     combat_responsiveness_and_grenade_fallback_contract(config);
     track1_gameplay_contracts(config);
+    dropped_weapon_contract(config);
     rc_v21_bounds_nav_and_pickups_contract(config);
 #ifdef HC_MATCH_WARTHOGS
     vehicle_multiclass_contract(config);

@@ -35,7 +35,7 @@ typedef enum {
     HC_VOICE_SCORPION = 25,
     HC_VOICE_COUNTDOWN_TIMER = 26,
     HC_VOICE_TELEPORTER_ACTIVATE = 27,
-    HC_VOICE_FLAG_DROPPED = 28,
+    HC_VOICE_FLAG_FAILURE = 28,
     HC_VOICE_RESPAWN_COUNTDOWN = 29,
     HC_VOICE_HILL_MOVE = 30,
     HC_VOICE_RESPAWN = 31,
@@ -66,7 +66,10 @@ typedef struct {
     uint8_t chain[HC_ACTORS];
     uint8_t death_cursor;
     uint8_t time_announced;
-    uint8_t hill_state;
+    uint8_t hill_owner;
+    uint16_t hill_ticks;
+    uint16_t flag_ticks[HC_CTF_TEAMS];
+    uint16_t previous_score[HC_ACTORS];
 } HcMatchVoiceState;
 
 typedef struct {

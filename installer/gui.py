@@ -48,7 +48,7 @@ STAGE_MESSAGES = {
     "gameplay-muzzle": "Preparing original first-person muzzle flashes…",
     "gameplay-plasma-vent": "Preparing original plasma vent effects…",
     "actor-color-sprites": "Preparing character sprites for profile colors…",
-    "cook-ctf-flags": "Preparing original Capture the Flag banners…",
+    "cook-ctf-flags": "Preparing ground and carried flags and skulls…",
     "gameplay-reticles": "Preparing weapon and vehicle seat reticles…",
     "gameplay-ammo-hud": "Preparing original ammo counters…",
     "gameplay-weapon-icons": "Preparing original weapon HUD icons…",
@@ -565,7 +565,7 @@ class InstallerWindow(ttk.Frame):
                     ("vehicle_hybrid", "3D vehicles"),
                     ("skyboxes", "skyboxes"),
                     ("teleporters", "teleporters"),
-                    ("ctf_flags", "CTF flags"),
+                    ("ctf_flags", "CTF and Oddball sprites for solo and split screen"),
                 ) if features.get(key)]
                 summary = (" (" + ", ".join(enabled) + ")") if enabled else ""
                 self.detail.set(f"Ready{summary}. Open scene.cue from {value['output']} in a Saturn emulator.")

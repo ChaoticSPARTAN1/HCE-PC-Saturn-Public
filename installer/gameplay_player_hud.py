@@ -31,7 +31,8 @@ SPRITES = (
 MAX_BYTES = 56 << 10
 GRENADE_LAYERS = 4
 GRENADE_DIGITS = 10
-WAYPOINTS = ("default", "flag_blue")
+WAYPOINTS = (("default", "default_red"), ("flag_blue", "flag_red"),
+             ("ball_blue", "ball_red"), ("crown_blue", "crown_red"))
 WAYPOINT_STATES = ("on screen", "off screen", "occluded")
 
 
@@ -221,26 +222,43 @@ def _waypoints(hud, globals_tag, split, multiplayer_scale):
         if name in definitions:
             raise SourceError("INTEGRITY", "Original waypoint name is repeated")
         definitions[name] = at, kind
-    if any(name not in definitions for name in WAYPOINTS):
-        raise SourceError("MISSING_SOURCE", "Original CTF waypoint definitions are absent")
-    for name in WAYPOINTS:
+    def arrow(name):
+        if name not in definitions:
+            raise SourceError("MISSING_SOURCE", "Original objective waypoint definition is absent")
         at, kind = definitions[name]
         rgb = hud.value(at, kind, "color", "<I")
         opacity = hud.value(at, kind, "opacity", "<f")
         if not 0 <= opacity <= 1 or hud.value(at, kind, "flags", "<I"):
             raise SourceError("UNSUPPORTED_FORMAT", "Original waypoint requires additional rendering flags")
         tint = (round(opacity * 255) << 24) | (rgb & 0xFFFFFF)
-        scale = .5 * (multiplayer_scale if split else 1.0)
-        for state in WAYPOINT_STATES:
-            sequence = hud.value(at, kind, state + " sequence index", "<h")
-            image, source = _image(hud, bitmap, sequence)
-            width, height = (max(1, round(v * scale)) for v in image.size)
-            sprite = image.resize((width, height), Image.Resampling.BILINEAR)
-            packed = Image.merge("LA", (Image.new("L", sprite.size, 255), sprite.getchannel("A"))).tobytes()
-            yield (3, 0, 0, width, height, (tint, *(0,) * 10), packed, {
-                "element": name + " waypoint " + state, "source": source, "payload_sha256": _sha(packed),
-                "definition": globals_tag.name, "opacity": opacity,
-            })
+        sequences = tuple(hud.value(at, kind, state + " sequence index", "<h") for state in WAYPOINT_STATES)
+        return tint, sequences
+
+    # Four on-screen masks plus two common states fit the original six slots.
+    # Keep both original tints and require exact sequence sharing before folding.
+    shapes = []
+    for blue, red in WAYPOINTS:
+        normal, sequences = arrow(blue)
+        alert, red_sequences = arrow(red)
+        if sequences != red_sequences or (shapes and
+                ((normal, alert) != shapes[0][2:4] or sequences[1:] != shapes[0][4][1:])):
+            raise SourceError("UNSUPPORTED_FORMAT", "Objective waypoint states cannot share the Saturn HUD slots")
+        shapes.append((blue, red, normal, alert, sequences))
+    scale = .5 * (multiplayer_scale if split else 1.0)
+    for index in range(len(shapes) + 2):
+        state = max(0, index - len(shapes) + 1)
+        blue, red, normal, alert, sequences = shapes[0 if state else index]
+        image, source = _image(hud, bitmap, sequences[state])
+        width, height = (max(1, round(v * scale)) for v in image.size)
+        if width > 17 or height > 17:
+            raise SourceError("CAPACITY", "Objective waypoint exceeds the Saturn HUD slot")
+        sprite = image.resize((width, height), Image.Resampling.BILINEAR)
+        packed = Image.merge("LA", (Image.new("L", sprite.size, 255), sprite.getchannel("A"))).tobytes()
+        yield (3, 0, 0, width, height, (normal, alert, *(0,) * 9), packed, {
+            "element": blue + " waypoint " + WAYPOINT_STATES[state], "source": source,
+            "payload_sha256": _sha(packed), "definition": globals_tag.name,
+            "tints": {blue: normal, red: alert}, "shared_state": bool(state),
+        })
 
 
 def _layouts(hud, edition, objectives):
@@ -335,7 +353,7 @@ def build_player_hud_bundle(*, catalogue, definitions, output, palette, objectiv
     offsets = {}
     element_count = len(SPRITES) + 1 + 2 * GRENADE_LAYERS + GRENADE_DIGITS
     if objectives:
-        element_count += len(WAYPOINTS) * len(WAYPOINT_STATES)
+        element_count += len(WAYPOINTS) + 2
     layout_stride = LAYOUT.size + ROW.size * element_count
     payload_at = HEADER.size + layout_stride * len(layouts)
     for rows, meta in layouts:
@@ -348,7 +366,7 @@ def build_player_hud_bundle(*, catalogue, definitions, output, palette, objectiv
                 payload.extend(image)
             index.extend(ROW.pack(anchor, x, y, width, height, offsets[image], *styling))
             meta["elements"].append(provenance)
-    version = 3 if objectives else 2
+    version = 4 if objectives else 2
     data = HEADER.pack(b"HCPU", version, len(layouts), payload_at + len(payload)) + index + payload
     if len(data) > MAX_BYTES:
         raise SourceError("CAPACITY", "Cooked player HUD exceeds its Saturn arena budget")

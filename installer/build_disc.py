@@ -1,6 +1,7 @@
 """Build the combined Saturn playtest from the local owned-input cook."""
 
 import inspect
+import struct
 from pathlib import Path
 from uuid import uuid4
 
@@ -77,9 +78,16 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
     voice, voice_hash = bank("multiplayer-audio", voices["resident"], "MATCHVOX.HCV")
     announcer, announcer_hash = (bank("multiplayer-audio", voices["stream"], "MATCHANN.HVA")
                                   if "stream" in voices else (None, None))
+    if announcer and player_hud_enabled:
+        from .multiplayer_audio import STREAM_CUES
+        with announcer.open("rb") as stream:
+            if stream.read(16) != struct.pack(">4sIII", b"HCVA", 1, len(QUALIFIED_MAPS), len(STREAM_CUES)):
+                raise SourceError("MISSING_SOURCE", "Objective audio changed. Choose Prepare game assets again.")
     ctf_flags = ctf_flags_hash = None
     if announcer and player_hud_enabled and "ctf-flags/MANIFEST.json" in reports:
-        ctf_manifest = component("ctf-flags", ("saturn-ctf-flag-sprites-v1", "saturn-ctf-flags-v1"))
+        ctf_manifest = component("ctf-flags", ("saturn-ctf-flag-sprites-v3", "saturn-ctf-flag-sprites-v2", "saturn-ctf-flag-sprites-v1", "saturn-ctf-flags-v1"))
+        if ctf_manifest["schema"] != "saturn-ctf-flag-sprites-v3":
+            raise SourceError("MISSING_SOURCE", "This preparation lacks held flags and skulls. Choose Prepare game assets again.")
         ctf_flags, ctf_flags_hash = bank("ctf-flags", ctf_manifest, "CTFFLAG.HCF")
     actor_receipt = component("actor-colors", ("saturn-actor-color-sprites-v1", "saturn-actor-color-sprites-v4"))
     actors, actors_hash = bank("actor-colors", actor_receipt, "ACTORCOL.HCC")
@@ -92,7 +100,7 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
     if player_hud_enabled:
         player_hud, player_hud_hash = bank(
             "player-hud", component("player-hud", ("saturn-player-hud-v1", "saturn-player-hud-v2",
-                                                  "saturn-player-hud-v3")), "PLAYER.HUD")
+                                                  "saturn-player-hud-v3", "saturn-player-hud-v4")), "PLAYER.HUD")
     menu = installed_frontend(assets, expected, QUALIFIED_MAPS)
     selected = menu["maps"][0]
     if vehicle_preview is None:

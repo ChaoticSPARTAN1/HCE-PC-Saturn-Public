@@ -270,6 +270,21 @@ class WeaponFxContractTests(unittest.TestCase):
             (stubs / "jo" / "vdp1_command_pipeline.h").write_text('#include "fx_host_stubs.h"\n', encoding="ascii")
             (stubs / "plasma_meter_source.h").write_text(PLASMA_METER_SOURCE_H, encoding="ascii")
             (stubs / "tracer_source.h").write_text(TRACER_SOURCE_H, encoding="ascii")
+            (stubs / "weapon_impact_source.h").write_text("""
+static const uint8_t combine_routes[HC_MAPS][2] = {{1,1}};
+static const uint8_t test_pixel[] = {255,0,0,255};
+static const ImpactFrame impact_frames[] = {
+    {{test_pixel,4,1,1,HC_EFFECT_ADD},{65536,65536,32768,32768},{0,65536}}
+};
+static const ImpactProgram impact_programs[] = {{15,{16384,16384},{0}}};
+static const uint8_t impact_routes[HC_MAPS][HC_WEAPONS][HC_MATCH_MATERIAL_TYPES] = {
+    [0] = {[HC_FLAMETHROWER] = {[0] = 1}}
+};
+static const HcEffectFrame decal_frames[1] = {{0}};
+static const ImpactDecalSpec decal_specs[1] = {{0}};
+static const uint8_t decal_map_edition[HC_MAPS] = {0};
+static const uint8_t decal_routes[2][HC_WEAPONS][HC_MATCH_MATERIAL_TYPES] = {{{0}}};
+""", encoding="ascii")
 
             exe = stubs / ("weapon_fx_contracts" + (".exe" if os.name == "nt" else ""))
             sources = [
@@ -279,6 +294,8 @@ class WeaponFxContractTests(unittest.TestCase):
                 ROOT / "target" / "saturn" / "plasma_meter_layer.c",
                 ROOT / "target" / "saturn" / "actor_layer.c",
                 ROOT / "target" / "saturn" / "tracer_layer.c",
+                ROOT / "target" / "saturn" / "weapon_impact_layer.c",
+                ROOT / "src" / "effect_blend.c",
                 ROOT / "src" / "map_bank.c",
                 ROOT / "src" / "fp_sprite.c",
                 ROOT / "src" / "grenade_vfx.c",

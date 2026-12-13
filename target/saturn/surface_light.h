@@ -10,6 +10,17 @@ typedef struct { int16_t vertex[4][3]; } HcLightGeometry;
 
 _Static_assert(sizeof(HcLightGeometry)==24, "Light geometry layout");
 
+/* Sample a short event at its peak on the first shared presentation.
+   A late presentation must never wrap the fade or restart its clock. */
+static inline unsigned hc_light_gain(unsigned age, unsigned duration, bool first,
+                                      unsigned latch_limit)
+{
+    if (first && age < latch_limit && duration < latch_limit) return 256u;
+    if (!duration) return age ? 0u : 256u;
+    if (age >= duration) return 0u;
+    return ((duration - age) << 8) / duration;
+}
+
 /* Map the center of a cropped VDP1 strip back to the source surface.
    Triangles carry barycentric B,C. Quads carry bilinear U,V. The maximum
    sum of weights is 2^16 and vertex magnitudes never exceed 32767. */

@@ -23,7 +23,7 @@ from .pc_cache_reader import PcCacheReader
 from .source_animations import bind_skeleton, decode_pose, graph_parents
 from .source_bitmaps import load_palette
 from .source_pc_bitmaps import PcBitmapResources
-from .source_pose import bind_error, compose, hierarchy, matrix, model_bind
+from .source_pose import bind_error, compose, frame_transforms, hierarchy, matrix, model_bind, point
 from .source_surface_cache import decode_clut4, encode_clut4
 from .source_world import fields
 from .xiso import _private_output
@@ -481,7 +481,7 @@ def _raster_pose(polygons, evidence):
     return (right - left, bottom - top), pixels, {"masked_pixels": masked, "opaque_pixels": len(covered), **evidence}
 
 
-def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height, seat_width=None):
+def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height, seat_width=None, grip=None):
     """Rasterize one pose+angle with exact 3D normals into a (tile_w, tile_h) rich-pixel grid."""
     rotated = _rotate_polygons(polygons, angle_deg)
     vertices = [v for triangle, _ in rotated for v in triangle]
@@ -546,6 +546,24 @@ def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height, seat_
         max_px, max_py = 223, 127
         x_pad = y_pad = 0
         scale = tile_h / 128
+    if grip is not None:
+        # Use exactly the same camera, silhouette crop and bottom alignment as
+        # the corresponding ACTORCOL tile. Both coordinates are in tile units.
+        radians = math.radians(angle_deg)
+        ca, sa = math.cos(radians), math.sin(radians)
+        gx, gy, gz = grip
+        x = gx * ca - gy * sa
+        y = gx * sa + gy * ca
+        depth = distance - x + center_x
+        if not math.isfinite(depth) or depth <= 0:
+            raise SourceError("INTEGRITY", "Actor grip falls behind the tile camera")
+        sx = raster.width / 2 - (center_y - y) * raster.focal_x / depth
+        sy = raster.height / 2 - (gz - center_z) * raster.focal_y / depth
+        fractions = ((x_pad + (sx - min_px) * scale) / tile_w,
+                     (y_pad + (sy - min_py) * scale) / tile_h)
+        if not all(-0.5 <= v <= 1.5 for v in fractions):
+            raise SourceError("INTEGRITY", "Actor grip exceeds the tile bounds")
+        return tuple(round(v * 256) for v in fractions)
     out = [0] * (tile_w * tile_h)
     for ty in range(tile_h):
         sy0 = min_py + (ty - y_pad) / scale
@@ -771,7 +789,12 @@ def _quantize_shared_edition_v4(edition_tiles, profile_colors, team_colors=TEAM_
     return packed_tiles, profile_cluts, team_cluts, stats
 
 
-def _bake_v4_edition(reader, definitions, name, edition, resources, palette, check):
+def objective_grips(reader, definitions, name, edition, resources, palette, check):
+    """Return the cyborg hand marker for every shared actor pose and direction."""
+    return _bake_v4_edition(reader, definitions, name, edition, resources, palette, check, grips_only=True)
+
+
+def _bake_v4_edition(reader, definitions, name, edition, resources, palette, check, *, grips_only=False):
     animation, models, materials, trace = _source_rows(
         reader,
         definitions,
@@ -804,6 +827,24 @@ def _bake_v4_edition(reader, definitions, name, edition, resources, palette, che
     idle_verts = [v for tri, _ in idle_polys for v in tri]
     ref_world_height = max(v[2] for v in idle_verts) - min(v[2] for v in idle_verts)
 
+    if grips_only:
+        components = binding["qualification"]["components"]
+        if len(components) != 1:
+            raise SourceError("MISSING_SOURCE", "An unambiguous cyborg model is required for objective grips")
+        datum = components[0]["model_datum"]
+        model = models[datum]
+        markers = [m["values"] for m in model["data"]["values"]["markers"]
+                   if m["values"]["name"] == "right hand"]
+        if len(markers) != 1 or len(markers[0]["instances"]) != 1:
+            raise SourceError("MISSING_SOURCE", "The cyborg right hand marker is missing or ambiguous")
+        marker = markers[0]["instances"][0]["values"]
+        node = marker["node index"]
+        bind, _ = model_bind(model)
+        if not 0 <= node < len(bind):
+            raise SourceError("INTEGRITY", "Actor hand marker node is outside the skeleton")
+        bind_grip = point(bind[node], marker["translation"])
+        grips = bytearray()
+
     pose_dims = []
     edition_tiles = []
     pose_evidence = []
@@ -816,6 +857,18 @@ def _bake_v4_edition(reader, definitions, name, edition, resources, palette, che
         seat_width = None
         if len(pose_dims) > 14:
             seat_width = (9 if pose_name == "hog-gunner" else 14) / 16
+        if grips_only:
+            if row["type"] == 0:
+                transforms = frame_transforms(graph["data"], binding, models, clip_idx, frame)
+            else:
+                transforms = _replacement_transforms(graph["data"], binding, models, idle_clip_idx, clip_idx, frame)
+            grip = point(transforms[datum][node], bind_grip)
+            for angle_deg in V4_ANGLES:
+                check()
+                xy = _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height, seat_width, grip)
+                grips.extend(struct.pack(">hh", *xy))
+            pose_evidence.append({"pose": pose_name, "clip": clip_idx, "clip_name": clip_name, "frame": frame})
+            continue
         angle_rows = []
         for angle_deg in V4_ANGLES:
             grid, tile_info = _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height, seat_width)
@@ -832,6 +885,10 @@ def _bake_v4_edition(reader, definitions, name, edition, resources, palette, che
             **source,
         })
 
+    if grips_only:
+        return bytes(grips), {"marker": "right hand", "node": node, "model_datum": datum, "trace": trace,
+                              "poses": pose_evidence, "angles": V4_ANGLES, "format": "tile fractions Q8.8",
+                              "sha256": _sha(grips)}
     return {
         "edition": edition,
         "map": name,

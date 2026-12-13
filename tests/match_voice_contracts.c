@@ -84,6 +84,8 @@ int main(void)
     match.tick++;
     hc_match_voice_tick(&state,&match,&events,record,&log);
     expect(&log,4,HC_VOICE_GAME_OVER,3);
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    assert(log.count == 5);
 
     log.count = 0;
     state = (HcMatchVoiceState){0};
@@ -108,6 +110,8 @@ int main(void)
     assert(log.count == 5);
     expect(&log,3,HC_VOICE_RED_FLAG_CAPTURED,3);
     expect(&log,4,HC_VOICE_GAME_OVER,3);
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    assert(log.count == 5);
 
     /* Verify priority hierarchy across announcer tiers. */
     assert(hc_match_voice_priority(HC_VOICE_GAME_OVER) == HC_VOICE_PRIO_CRITICAL);
@@ -118,13 +122,13 @@ int main(void)
     assert(hc_match_voice_priority(HC_VOICE_KILLING_SPREE) == HC_VOICE_PRIO_OBJECTIVE);
     assert(hc_match_voice_priority(HC_VOICE_RUNNING_RIOT) == HC_VOICE_PRIO_OBJECTIVE);
     assert(hc_match_voice_priority(HC_VOICE_RED_FLAG_TAKEN) == HC_VOICE_PRIO_OBJECTIVE);
-    assert(hc_match_voice_priority(HC_VOICE_FLAG_DROPPED) == HC_VOICE_PRIO_STATUS);
+    assert(hc_match_voice_priority(HC_VOICE_FLAG_FAILURE) == HC_VOICE_PRIO_STATUS);
     assert(hc_match_voice_priority(HC_VOICE_BLUE_FLAG_RETURNED) == HC_VOICE_PRIO_STATUS);
     assert(hc_match_voice_priority(HC_VOICE_ONE_MINUTE_TO_WIN) == HC_VOICE_PRIO_STATUS);
     assert(hc_match_voice_priority(HC_VOICE_SLAYER) == HC_VOICE_PRIO_AMBIENT);
     assert(hc_match_voice_priority(HC_VOICE_HILL_OCCUPIED) == HC_VOICE_PRIO_AMBIENT);
 
-    /* Verify CTF Flag Dropped routing and priority tagging. */
+    /* Cue 28 is a failed capture, never a voluntary flag release. */
     log.count = 0;
     state = (HcMatchVoiceState){0};
     match.phase = HC_MATCH_RUNNING;
@@ -134,9 +138,21 @@ int main(void)
     events.count = 1;
     items[0] = (HcMatchEvent){.kind = HC_MATCH_FLAG_DROPPED, .actor = 0, .team = 1};
     hc_match_voice_tick(&state,&match,&events,record,&log);
-    assert(log.count == 1);
-    expect(&log,0,HC_VOICE_FLAG_DROPPED,3);
-    assert(log.items[0].priority == HC_VOICE_PRIO_STATUS);
+    assert(log.count == 0);
+    events.count = 0;
+    match.flags[0].state = HC_FLAG_CARRIED;
+    for (unsigned i = 0; i < 20u * rules.tick_hz; ++i) {
+        ++match.tick;
+        hc_match_voice_tick(&state,&match,&events,record,&log);
+    }
+    assert(log.count == 0);
+    ++match.tick;
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    expect(&log,0,HC_VOICE_BLUE_FLAG_TAKEN,3);
+    match.flags[0].state = HC_FLAG_AT_BASE;
+    ++match.tick;
+    hc_match_voice_tick(&state,&match,&events,record,&log);
+    assert(!state.flag_ticks[0]);
 
     /* Verify all gametype start announcements (Team Slayer, KOTH, Oddball). */
     {
@@ -153,8 +169,19 @@ int main(void)
             state = (HcMatchVoiceState){0};
             match.config.variant = (uint8_t)modes[m].variant;
             hc_match_voice_tick(&state,&match,&events,record,&log);
-            assert(log.count == 1);
+            assert(log.count == (modes[m].variant == HC_MODE_ODDBALL ? 2u : 1u));
             expect(&log,0,modes[m].cue,3);
+            if (modes[m].variant == HC_MODE_ODDBALL) {
+                expect(&log,1,HC_VOICE_PLAY_BALL,3);
+                events.count = 1;
+                items[0] = (HcMatchEvent){.kind = HC_MATCH_FLAG_TAKEN, .team = HC_MATCH_NO_SLOT};
+                hc_match_voice_tick(&state,&match,&events,record,&log);
+                items[0].kind = HC_MATCH_FLAG_RETURNED;
+                items[0].team = 0;
+                hc_match_voice_tick(&state,&match,&events,record,&log);
+                assert(log.count == 2);
+                events.count = 0;
+            }
         }
     }
 
@@ -217,7 +244,7 @@ int main(void)
     hc_match_voice_tick(&state,&match,&events,record,&log);
     assert(state.streak[0] == 10 && log.count == 0);
 
-    /* Verify 1-minute and 30-second time warnings (solo & team leader variants). */
+    /* Round time alone cannot mean that a player is close to a win. */
     log.count = 0;
     state = (HcMatchVoiceState){0};
     events.count = 0;
@@ -225,18 +252,36 @@ int main(void)
     match.config.time_limit_ticks = 300 * rules.tick_hz;
     match.tick = 240 * rules.tick_hz;
     hc_match_voice_tick(&state,&match,&events,record,&log);
-    expect(&log,0,HC_VOICE_ONE_MINUTE_TO_WIN,3);
-    /* Re-ticking same timestamp never duplicates */
-    hc_match_voice_tick(&state,&match,&events,record,&log);
-    assert(log.count == 1);
     match.config.variant = HC_MODE_TEAM_SLAYER;
     match.team_score[0] = 5;
     match.team_score[1] = 12;
     match.tick = 270 * rules.tick_hz;
     hc_match_voice_tick(&state,&match,&events,record,&log);
-    expect(&log,1,HC_VOICE_BLUE_THIRTY_SECONDS,3);
+    assert(!log.count);
 
-    /* Verify KOTH hill controlled -> contested -> occupied transitions without spam. */
+    for (unsigned mode = HC_MODE_KOTH; mode <= HC_MODE_ODDBALL; ++mode) {
+        state = (HcMatchVoiceState){0};
+        log.count = 0;
+        match.config.variant = (HcMatchVariant)mode;
+        match.config.score_limit = 65;
+        match.actors[0].score = 5;
+        hc_match_voice_tick(&state,&match,&events,record,&log);
+        expect(&log,0,HC_VOICE_ONE_MINUTE_TO_WIN,3);
+        expect(&log,1,HC_VOICE_COUNTDOWN_TIMER_END,3);
+        match.tick++;
+        hc_match_voice_tick(&state,&match,&events,record,&log);
+        assert(log.count == 2);
+        match.actors[0].score = 35;
+        hc_match_voice_tick(&state,&match,&events,record,&log);
+        expect(&log,2,HC_VOICE_THIRTY_SECONDS_TO_WIN,3);
+        expect(&log,3,HC_VOICE_COUNTDOWN_TIMER_END,3);
+        match.actors[0].score = 65;
+        hc_match_voice_tick(&state,&match,&events,record,&log);
+        assert(log.count == 4);
+        match.actors[0].score = 0;
+    }
+
+    /* Only sustained possession starts the control and contest cues. */
     log.count = 0;
     state = (HcMatchVoiceState){0};
     match.config.variant = HC_MODE_KOTH;
@@ -249,20 +294,22 @@ int main(void)
     match.actors[2].position = (HcCollisionPoint){500,0,0};
     match.tick = 100;
     hc_match_voice_tick(&state,&match,&events,record,&log);
+    assert(log.count == 0);
+    for (unsigned t = 0; t < 10u * rules.tick_hz; ++t) {
+        match.tick++;
+        hc_match_voice_tick(&state,&match,&events,record,&log);
+    }
     expect(&log,0,HC_VOICE_HILL_CONTROLLED,3);
-    /* Holding hill emits no duplicate cue */
     match.tick++;
     hc_match_voice_tick(&state,&match,&events,record,&log);
     assert(log.count == 1);
-    /* Bot enters -> contested */
     match.actors[2].position = (HcCollisionPoint){-10,0,0};
     match.tick++;
     hc_match_voice_tick(&state,&match,&events,record,&log);
     expect(&log,1,HC_VOICE_HILL_CONTESTED,3);
-    /* Human leaves -> occupied by bot */
     match.actors[0].position = (HcCollisionPoint){500,0,0};
     match.tick++;
     hc_match_voice_tick(&state,&match,&events,record,&log);
-    expect(&log,2,HC_VOICE_HILL_OCCUPIED,3);
+    assert(log.count == 2);
     return 0;
 }

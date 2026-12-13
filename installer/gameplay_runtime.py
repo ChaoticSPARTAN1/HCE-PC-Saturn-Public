@@ -921,6 +921,28 @@ def _weapon_melee(source, health):
     }
 
 
+def _objective_melee(reader, definitions, retained, multiplayer, health):
+    tags = {row["datum"]: row for row in retained["tags"]}
+    rules, evidence = [], []
+    for role in ("flag", "ball"):
+        weapon = tags.get(_datum(multiplayer, role))
+        if not weapon or weapon["class"] != "weap" or weapon["name"] != f"weapons\\{role}\\{role}":
+            raise SourceError("INTEGRITY", "Multiplayer objective weapon binding differs")
+        data = weapon["data"]
+        damage = tags.get(_datum(data, "player melee damage"))
+        graph = _datum(data, "first person animations")
+        timing, _ = _animation_rows(reader, definitions, graph)
+        row = _weapon_melee({"melee": damage, "animation_timing": timing}, health)
+        if not row or not 0 <= row["melee_key"] < row["melee_ticks"] <= 65535:
+            raise SourceError("MISSING_SOURCE", "Missing objective melee damage or animation")
+        rules.append(row)
+        evidence.append({"role": role, "weapon": _source_ref(reader, weapon["datum"], "weap"),
+                         "damage": _source_ref(reader, damage["datum"], "jpt!"),
+                         "animation_graph": _source_ref(reader, graph, "antr"),
+                         "clip": next(item for item in timing if item["role"] == "melee")})
+    return rules, evidence
+
+
 def _weapon_native(source, health, physics, *, map_sha256=None, map_weapon_datum=None):
     issues = []
     weapon_data = source["tag"]["data"]
@@ -1319,6 +1341,7 @@ def cook_gameplay_rules(reader, definitions, *, physics, pc_weapon_sources=None,
     controls = _one_row(globals_tag["data"], "player control")
     movement = _one_row(globals_tag["data"], "player information")
     health = _source_health(reader, definitions, biped)
+    objective_melee, objective_sources = _objective_melee(reader, definitions, retained, mp, health)
     grenade_physics = _grenade_physics(reader, definitions, grenades, biped["data"], movement, health, physics,
                                       {tag["datum"]: tag for tag in retained["tags"]})
     sources = _weapon_sources(reader, definitions, retained, range(8 if edition == "xbox" else 10))
@@ -1355,6 +1378,7 @@ def cook_gameplay_rules(reader, definitions, *, physics, pc_weapon_sources=None,
         "retained_rules_sha256": retained["retained_content_sha256"],
         "runtime": {"biped": _biped_native(biped["data"], movement, controls, health, physics),
                     "weapons": weapon_values, "tick_hz": NTSC_TICKS,
+                    "objective_melee": objective_melee,
                     "respawn_ticks": physics.respawn_floor, "suicide_penalty_ticks": 0,
                     "pickup_radius": _round_fixed(_scalar(biped["data"], "bounding radius")),
                     "grenades": grenade_rules, "grenade_physics": grenade_physics,
@@ -1368,6 +1392,7 @@ def cook_gameplay_rules(reader, definitions, *, physics, pc_weapon_sources=None,
                     "flamethrower_burn": _flamethrower_burn_rules(sources[flamethrower_idx], health),
                     "powerups": _powerups_native(powerups_source, health)},
         "source": {"globals_datum": globals_tag["datum"], "biped_datum": biped_id,
+                   "objective_melee": objective_sources,
                    "biped_presentation": {
                        "model": _source_ref(reader, _datum(biped["data"], "model")),
                        "animation_graph": _source_ref(reader, _datum(biped["data"], "animation graph")),
@@ -1431,7 +1456,13 @@ def render_gameplay_header(rows):
         plasma_stun = runtime.pop("plasma_stun", None)
         flamethrower_burn = runtime.pop("flamethrower_burn", None)
         powerups = runtime.pop("powerups", None)
+        objectives = runtime.pop("objective_melee", None)
         encoded = c_value(runtime)
+        if objectives is not None:
+            if len(objectives) != 2:
+                raise SourceError("INTEGRITY", "Incomplete objective melee rules")
+            name = intern("HcMatchObjectiveMelee", "hc_objective_melee", c_value(objectives), "[2]")
+            encoded = encoded[:-1] + ", .objective_melee = " + name + "}"
         if physics is not None:
             name = intern("HcGrenadePhysics", "hc_grenade_physics", c_value(physics))
             encoded = encoded[:-1] + ", .grenade_physics = &" + name + "}"

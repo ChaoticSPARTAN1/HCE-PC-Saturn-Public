@@ -1,4 +1,7 @@
 #include "actor_layer.h"
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+#include "ctf_flag_layer.h"
+#endif
 #include "disc_io.h"
 #include "hc/grenade_vfx.h"
 #include "scene_transaction.h"
@@ -1022,6 +1025,11 @@ static __attribute__((optimize("Os"))) uint8_t select_v4_pose(
 
     const uint8_t wep_slot = state->active_weapon < 2u ? state->active_weapon : 0u;
     const HcMatchWeapon *active_weapon = &state->weapons[wep_slot];
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+    const bool carrying = hc_saturn_objective_carrier(match, actor);
+#else
+    const bool carrying = false;
+#endif
     const int32_t vx = state->velocity.x;
     const int32_t vy = state->velocity.y;
     const uint32_t ax = (uint32_t)(vx < 0 ? -(int64_t)vx : (int64_t)vx);
@@ -1029,13 +1037,13 @@ static __attribute__((optimize("Os"))) uint8_t select_v4_pose(
 
     if (pose_count >= HC_ACTOR_INFANTRY_POSES) {
         if (state->melee_wait > 0u) return HC_ACTOR_POSE_MELEE;
-        if (state->throw_frame > 0u) return HC_ACTOR_POSE_GRENADE;
+        if (!carrying && state->throw_frame > 0u) return HC_ACTOR_POSE_GRENADE;
         if (state->stun_wait > 0u || fx->hit_ticks >= 11u || fx->flesh_hit_ticks >= 10u)
             return HC_ACTOR_POSE_FLINCH;
     }
     if (!state->grounded) return HC_ACTOR_POSE_AIRBORNE;
     if (state->stance != 0u) return HC_ACTOR_POSE_CROUCH;
-    if (active_weapon->fire_wait > 0u || (pose_count < HC_ACTOR_INFANTRY_POSES && state->melee_wait > 0u))
+    if (!carrying && (active_weapon->fire_wait > 0u || (pose_count < HC_ACTOR_INFANTRY_POSES && state->melee_wait > 0u)))
         return HC_ACTOR_POSE_FIRE;
     if (ax + ay > 2048u)
         return (uint8_t)(HC_ACTOR_POSE_RUN_0 + (((match->tick / 4u) + actor) & 3u));
@@ -1297,6 +1305,9 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
     if (!layer || !match || !match->config.rules || !staged_mask || viewer >= layer->humans ||
         __jo_vdp1_current_window != viewer) return HC_INVALID_ARGUMENT;
     *staged_mask = 0;
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+    if (layer->objectives) layer->objectives->attached_mask = 0;
+#endif
     if (!layer->count) return HC_OK;
     const jo_vdp1_window *window = &__jo_vdp1_windows[viewer];
     const int32_t height = match->config.rules->biped.height[0];
@@ -1553,6 +1564,15 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
         const uint16_t key = key_raw > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key_raw;
         const uint16_t ctrl = (uint16_t)(JO_VDP1_CMD_SCALED_SPRITE | (h_flip ? JO_VDP1_H_FLIP : 0u));
 
+        bool carrying = false;
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+        if (alive && actor != viewer && layer->objectives && hc_saturn_objective_carrier(match, actor)) {
+            carrying = true;
+            status = hc_saturn_ctf_flags_stage_actor(layer->objectives, match, actor, rect,
+                body_height, pose, angle_idx, h_flip, key);
+            if (status != HC_OK) return status;
+        }
+#endif
         /* Dynamic Fresnel CLUT selection + 2-slice VDP1 bottom-to-top recharge wipe (v4). */
         if (layer->is_shared_clut4 && alive) {
             uint16_t base_lut = layer->actor_clut[actor][HC_ACTOR_CLUT_NORMAL];
@@ -1594,7 +1614,7 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
                     };
                     status = hc_saturn_scene_append(&top_cmd, key);
                     if (status == HC_OK) status = hc_saturn_scene_append(&bot_cmd, key);
-                    if (status == HC_OK)
+                    if (status == HC_OK && !carrying)
                         status = stage_opp_muzzle(window, viewer, actor, rect, angle_idx, h_flip, is_gunner, key);
                     if (status != HC_OK) return status;
                     *staged_mask |= bit;
@@ -1616,7 +1636,7 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
             .xc = (short)(right - window->origin_x), .yc = (short)(bottom - window->origin_y)
         };
         status = hc_saturn_scene_append(&command, key);
-        if (status == HC_OK && alive)
+        if (status == HC_OK && alive && !carrying)
             status = stage_opp_muzzle(window, viewer, actor, rect, angle_idx, h_flip, is_gunner, key);
         if (status != HC_OK) return status;
         if (alive) *staged_mask |= bit;

@@ -22,6 +22,7 @@ typedef struct {
     const HcMapTeleporter *teleporters;
     size_t teleporter_count;
     HcMapFlag ctf_bases[HC_CTF_TEAMS];
+    HcMatchObjectives objectives;
     uint8_t ctf_available;
 } HcSaturnRuntimeMap;
 

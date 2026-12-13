@@ -15,7 +15,7 @@ HcMatchVoicePriority hc_match_voice_priority(HcMatchVoice cue)
     case HC_VOICE_KILLING_SPREE:
     case HC_VOICE_RUNNING_RIOT:
         return HC_VOICE_PRIO_OBJECTIVE;
-    case HC_VOICE_FLAG_DROPPED:
+    case HC_VOICE_FLAG_FAILURE:
     case HC_VOICE_BLUE_FLAG_RETURNED:
     case HC_VOICE_RED_FLAG_RETURNED:
     case HC_VOICE_ONE_MINUTE_TO_WIN:
@@ -70,7 +70,10 @@ void hc_match_voice_tick(HcMatchVoiceState *state, const HcMatch *match,
 {
     const uint32_t second = match->config.rules->tick_hz;
     const HcCollisionPoint center = {0};
+    if (state->time_announced & 0x40u) return;
     const int team_match = is_team_match(&match->config);
+    const int ctf = match->config.variant == HC_MODE_CTF ||
+        (match->config.variant == HC_MODE_DEFAULT && match->config.mode == HC_GAME_CTF);
     uint8_t humans = 0, countdown = 0, respawn = 0;
 
     for (unsigned slot = 0; slot < HC_ACTORS; ++slot) {
@@ -87,57 +90,69 @@ void hc_match_voice_tick(HcMatchVoiceState *state, const HcMatch *match,
         state->time_announced |= 0x80u;
         emit(output,context,match->tick,start_gametype_cue(&match->config),humans,center);
     }
-    if (match->phase == HC_MATCH_RUNNING && match->config.time_limit_ticks > match->tick) {
-        const uint32_t remaining = match->config.time_limit_ticks - match->tick;
-        if (remaining == 60u*second && !(state->time_announced & 1u)) {
-            HcMatchVoice cue = HC_VOICE_ONE_MINUTE_TO_WIN;
-            if (team_match && match->team_score[0] != match->team_score[1])
-                cue = match->team_score[0] > match->team_score[1] ?
-                    HC_VOICE_RED_ONE_MINUTE : HC_VOICE_BLUE_ONE_MINUTE;
-            state->time_announced |= 1u;
-            emit(output,context,match->tick,cue,humans,center);
-        } else if (remaining == 30u*second && !(state->time_announced & 2u)) {
-            HcMatchVoice cue = HC_VOICE_THIRTY_SECONDS_TO_WIN;
-            if (team_match && match->team_score[0] != match->team_score[1])
-                cue = match->team_score[0] > match->team_score[1] ?
-                    HC_VOICE_RED_THIRTY_SECONDS : HC_VOICE_BLUE_THIRTY_SECONDS;
-            state->time_announced |= 2u;
-            emit(output,context,match->tick,cue,humans,center);
+    if (match->phase == HC_MATCH_RUNNING && match->config.variant == HC_MODE_ODDBALL &&
+        (state->time_announced & 0x80u) && !(state->time_announced & 1u)) {
+        /* The single-ball variant starts with the ball already available. */
+        state->time_announced |= 1u;
+        emit(output,context,match->tick,HC_VOICE_PLAY_BALL,humans,center);
+    }
+    if (match->phase == HC_MATCH_RUNNING && ctf) {
+        for (unsigned team = 0; team < HC_CTF_TEAMS; ++team) {
+            if (match->flags[team].state != HC_FLAG_CARRIED) state->flag_ticks[team] = 0;
+            else if (++state->flag_ticks[team] > 20u * second) {
+                state->flag_ticks[team] = 0;
+                emit(output,context,match->tick,team ? HC_VOICE_RED_FLAG_TAKEN :
+                     HC_VOICE_BLUE_FLAG_TAKEN,humans,center);
+            }
+        }
+    }
+    /* Timed objectives score in whole seconds. The warnings follow the
+       player's remaining possession time, independent of the match clock. */
+    if (match->phase == HC_MATCH_RUNNING &&
+        (match->config.variant == HC_MODE_KOTH || match->config.variant == HC_MODE_ODDBALL)) {
+        for (unsigned slot = 0; slot < HC_ACTORS; ++slot) {
+            const HcMatchActor *actor = &match->actors[slot];
+            const unsigned score = actor->score;
+            if (actor->kind == HC_EMPTY || state->previous_score[slot] == score) continue;
+            state->previous_score[slot] = (uint16_t)score;
+            if (!score || score >= match->config.score_limit) continue;
+            const unsigned left = match->config.score_limit - score;
+            if (left == 60 || left == 30)
+                emit(output,context,match->tick,left == 60 ? HC_VOICE_ONE_MINUTE_TO_WIN :
+                     HC_VOICE_THIRTY_SECONDS_TO_WIN,humans,center);
+            if (score % 5u == 0)
+                emit(output,context,match->tick,HC_VOICE_COUNTDOWN_TIMER_END,humans,center);
         }
     }
     if (match->phase == HC_MATCH_RUNNING && match->config.variant == HC_MODE_KOTH &&
-        match->config.hill_radius > 0) {
-        const int64_t r2 = (int64_t)match->config.hill_radius * match->config.hill_radius;
+        (match->config.objectives || match->config.hill_radius > 0)) {
         unsigned inside = 0;
-        uint8_t human_inside = 0;
+        uint8_t owner = 0;
         for (unsigned slot = 0; slot < HC_ACTORS; ++slot) {
             const HcMatchActor *actor = &match->actors[slot];
             if (actor->kind == HC_EMPTY || !actor->alive) continue;
-            const int64_t dx = (int64_t)actor->position.x - match->config.hill_position.x;
-            const int64_t dy = (int64_t)actor->position.y - match->config.hill_position.y;
-            if (dx*dx + dy*dy <= r2) {
+            if (hc_match_in_hill(&match->config, actor->position)) {
                 ++inside;
-                if (actor->kind == HC_HUMAN) human_inside = 1;
+                owner = (uint8_t)(slot + 1u);
             }
         }
-        uint8_t next_hill = !inside ? 0u : (inside > 1u ? 3u : (human_inside ? 1u : 2u));
-        if (next_hill && next_hill != state->hill_state) {
-            HcMatchVoice cue = next_hill == 3u ? HC_VOICE_HILL_CONTESTED :
-                (next_hill == 1u ? HC_VOICE_HILL_CONTROLLED : HC_VOICE_HILL_OCCUPIED);
-            emit(output,context,match->tick,cue,humans,center);
+        if (inside > 1u) {
+            if (state->hill_ticks > 10u * second)
+                emit(output,context,match->tick,HC_VOICE_HILL_CONTESTED,humans,center);
+            owner = 0;
         }
-        state->hill_state = next_hill;
+        if (!owner || owner != state->hill_owner) state->hill_ticks = 0;
+        else if (state->hill_ticks <= 10u * second && ++state->hill_ticks == 10u * second)
+            emit(output,context,match->tick,HC_VOICE_HILL_CONTROLLED,humans,center);
+        state->hill_owner = owner;
     }
     for (size_t i = 0; i < events->count; ++i) {
         const HcMatchEvent *event = &events->items[i];
-        if (event->team < HC_CTF_TEAMS) {
+        if (ctf && event->team < HC_CTF_TEAMS) {
             unsigned cue = 0;
             if (event->kind == HC_MATCH_FLAG_TAKEN) cue = HC_VOICE_BLUE_FLAG_TAKEN;
             else if (event->kind == HC_MATCH_FLAG_RETURNED) cue = HC_VOICE_BLUE_FLAG_RETURNED;
             else if (event->kind == HC_MATCH_FLAG_CAPTURED) cue = HC_VOICE_BLUE_FLAG_CAPTURED;
-            else if (event->kind == HC_MATCH_FLAG_DROPPED) {
-                emit(output,context,match->tick,HC_VOICE_FLAG_DROPPED,humans,center);
-            }
             if (cue) {
                 if (!event->team) cue += 3;
                 emit(output,context,match->tick,(HcMatchVoice)cue,humans,center);
@@ -173,8 +188,10 @@ void hc_match_voice_tick(HcMatchVoiceState *state, const HcMatch *match,
         else if (streak == 5) emit(output,context,match->tick,HC_VOICE_KILLING_SPREE,listener,center);
         else if (streak && streak % 5 == 0) emit(output,context,match->tick,HC_VOICE_RUNNING_RIOT,listener,center);
     }
-    if (match->phase == HC_MATCH_FINISHED) emit(output,context,match->tick,HC_VOICE_GAME_OVER,humans,center);
-    else {
+    if (match->phase == HC_MATCH_FINISHED) {
+        state->time_announced |= 0x40u;
+        emit(output,context,match->tick,HC_VOICE_GAME_OVER,humans,center);
+    } else {
         emit(output,context,match->tick,HC_VOICE_RESPAWN_COUNTDOWN,countdown,center);
         emit(output,context,match->tick,HC_VOICE_RESPAWN,respawn,center);
     }

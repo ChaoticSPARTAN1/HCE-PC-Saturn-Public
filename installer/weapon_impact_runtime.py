@@ -317,6 +317,91 @@ def _combine_frames(effect, sequences, chunk, layout):
 
 
 
+def _flame_frames(effect, sequences, layout, chunk):
+    """One bounded additive sprite represents each simultaneous contact burst."""
+    if len(effect["events"]) != 1 or len(effect["events"][0]["particles"]) != 1:
+        raise SourceError("UNSUPPORTED_EDITION", "Flame contact emitters differ")
+    particle = effect["events"][0]["particles"][0]
+    if (particle["blend"] != 3 or particle["secondary_bitmap"] is not None or
+            particle["animation_rate"] != [15, 15] or particle["lifespan"] != [1, 1] or
+            len(particle["sequences"]) != 1):
+        raise SourceError("UNSUPPORTED_EDITION", "Flame contact playback differs")
+    seq = sequences[particle["sequences"][0]]
+    if (seq["tag"] != r"effects\particles\flash\bitmaps\burning flame" or
+            seq["datum"] != particle["bitmap_datum"] or len(seq["frames"]) != 9):
+        raise SourceError("INTEGRITY", "Flame contact bitmap binding differs")
+    emit = bytes.fromhex(particle["emitter"]["raw"])
+    raw = bytes.fromhex(particle["raw"])
+    size = _field(layout["Particle"], raw, "sprite size", "f")
+    count = _field(layout["EffectParticle"], emit, "count", "2h")
+    if not (1 <= count[0] <= count[1] <= 64):
+        raise SourceError("INTEGRITY", "Invalid flame contact count")
+    fade = tuple(round(_field(layout["Particle"], raw, name, "f")*65536)
+                 for name in ("fade end size", "fade start size"))
+    radius = _field(layout["EffectParticle"], emit, "radius", "2f")
+    colors = [_field(layout["EffectParticle"], emit, key, "4f")
+              for key in ("tint lower bound", "tint upper bound")]
+    tint = tuple((a+b)/2 for a, b in zip(*colors))
+    if (not (0 < size <= 1 and 0 < radius[0] <= radius[1] <= 1 and
+             0 <= fade[0] < fade[1] and all(0 <= v <= 1 for v in tint)) or
+            _field(layout["Particle"], raw, "fade out time", "f") != 1):
+        raise SourceError("INTEGRITY", "Invalid flame contact scale, fade or tint")
+    frames = []
+    for row in seq["frames"]:
+        u0, _, u1, _ = row["uv"]
+        width = row["rect"][2]-row["rect"][0]
+        if not 0 <= u0 < u1 <= 1:
+            raise SourceError("INTEGRITY", "Invalid flame contact atlas")
+        sample = _sprite(row, chunk, size*2*width/(u1-u0), tint[0], fade)
+        if not sample or sample.width < 8 or sample.height < 6:
+            raise SourceError("INTEGRITY", "Invalid flame contact frame")
+        # Collapse the minimum emitter count into one additive image before
+        # filtering, so repeated shots cost at most one blit per actor.
+        pixels = bytearray(sample.rgba)
+        for j in range(0, len(pixels), 4):
+            for c in range(3):
+                pixels[j+c] = min(255, round(pixels[j+c]*tint[c+1]*count[0]))
+        rgba = _box_downsample_rgba(pixels, sample.width, sample.height, 8, 6)
+        frames.append(Frame(bytes(rgba), 8, 6, sample.extent, fade))
+    # Two simulation ticks per source frame, one second of authored life.
+    return (frames + frames[:6]), tuple(round(value*65536) for value in radius)
+
+
+def _flame_routes(source, pages, chunk, layout, programs, sprites, routes):
+    imports = [ref for ref in source["imported_weapons"] if ref["weapon"] == 9]
+    if imports:
+        origin = [page for page in pages if page["edition"] == "pc" and
+                  page["map"] == imports[0]["map"] and page["source_sha256"] == imports[0]["source_sha256"]]
+        if len(imports) != 1 or len(origin) != 1:
+            raise SourceError("INTEGRITY", "Flame contact import differs")
+        source = json.loads(chunk(origin[0]["chunk"]))
+    rows = [row for row in source["weapons"] if row["weapon"] == 9]
+    if len(rows) != 1:
+        raise SourceError("MISSING_SOURCE", "Flamethrower surface responses missing")
+    program_id = 0
+    for route in rows[0]["triggers"][0]["impacts"]:
+        key = route["effects"]["default effect"]
+        if not key:
+            continue
+        effect = source["surface_effects"][key]
+        if effect["source"]["path"] != r"weapons\flamethrower\effects\flame char":
+            continue
+        if not program_id:
+            frames, radius = _flame_frames(effect, source["sequences"], layout, chunk)
+            ids = []
+            for frame in frames:
+                if frame not in sprites:
+                    sprites.append(frame)
+                ids.append(sprites.index(frame))
+            program = tuple(ids), radius
+            if program not in programs:
+                programs.append(program)
+            program_id = 1 + programs.index(program)
+        routes[9, route["material"]] = program_id
+    if not program_id:
+        raise SourceError("MISSING_SOURCE", "Flame contact effect missing")
+
+
 def impact_header(path, expected_sha, selected_maps, definitions):
     if path.stat().st_size > MAX_WEAPON_EFFECT_PACK:
         raise SourceError("CAPACITY", "Weapon impact source pack exceeds its bound")
@@ -414,6 +499,7 @@ def impact_header(path, expected_sha, selected_maps, definitions):
                         if spec not in decal_specs:
                             decal_specs.append(spec)
                         droutes[wid, route["material"]] = 1 + decal_specs.index(spec)
+        _flame_routes(source, doc["maps"], chunk, layout, programs, sprites, routes)
         bindings[selected["index"]] = routes
 
     if not programs or len(sprites) > 128 or len(programs) > 254 or sum(len(frame.rgba) for frame in sprites) > 64 << 10:

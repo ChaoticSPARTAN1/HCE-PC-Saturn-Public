@@ -61,6 +61,9 @@ typedef struct {
 #ifdef HC_SATURN_ACTOR_DEATH_POSE
     uint16_t dead_address[HC_ACTORS], dead_width, dead_height;
 #endif
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+    struct HcSaturnCtfFlagLayer *objectives;
+#endif
     int first_sprite, end_sprite;
     uint8_t humans, count, camo_blend, shield_hit_mask;
     uint8_t pose_count, angle_count, is_clut4, is_shared_clut4, visual_fx_set;

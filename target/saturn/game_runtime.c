@@ -133,7 +133,12 @@ HcStatus hc_saturn_game_load(HcSaturnGame *game, const HcSaturnRuntimeMap *map,
     default:
         break;
     }
-    if (config.mode == HC_GAME_CTF && (!config.ctf_bases || !config.source_spawns.count))
+    if (config.variant == HC_MODE_KOTH || config.variant == HC_MODE_ODDBALL) {
+        if (!config.source_spawns.count) return hc_saturn_game_load_failed(game, generation, HC_MISSING_SOURCE);
+        config.objectives = &map->objectives;
+        config.hill_position = map->objectives.center;
+    }
+    if (config.variant == HC_MODE_CTF && (!config.ctf_bases || !config.source_spawns.count))
         return hc_saturn_game_load_failed(game,generation,HC_MISSING_SOURCE);
     status = hc_tick_clock_init(&clock, config.rules->tick_hz, 1, now);
     /* Start gameplay time at the first observed input after loading. */

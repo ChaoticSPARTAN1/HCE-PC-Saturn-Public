@@ -25,6 +25,7 @@
 #include "plasma_meter_layer.h"
 #include "actor_layer.h"
 #include "tracer_layer.h"
+#include "weapon_impact_layer.h"
 
 /* ---- Shared mock definitions linked with the 5 real Saturn layer .c files ---- */
 uint16_t mock_vdp1_fb[256 * 512];
@@ -817,8 +818,38 @@ static void test_v4_camo_and_overshield_vram_cluts(void)
     printf("PASS: v4 VRAM CLUTs (luminous glass Camo + bright gold-white Overshield on Black armor)\n");
 }
 
+static void test_first_flame_contact(void)
+{
+    const HcCollisionPoint close = {0, 8192, 0};
+    const HcMatchEvents empty = {0};
+    hc_saturn_weapon_impacts_reset();
+    hc_saturn_weapon_flame_contact(0u, 1u, close, 0u);
+    hc_saturn_weapon_flame_contact(0u, 1u, close, 0u);
+    hc_saturn_weapon_impacts_record(0u, 1u, &empty);
+    for (unsigned view = 0; view < 2; ++view) {
+        setup_window(view, true);
+        reset_scene();
+        assert(hc_saturn_weapon_impacts_stage(view, 1u) == HC_OK);
+        assert(recorded_paint_count == 1u);
+        assert(recorded_paints[0](recorded_paint_ctx[0], &__jo_vdp1_windows[view]) == HC_OK);
+        const int y = __jo_vdp1_windows[view].center_y;
+        assert(mock_vdp1_fb[y * 512 + 160] != 0u);
+        assert(mock_vdp1_fb[(y + 20) * 512 + 160] == 0u);
+        reset_scene();
+        assert(hc_saturn_weapon_impacts_stage(view, 31u) == HC_OK);
+        assert(recorded_paint_count == 0u);
+    }
+    hc_saturn_weapon_impacts_reset();
+    setup_window(0u, false);
+    hc_saturn_weapon_flame_contact(0u, 1u, close, 3u);
+    hc_saturn_weapon_impacts_record(0u, 1u, &empty);
+    assert(hc_saturn_weapon_impacts_stage(0u, 1u) == HC_OK);
+    assert(recorded_paint_count == 0u);
+}
+
 int main(void)
 {
+    test_first_flame_contact();
     test_weapfx_1p_flashes_and_plasma_fx();
     test_rocket_owned_smoke_and_flamethrower_fix();
     test_3p_event_flashes_camo_and_overshield();

@@ -50,7 +50,7 @@ Run these steps from the checkout on Windows x64. The installer uses Python with
 
 Use a **4 MB expansion** for this configuration. Choose **Live + adaptive (4 MB)**. Confirm **Use source mipmaps** is selected and enable **Blend source terrain detail**, **Prioritize playable areas** and **Filter lighting + color**. Install Blender before preparation for close-up vehicle meshes.
 
-Run **Check game files** and **Prepare game assets** again after upgrading, even if you have older prepared files. Earlier effect banks lack the Needler detonation. Then select **Build playtest**. Keep the resulting three disc files together and private. For a stock console choose **Standard** and prepare a separate set of assets. Frame rates vary, especially during vehicle combat and split screen.
+Run **Check game files** and **Prepare game assets** again after upgrading, even if you have older prepared files. Earlier banks lack the scoring cues and carried flag and skull sprites for solo and split screen. Then select **Build playtest**. Keep the resulting three disc files together and private. For a stock console choose **Standard** and prepare a separate set of assets. Frame rates vary, especially during vehicle combat and split screen.
 
 ## Run the installer
 

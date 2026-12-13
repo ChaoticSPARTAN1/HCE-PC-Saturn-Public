@@ -8,10 +8,70 @@ from installer.multiplayer_audio import (
     DEATH_RESIDENT_SOURCES,
     MANDATORY_RESIDENT_COUNT,
     RESIDENT_CUES,
+    STREAM_CUES,
     SECTOR,
     _resident_pack,
 )
 from installer.source_catalog import MAPS
+
+
+class AnnouncerTests(unittest.TestCase):
+    def test_stream_table_and_obsolete_calls(self):
+        from pathlib import Path
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("No host C compiler available")
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "target/saturn/match_voice_audio.c").read_text()
+        header = (root / "target/saturn/match_voice_audio.h").read_text()
+        self.assertIn(f"HC_MATCH_ANNOUNCER_COUNT = {len(STREAM_CUES)},", header)
+        code = """
+#include <assert.h>
+#include "hc/match_voice.h"
+enum { HC_MATCH_ANNOUNCER_QUEUE = 8 };
+typedef struct {
+    struct { uint8_t cue; } announcer[HC_MATCH_ANNOUNCER_COUNT];
+    uint8_t stream_count, stream_active, stream_preempt, stream_priority, busy;
+    uint8_t stream_queue[8], stream_queue_prio[8];
+} HcSaturnMatchVoice;
+"""
+        code += source[source.index("static const uint8_t valid_stream_cues"):source.index("static HcSaturnMatchVoice *clock_owner")]
+        code += source[source.index("static void enqueue_stream_cue("):source.index("void hc_saturn_match_voice_emit(")]
+        code += "static const unsigned expected[] = {" + ",".join(map(str, STREAM_CUES)) + "};"
+        code += """
+int main(void) {
+    for (unsigned i = 0; i < HC_MATCH_ANNOUNCER_COUNT; ++i)
+        assert(expected[i] == valid_stream_cues[i]);
+    HcSaturnMatchVoice a = {.announcer = {
+        {HC_VOICE_HILL_CONTROLLED}, {HC_VOICE_HILL_CONTESTED},
+        {HC_VOICE_BLUE_FLAG_TAKEN}, {HC_VOICE_RED_FLAG_RETURNED},
+        {HC_VOICE_RED_FLAG_CAPTURED}, {HC_VOICE_GAME_OVER}
+    }};
+    enqueue_stream_cue(&a, 0, HC_VOICE_PRIO_AMBIENT);
+    enqueue_stream_cue(&a, 1, HC_VOICE_PRIO_AMBIENT);
+    assert(a.stream_count == 1 && a.stream_queue[0] == 1);
+    enqueue_stream_cue(&a, 2, HC_VOICE_PRIO_OBJECTIVE);
+    enqueue_stream_cue(&a, 3, HC_VOICE_PRIO_STATUS);
+    assert(a.stream_count == 2 && a.stream_queue[0] == 3 && a.stream_queue[1] == 1);
+    enqueue_stream_cue(&a, 4, HC_VOICE_PRIO_CRITICAL);
+    enqueue_stream_cue(&a, 5, HC_VOICE_PRIO_CRITICAL);
+    enqueue_stream_cue(&a, 2, HC_VOICE_PRIO_OBJECTIVE);
+    assert(a.stream_count == 2 && a.stream_queue[0] == 4 && a.stream_queue[1] == 5);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            src, exe = Path(temp) / "queue.c", Path(temp) / "queue.exe"
+            src.write_text(code, encoding="utf-8")
+            subprocess.run([cc, "-std=c11", "-I", str(root / "include"),
+                            f"-DHC_MATCH_ANNOUNCER_COUNT={len(STREAM_CUES)}",
+                            str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 class ChargeLayoutTests(unittest.TestCase):

@@ -1,12 +1,70 @@
+import json
+import struct
 import unittest
 from types import SimpleNamespace
 
 from installer.cache_reader import SourceError
 from installer.gameplay_effects import _Effects, _overheat_clock_header, _verify_weapon_imports
 from installer.gameplay_plasma_vent import _xbox_tint
+from installer.weapon_impact_runtime import _flame_routes
 
 
 class WeaponEffectsTests(unittest.TestCase):
+    def test_flame_contact_import_timing_and_surface_filter(self):
+        field = lambda offset, count: (offset, SimpleNamespace(size=4, count=count))
+        layout = {
+            "Particle": {"sprite size": field(0, 1), "fade end size": field(4, 1),
+                         "fade start size": field(8, 1), "fade out time": field(12, 1)},
+            "EffectParticle": {"count": (40, SimpleNamespace(size=2, count=2)),
+                               "radius": field(0, 2), "tint lower bound": field(8, 4),
+                               "tint upper bound": field(24, 4)},
+        }
+        particle = {
+            "blend": 3, "animation_rate": [15, 15], "lifespan": [1, 1],
+            "secondary_bitmap": None, "sequences": ["fire"], "bitmap_datum": 1,
+            "raw": struct.pack("<4f", .01, 4, 5, 1).hex(),
+            "emitter": {"raw": struct.pack("<10f2h", .125, .25, 1, .5, .25, 0, 1, .5, .25, 0, 2, 3).hex()},
+        }
+        frames = [{"rect": [0, 0, 8, 6], "uv": [0, 0, 1, 1], "registration": [.5, .5],
+                   "chunk": str(i)} for i in range(9)]
+        origin = {
+            "weapons": [{"weapon": 9, "triggers": [{"impacts": [
+                {"material": i, "effects": {"default effect": key}}
+                for i, key in enumerate(("char", "steam", None, "char"))]}]}],
+            "surface_effects": {
+                "char": {"source": {"path": r"weapons\flamethrower\effects\flame char"},
+                         "events": [{"particles": [particle]}]},
+                "steam": {"source": {"path": "other"}},
+            },
+            "sequences": {"fire": {"tag": r"effects\particles\flash\bitmaps\burning flame",
+                                   "datum": 1, "frames": frames}},
+        }
+        page = {"map": "test", "edition": "pc", "source_sha256": "bound", "chunk": "page"}
+        importer = {"imported_weapons": [{"weapon": 9, "map": "test", "source_sha256": "bound"}]}
+        programs, sprites, routes = [], [], {}
+
+        def read(name):
+            if name == "page":
+                return json.dumps(origin).encode()
+            return bytes([100+int(name)*2, 100, 100, 255])*48
+
+        def cook():
+            _flame_routes(importer, [page], read, layout, programs, sprites, routes)
+
+        cook()
+        cook()
+        self.assertEqual(routes, {(9, 0): 1, (9, 3): 1})
+        self.assertEqual(programs, [(tuple(i % 9 for i in range(15)), (8192, 16384))])
+        self.assertEqual(len(sprites), 9)
+        self.assertEqual(sprites[0].rgba[:4], bytes([100, 50, 0, 255]))
+        particle["animation_rate"] = [30, 30]
+        with self.assertRaises(SourceError):
+            cook()
+        particle["animation_rate"] = [15, 15]
+        page["source_sha256"] = "stale"
+        with self.assertRaises(SourceError):
+            cook()
+
     def test_xbox_vent_tint_combiner_endpoints_and_mixture(self):
         self.assertEqual(_xbox_tint(.5, 0), .0625)
         self.assertEqual(_xbox_tint(.5, 1), .5)

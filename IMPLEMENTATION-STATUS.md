@@ -1,5 +1,20 @@
 # Implementation status
 
+## Objective and hardware test update
+
+Prepare game assets again after upgrading. Both editions now supply flag and Oddball artwork. The converter builds ground, carried and first-person sprites for the flag and skull. It projects first-person views separately for solo and split screen. These are static sprites. Use the weapon switch action to drop the objective. Move clear of it before trying to pick it up again. The hill uses the primary marker group. This build targets a single ball and a fixed hill. Check scoring, bot navigation and map-specific placement on hardware.
+
+Dropped weapons fall vertically from the firing position and settle on contact. Landed weapons can be collected, swapped or used to replenish ammunition. The split-screen third-person camera preserves the solo vertical field of view. The wider scene can reduce frame rate. On-foot and first-person passenger views retain their previous framing.
+
+The live HUD shows each player's score and the high score, or both team totals. Open the scoreboard for the match clock, target, individual scores and deaths. Oddball and King of the Hill count seconds. The flag view shows the original pole and hands with the cloth above the camera. Other players see the flag or skull attached to the carrier's hand. The normal weapon switch drops a carried item. The scoring tone comes from the original multiplayer audio.
+
+Bot routes remain experimental. In four-minute tests with one idle player and three bots, bots scored in six CTF maps, ten Oddball maps and eleven hill maps. A successful launch does not guarantee a bot can reach a particular objective. Oddball begins immediately. Loose objectives use contact with the level to settle.
+
+Prepare assets again before building. Static held sprites use the original idle pose. Cloth motion and first-person objective attack animation are still missing. Close wall flame contacts use the original burning effect with one active burst per actor. At steep upward driving angles the camera compensates for tire clipping. Expect some vertical motion on uneven ground.
+
+Older trial notes below describe earlier snapshots. Use the current installer guide for setup.
+
+
 ## Needler supercombine and sky boundary trial
 
 Run **Check game files** on your own Xbox and PC backups and **prepare game data again** before building the combined 19-map disc. This supersedes older guidance about reusing data. Previous effect banks lack the detonation references and will omit the new blast layers. The same preparation step supports all graphics profiles.

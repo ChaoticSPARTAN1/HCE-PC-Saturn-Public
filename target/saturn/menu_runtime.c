@@ -397,7 +397,10 @@ static const char *row_value(const HcMenuState *menu, unsigned row, char buffer[
     case HC_QUICK_BATTLE:
         switch (row) {
         case 0: return o->map < HC_MAPS ? hc_maps[o->map].name : NULL;
-        case 1: return o->mode == HC_GAME_CTF ? "CAPTURE THE FLAG" : "SLAYER";
+        case 1:
+            if (o->mode == HC_GAME_CTF) return "CAPTURE THE FLAG";
+            if (menu->game_variant == HC_MENU_GAME_KOTH) return "KING OF THE HILL";
+            return hc_menu_game_label((HcMenuGameVariant)menu->game_variant);
         case 2: return number(o->roster.bots, buffer);
         case 3: return o->difficulty < 4 ? difficulty[o->difficulty] : NULL;
         case 4: return number(o->score_limit, buffer);
@@ -562,6 +565,9 @@ static HcStatus draw_menu_frame(const HcSaturnMenuAssets *assets, const HcMenuSt
             const char *label = hc_menu_row_label(menu->screen, row);
             if (menu->screen == HC_QUICK_BATTLE && row == 4 && menu->options.mode == HC_GAME_CTF)
                 label = "CAPTURES";
+            else if (menu->screen == HC_QUICK_BATTLE && row == 4 &&
+                     (menu->game_variant == HC_MENU_GAME_KOTH || menu->game_variant == HC_MENU_GAME_ODDBALL))
+                label = "SECONDS TO WIN";
             const char *value;
             char buffer[16];
             int y = MENU_ROW_Y + (int)row * MENU_ROW_STEP;
@@ -696,7 +702,9 @@ static HcStatus draw_results(const HcSaturnMenuAssets *assets, const HcSession *
             }
         }
     }
-    const bool teams = match->config.mode == HC_GAME_CTF;
+    const bool ctf = match->config.variant == HC_MODE_CTF || match->config.mode == HC_GAME_CTF;
+    const bool teams = ctf || match->config.variant == HC_MODE_TEAM_SLAYER;
+    const bool timed = match->config.variant == HC_MODE_ODDBALL || match->config.variant == HC_MODE_KOTH;
     if (teams) {
         if (match->winning_team > 1 && match->winning_team != HC_MATCH_NO_SLOT) return HC_INTEGRITY;
         result = match->winning_team == HC_MATCH_NO_SLOT ? "DRAW" :
@@ -707,6 +715,10 @@ static HcStatus draw_results(const HcSaturnMenuAssets *assets, const HcSession *
     else result = ports[match->winner] == 0 ? "PLAYER 1 WINS" : "PLAYER 2 WINS";
     fill(surface,0,0,HC_SATURN_MENU_WIDTH,HC_SATURN_MENU_HEIGHT,black);
     centered(assets,surface,22,"CARNAGE REPORT",gold);
+    const char *mode = ctf ? "CAPTURE THE FLAG" : teams ? "TEAM SLAYER" :
+                       match->config.variant == HC_MODE_ODDBALL ? "ODDBALL" :
+                       match->config.variant == HC_MODE_KOTH ? "KING OF THE HILL" : "SLAYER";
+    centered(assets,surface,36,mode,blue);
     centered(assets,surface,50,result,white);
     if (teams) {
         char red[6], blue_score[6];
@@ -716,7 +728,7 @@ static HcStatus draw_results(const HcSaturnMenuAssets *assets, const HcSession *
         draw_text(assets,surface,254,65,number(match->team_score[1],blue_score),white);
     }
     draw_text(assets,surface,50,80,"PLAYER",blue);
-    draw_text(assets,surface,166,80,"KILLS",blue);
+    draw_text(assets,surface,166,80,ctf ? "CAPS" : timed ? "SECS" : "KILLS",blue);
     draw_text(assets,surface,230,80,"DEATHS",blue);
     for (row = 0; row < count; ++row) {
         const HcMatchActor *actor = &match->actors[order[row]];

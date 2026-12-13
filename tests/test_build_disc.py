@@ -74,7 +74,9 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
         add_manifest("match-audio/MANIFEST.json", {"schema": "saturn-gameplay-sfx-v7", "file": "MATCHSFX.HCA", "sha256": sfx_sha})
 
         _, vox_sha = self._write_file(assets, "multiplayer-audio/MATCHVOX.HCV", b"matchvox-bytes")
-        _, ann_sha = self._write_file(assets, "multiplayer-audio/MATCHANN.HVA", b"matchann-bytes")
+        import struct
+        header = struct.pack(">4sIII", b"HCVA", 1, 19, 38)
+        _, ann_sha = self._write_file(assets, "multiplayer-audio/MATCHANN.HVA", header)
         add_manifest("multiplayer-audio/MANIFEST.json", {
             "schema": "saturn-multiplayer-event-audio-v1",
             "resident": {"file": "MATCHVOX.HCV", "sha256": vox_sha},
@@ -361,6 +363,30 @@ class BuildCombinedPlaytestTests(unittest.TestCase):
             self._run_build(assets4, expected4, menu4, "bad-package-disc", package_mismatch=True)
         self.assertEqual(err.exception.code, "INTEGRITY")
         self.assertFalse((self.base / "bad-package-disc").exists())
+
+class ObjectiveBankTests(unittest.TestCase):
+    def test_two_editions_reject_corrupt_or_crossed_objectives(self):
+        from tools.build_saturn_render_scene import validate_objective_bank
+        import struct
+        import zlib
+        bank = bytearray(25 * 2048)
+        struct.pack_into(">4sIII", bank, 0, b"HCFL", 3, 24, len(bank))
+        for edition in range(2):
+            struct.pack_into(">I", bank, 1824 + 4 * edition, zlib.crc32(bytes(400)))
+        for index in range(24):
+            geometry = (48, 80, 260, 32) if index % 12 >= 6 else (65536, 65536, 32768, 65536)
+            start = (index + 1) * 2048
+            struct.pack_into(">4H4i3I", bank, 16 + index * 36, *divmod(index, 12),
+                             8, 8, *geometry, start, 128,
+                             zlib.crc32(bank[start:start + 128]))
+        validate_objective_bank(bank)
+        for offset in (7, 11, 16, 16 + 2 * 36 + 3, 16 + 5 * 36 + 27, 1024, 1828, 16 + 9 * 36 + 23, 24 * 2048):
+            changed = bank.copy()
+            changed[offset] ^= 1
+            with self.assertRaises(SourceError):
+                validate_objective_bank(changed)
+        with self.assertRaises(SourceError):
+            validate_objective_bank(bank[:-1])
 
 
 if __name__ == "__main__":

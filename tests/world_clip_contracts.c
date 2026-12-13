@@ -214,6 +214,19 @@ static void check_near_coordinates(void)
 
 int main(void)
 {
+    /* A missed short pulse gets one shared sample, then follows source
+       time. A moving attachment and an old event must never reappear. */
+    assert(hc_light_gain(0, 0, false, 7) == 256);
+    assert(hc_light_gain(1, 0, false, 7) == 0);
+    assert(hc_light_gain(6, 0, true, 7) == 256);
+    assert(hc_light_gain(7, 0, true, 7) == 0);
+    assert(hc_light_gain(6, 3, true, 7) == 256);
+    assert(hc_light_gain(6, 3, false, 7) == 0);
+    assert(hc_light_gain(2, 5, false, 7) == 153);
+    assert(hc_light_gain(5, 5, false, 7) == 0);
+    assert(hc_light_gain(7, 5, true, 7) == 0);
+    assert(hc_light_gain(15, 30, true, 7) == 128);
+    assert(hc_light_gain(UINT32_MAX, 45, false, 7) == 0);
 #ifdef HC_NEAR32
     check_near_coordinates();
     check_projection();

@@ -27,11 +27,12 @@ static const uint8_t valid_stream_cues[HC_MATCH_ANNOUNCER_COUNT] = {
     HC_VOICE_RUNNING_RIOT, HC_VOICE_KILLING_SPREE,
     HC_VOICE_ODDBALL, HC_VOICE_RACE, HC_VOICE_SLAYER, HC_VOICE_CAPTURE_THE_FLAG,
     HC_VOICE_WARTHOG, HC_VOICE_GHOST, HC_VOICE_SCORPION,
-    HC_VOICE_FLAG_DROPPED,
+    HC_VOICE_FLAG_FAILURE,
     HC_VOICE_TEAM_KOTH, HC_VOICE_TEAM_ODDBALL, HC_VOICE_TEAM_RACE,
     HC_VOICE_TEAM_SLAYER, HC_VOICE_KING_OF_THE_HILL,
     HC_VOICE_BLUE_TEAM_CTF, HC_VOICE_RED_TEAM_CTF,
-    HC_VOICE_HILL_CONTESTED, HC_VOICE_HILL_CONTROLLED, HC_VOICE_HILL_OCCUPIED
+    HC_VOICE_HILL_CONTESTED, HC_VOICE_HILL_CONTROLLED, HC_VOICE_HILL_OCCUPIED,
+    HC_VOICE_COUNTDOWN_TIMER_END
 };
 static HcSaturnMatchVoice *clock_owner;
 static HcSaturnDiscFile stream_file;
@@ -130,7 +131,7 @@ static HcStatus load_stream_index(HcSaturnMatchVoice *audio, unsigned map, HcBuf
     if (status == HC_OK) {
         count = read_be32(p+12);
         if (memcmp(p,"HCVA",4) || read_be32(p+4) != 1 || read_be32(p+8) != HC_MAPS ||
-            !count || count > HC_MATCH_ANNOUNCER_COUNT || count * 20u > HC_DISC_SECTOR_BYTES)
+            count != HC_MATCH_ANNOUNCER_COUNT || count * 20u > HC_DISC_SECTOR_BYTES)
             status = HC_INTEGRITY;
     }
     if (status == HC_OK) status = hc_saturn_disc_read(&file,(map+1)*HC_DISC_SECTOR_BYTES,HC_DISC_SECTOR_BYTES,&work);
@@ -408,9 +409,30 @@ HcStatus hc_saturn_match_voice_open_stream(HcSaturnMatchVoice *audio, unsigned m
 
 static void enqueue_stream_cue(HcSaturnMatchVoice *audio, uint8_t index, uint8_t prio)
 {
+    const unsigned cue = audio->announcer[index].cue;
+    /* A winning capture precedes Game Over. Discard older queued status
+       changes so a delayed possession or hill call cannot follow the result. */
     for (unsigned i = 0; i < audio->stream_count; ++i) {
-        if (audio->stream_queue[i] == index) return;
+        if (audio->stream_queue[i] == index ||
+            audio->announcer[audio->stream_queue[i]].cue == HC_VOICE_GAME_OVER) return;
     }
+    unsigned retained = 0;
+    for (unsigned i = 0; i < audio->stream_count; ++i) {
+        const unsigned pending = audio->announcer[audio->stream_queue[i]].cue;
+        if (cue == HC_VOICE_GAME_OVER && audio->stream_queue_prio[i] < HC_VOICE_PRIO_CRITICAL)
+            continue;
+        if ((cue == HC_VOICE_HILL_CONTESTED || cue == HC_VOICE_HILL_CONTROLLED) &&
+            (pending == HC_VOICE_HILL_CONTESTED || pending == HC_VOICE_HILL_CONTROLLED))
+            continue;
+        if ((pending == HC_VOICE_BLUE_FLAG_TAKEN &&
+             (cue == HC_VOICE_BLUE_FLAG_CAPTURED || cue == HC_VOICE_RED_FLAG_RETURNED)) ||
+            (pending == HC_VOICE_RED_FLAG_TAKEN &&
+             (cue == HC_VOICE_RED_FLAG_CAPTURED || cue == HC_VOICE_BLUE_FLAG_RETURNED)))
+            continue;
+        audio->stream_queue[retained] = audio->stream_queue[i];
+        audio->stream_queue_prio[retained++] = audio->stream_queue_prio[i];
+    }
+    audio->stream_count = (uint8_t)retained;
     if (audio->stream_active && prio >= HC_VOICE_PRIO_OBJECTIVE && prio > audio->stream_priority)
         audio->stream_preempt = 1;
     unsigned insert = audio->stream_count;

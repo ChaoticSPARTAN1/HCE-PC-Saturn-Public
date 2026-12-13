@@ -27,7 +27,7 @@ typedef struct {
     SourceLight lamps[20];
     uint16_t lookup[];
 } ReliefBank;
-typedef struct { int32_t p[3]; uint32_t start; SourceLight lamp; uint8_t slot, actor, pending; } Pulse;
+typedef struct { int32_t p[3]; uint32_t start; SourceLight lamp; uint8_t slot, actor, pending; uint16_t gain, flash; } Pulse;
 _Static_assert(sizeof(ReliefPatch)==84 && sizeof(ReliefBank)==136, "Relief wire format");
 #ifdef HC_NEAR32
 typedef struct { ReliefPatch record; uint32_t clut_and_pixels[136]; } NearTile;
@@ -68,7 +68,7 @@ _Static_assert(sizeof(SourceLight)==6, "Source light record");
 static const ReliefPatch *records;
 static Pulse pulses[4];
 static int eye[3];
-static uint32_t now, scratch;
+static uint32_t scratch;
 static unsigned phase, used, evaluated, pulse_count;
 static uint16_t last_id, last_palette;
 static unsigned record_count;
@@ -222,29 +222,29 @@ static inline bool muzzle_slot(unsigned slot)
     return slot<8u || slot==HOG_FLASH || slot==TANK_FLASH || slot==ROCKET_HOG_FLASH;
 }
 
-/* A zero-duration muzzle attachment can cross a simulation tick boundary
-   before its sprite is drawn. Hold it for the first shared presentation
-   within the same limit as the sprite. Moving bolts are never latched. */
+/* Keep short stationary events for one shared presentation. Travelling
+   bolts refresh every simulation tick and never leave a trail of lights. */
 static bool expired(const Pulse *q, uint32_t tick)
 {
     unsigned age=tick-q->start;
     if (!q->lamp.radius) return true;
-    if (q->pending) return age>=HC_MUZZLE_LATCH_TICKS;
+    if (q->pending && age<HC_MUZZLE_LATCH_TICKS) return false;
     return q->lamp.duration ? age>=q->lamp.duration : age!=0;
 }
 
-static void record_pulse(unsigned slot, HcCollisionPoint pos, uint32_t tick, uint8_t actor)
+static void record_pulse(unsigned slot, HcCollisionPoint pos, uint32_t tick, uint8_t actor, bool terminal)
 {
     if (!bank || slot>=BASE_LIGHTS+EXTRA_LIGHTS || (slot>=BASE_LIGHTS && !attachments)) return;
     SourceLight lamp=slot<BASE_LIGHTS ? bank->lamps[slot] : attachments[slot-BASE_LIGHTS];
     if (!lamp.radius) return;
-    bool latch=muzzle_slot(slot) && !lamp.duration;
+    bool muzzle=muzzle_slot(slot);
+    bool latch=muzzle || terminal || slot==FRAG;
     unsigned at=4, smallest=0;
     for (unsigned j=0;j<4;j++) {
         const Pulse *q=&pulses[j];
         if (expired(q,tick)) {
             if (at==4) at=j;
-        } else if (latch && q->actor==actor && muzzle_slot(q->slot)) {
+        } else if (muzzle && q->actor==actor && muzzle_slot(q->slot)) {
             at=j;
             break;
         }
@@ -254,37 +254,42 @@ static void record_pulse(unsigned slot, HcCollisionPoint pos, uint32_t tick, uin
         if (lamp.radius<pulses[smallest].lamp.radius) return;
         at=smallest;
     }
-    pulses[at]=(Pulse){{pos.x>>9,pos.y>>9,pos.z>>9},tick,lamp,(uint8_t)slot,actor,latch};
-    hc_relief_stats[muzzle_slot(slot)?4:((slot>=FRAG && slot<=SUPERCOMBINE) ||
-                    slot==SHELL || slot==ROCKET || slot==QUICKFLASH)?5:6]++;
+    pulses[at]=(Pulse){{pos.x>>9,pos.y>>9,pos.z>>9},tick,lamp,(uint8_t)slot,actor,latch,0,0};
+    /* Both frag attachments start on the same tick at the same point.
+       Keep them together so a full queue cannot discard just the flash. */
+    if (slot==FRAG && bank->lamps[QUICKFLASH].radius) {
+        hc_relief_seen|=1u<<QUICKFLASH;
+        ++hc_relief_stats[5];
+    }
+    hc_relief_stats[muzzle?4:((slot>=FRAG && slot<=SUPERCOMBINE) ||
+                    slot==SHELL || slot==ROCKET)?5:6]++;
     hc_relief_seen |= 1u<<slot;
 }
 
 static void pulse(unsigned slot, HcCollisionPoint pos, uint32_t tick)
 {
-    record_pulse(slot,pos,tick,HC_MATCH_NO_SLOT);
+    record_pulse(slot,pos,tick,HC_MATCH_NO_SLOT,false);
 }
 
 void hc_relief_projectile(const HcMatchProjectile *p, HcCollisionPoint pos, uint32_t tick, bool terminal)
 {
     if (!bank) return;
+    unsigned slot;
     if (p->vehicle_weapon) {
         switch (p->vehicle_weapon) {
-            case HC_VEH_WEP_GHOST_PLASMA: pulse(GHOST_BOLT,pos,tick); break;
-            case HC_VEH_WEP_BANSHEE_PLASMA: pulse(BANSHEE_BOLT,pos,tick); break;
-            case HC_VEH_WEP_BANSHEE_FUEL_ROD: pulse(BANSHEE_EXHAUST,pos,tick); break;
-            case HC_VEH_WEP_SHADE_TURRET: pulse(SHADE_BOLT,pos,tick); break;
-            default: break;
+            case HC_VEH_WEP_GHOST_PLASMA: slot=GHOST_BOLT; break;
+            case HC_VEH_WEP_BANSHEE_PLASMA: slot=BANSHEE_BOLT; break;
+            case HC_VEH_WEP_BANSHEE_FUEL_ROD: slot=BANSHEE_EXHAUST; break;
+            case HC_VEH_WEP_SHADE_TURRET: slot=SHADE_BOLT; break;
+            default: return;
         }
-        return;
-    }
-    /* A bolt carries its attached light through its final contact. The
-       flame's light belongs to its detonation, not the trigger or muzzle. */
-    if (p->weapon==HC_PLASMA_PISTOL)
-        pulse(p->bolt==HC_BOLT_PLASMA_CHARGED ? CHARGED_BOLT : TAP_BOLT,pos,tick);
-    else if (p->weapon==HC_PLASMA_RIFLE) pulse(RIFLE_BOLT,pos,tick);
-    else if (p->weapon==HC_FUEL_ROD) pulse(FUEL_EXHAUST,pos,tick);
-    else if (p->weapon==HC_FLAMETHROWER && terminal) pulse(HC_FLAMETHROWER,pos,tick);
+    } else if (p->weapon==HC_PLASMA_PISTOL)
+        slot=p->bolt==HC_BOLT_PLASMA_CHARGED ? CHARGED_BOLT : TAP_BOLT;
+    else if (p->weapon==HC_PLASMA_RIFLE) slot=RIFLE_BOLT;
+    else if (p->weapon==HC_FUEL_ROD) slot=FUEL_EXHAUST;
+    else if (p->weapon==HC_FLAMETHROWER && terminal) slot=HC_FLAMETHROWER;
+    else return;
+    record_pulse(slot,pos,tick,p->owner,terminal);
 }
 
 void hc_relief_events(const HcMatchEvents *events, const HcMatch *match)
@@ -294,6 +299,7 @@ void hc_relief_events(const HcMatchEvents *events, const HcMatch *match)
     for (unsigned i=0;i<events->count;i++) {
         const HcMatchEvent *e=&events->items[i];
         unsigned slot;
+        HcCollisionPoint pos=e->position;
         if (e->kind==HC_MATCH_SPAWNED || e->kind==HC_MATCH_WEAPON_SELECTED) {
             for (unsigned j=0;j<4;j++)
                 if (muzzle_slot(pulses[j].slot) && pulses[j].actor==e->actor) pulses[j].lamp.radius=0;
@@ -317,11 +323,18 @@ void hc_relief_events(const HcMatchEvents *events, const HcMatch *match)
         } else if (e->kind==HC_MATCH_FIRED && e->weapon<8) slot=e->weapon;
         else if (e->kind==HC_MATCH_GRENADE_DETONATED && e->grenade<=1) {
             slot=FRAG+e->grenade;
-            if (slot==FRAG) pulse(QUICKFLASH,e->position,tick);
+            /* The grenade sweep is a point. Sample the emitter at the
+               source body's center above the actual supporting surface. */
+            int radius=match->config.rules->grenades[e->grenade].radius;
+            if (radius>0 && radius<=65536) {
+                pos.x+=(e->impact_normal[0]*radius)>>15;
+                pos.y+=(e->impact_normal[1]*radius)>>15;
+                pos.z+=(e->impact_normal[2]*radius)>>15;
+            }
         } else if (e->kind==HC_MATCH_SUPERCOMBINE) slot=SUPERCOMBINE;
         else if (e->kind==HC_MATCH_DETONATED && e->weapon==HC_ROCKET_LAUNCHER) slot=ROCKET;
         else continue;
-        record_pulse(slot,e->position,tick,e->actor);
+        record_pulse(slot,pos,tick,e->actor,false);
     }
     /* Grenades have their own projectile attachments. Use the final
        simulation position, including the moving host of a stuck grenade. */
@@ -361,18 +374,20 @@ void hc_relief_camera(HcCollisionPoint p, HcCollisionPoint reverse, uint32_t tic
     detail_count=0;
 #endif
     if (view) return;
-    now=tick;
     pulse_count=0;
     for (unsigned j=0;j<4;j++) {
-        if (expired(&pulses[j],tick)) pulses[j].lamp.radius=0;
-        if (pulses[j].lamp.radius) {
-            if (pulses[j].pending) {
-                if (tick!=pulses[j].start) ++hc_light_audit[4];
-                pulses[j].pending=0;
-            }
-            pulse_count=j+1;
-            hc_light_audit[0]|=1u<<pulses[j].slot;
+        Pulse *q=pulses+j;
+        if (expired(q,tick)) { q->lamp.radius=0; continue; }
+        unsigned age=tick-q->start;
+        q->gain=hc_light_gain(age,q->lamp.duration,q->pending,HC_MUZZLE_LATCH_TICKS);
+        if (q->slot==FRAG && bank->lamps[QUICKFLASH].radius) {
+            q->flash=hc_light_gain(age,bank->lamps[QUICKFLASH].duration,q->pending,HC_MUZZLE_LATCH_TICKS);
+            if (q->flash) hc_light_audit[0]|=1u<<QUICKFLASH;
         }
+        if (q->pending && age) ++hc_light_audit[4];
+        q->pending=0;
+        pulse_count=j+1;
+        hc_light_audit[0]|=1u<<q->slot;
     }
 }
 
@@ -467,23 +482,27 @@ static __attribute__((optimize("O2"))) uint16_t bind_record(uint16_t id, uint16_
         if (i<3) continue;
         unsigned dist=unit(d);
         if (!dist || dist>=radius) continue;
-        unsigned k=256u-((dist<<8)/radius);
-        if (q->lamp.duration) k=k*(q->lamp.duration-(now-q->start))/q->lamp.duration;
-        /* The frag flash and main pulse share an origin. Add their source
-           colors before choosing the strongest direction for this patch. */
-        if (power && d[0]==light[0] && d[1]==light[1] && d[2]==light[2]) {
-            for (i=0;i<3;i++) {
-                unsigned sum=rgb[i]+((q->lamp.rgb[i]*k)>>8);
-                rgb[i]=sum>255u ? 255u : sum;
-            }
-            if (k>power) power=k;
-            if (k) contributors|=1u<<q->slot;
-            continue;
+        unsigned k=((256u-((dist<<8)/radius))*q->gain)>>8;
+        if (!k) continue;
+        bool shared=power && d[0]==light[0] && d[1]==light[1] && d[2]==light[2];
+        if (!shared && k<=power) continue;
+        if (!shared) contributors=0;
+        if (k>power) power=k;
+        contributors|=1u<<q->slot;
+        for (i=0;i<3;i++) {
+            light[i]=d[i];
+            unsigned value=(q->lamp.rgb[i]*k)>>8;
+            rgb[i]=shared ? rgb[i]+value : value;
         }
-        if (k<=power) continue;
-        power=k;
-        contributors=1u<<q->slot;
-        for (i=0;i<3;i++) { light[i]=d[i]; rgb[i]=(q->lamp.rgb[i]*k)>>8; }
+        if (q->flash) {
+            const SourceLight *flash=&bank->lamps[QUICKFLASH];
+            if (dist<flash->radius) {
+                unsigned f=((256u-((dist<<8)/flash->radius))*q->flash)>>8;
+                if (f) contributors|=1u<<QUICKFLASH;
+                /* Sum energy before reducing to the destination RGB555. */
+                for (i=0;i<3;i++) rgb[i]+=(flash->rgb[i]*f)>>8;
+            }
+        }
     }
     if (!spec && !power) return original;
 #ifdef HC_NEAR32

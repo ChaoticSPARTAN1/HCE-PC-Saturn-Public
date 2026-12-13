@@ -62,9 +62,7 @@ static uint8_t skip_hybrid_vehicles;
 static uint32_t staged_vehicles[HC_VIEWS];
 volatile uint32_t hc_live_vehicles[4][1+HC_VIEWS];
 #endif
-#ifdef HC_RENDER_PROBE_CTF_FLAGS
 #include "ctf_flag_layer.h"
-#endif
 #ifdef HC_RENDER_PROBE_VIEWMODELS
 #include "viewmodel_layer.h"
 #ifdef HC_RENDER_VIEWMODEL_RESERVE
@@ -403,6 +401,7 @@ typedef struct {
     jo_camera camera;
     HcSaturnMapRenderStats stats;
     jo_fixed projection, near;
+    int16_t center_y;
     bool valid, observed;
 } StaticWorldView;
 static StaticWorldView static_world_views[HC_VIEWS];
@@ -1366,10 +1365,11 @@ static __attribute__((optimize("Os"), noinline)) HcStatus selective_texture_budg
     (void)header;
 #endif
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
-    if (options->mode == HC_GAME_CTF) {
+    const bool oddball = interactive.game.session.launch.game_variant == HC_MENU_GAME_ODDBALL;
+    if (options->mode == HC_GAME_CTF || oddball) {
         size_t flag_bytes;
-        MAP_LOAD_CHECK(hc_saturn_ctf_flags_budget(edition,header,&flag_bytes));
-        sprite_ids += HC_CTF_TEAMS;
+        MAP_LOAD_CHECK(hc_saturn_ctf_flags_budget(edition,oddball,active_views > 1u,header,&flag_bytes));
+        sprite_ids += oddball ? 2u : HC_CTF_TEAMS + 1u;
         sprite_bytes += flag_bytes;
     }
 #endif
@@ -2759,6 +2759,8 @@ static __attribute__((optimize("Os"), noinline)) void load_match_data(HcSaturnRu
     require(hc_map_pickups_open(&entry, data, entry.bytes, &out->pickups));
     data = map_section(HC_MAP_NETGAME_FLAGS, &entry);
     require(hc_map_flags_open(&entry, data, entry.bytes, &table));
+    static HcCollisionPoint hill[HC_MATCH_HILL_LIMIT];
+    require(hc_match_read_objectives(&table, hill, &out->objectives));
     HcStatus ctf = hc_map_ctf_bases(&table, out->ctf_bases);
     if (ctf == HC_OK) out->ctf_available = 1;
     else if (ctf != HC_MISSING_SOURCE) stop(ctf);
@@ -3089,12 +3091,13 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
 #endif
 #ifdef HC_RENDER_PROBE_ACTORS
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
-    if (interactive.game.match.config.mode == HC_GAME_CTF) {
-        HcStatus flag_status = hc_saturn_ctf_flags_open(&ctf_flags,edition,
+    const unsigned objective_count = hc_saturn_objective_count(&interactive.game.match.config);
+    if (objective_count) {
+        HcStatus flag_status = hc_saturn_ctf_flags_open(&ctf_flags,edition,objective_count == 1u,active_views > 1u,
             (HcBuffer){actor_scratch,actor_scratch_bytes,0});
         if (flag_status != HC_OK) return flag_status;
         for (unsigned i = 0; i < 2+HC_VIEWS; ++i) hc_ctf_flag_probe[i] = 0;
-        for (unsigned i = 0; i < HC_CTF_TEAMS; ++i)
+        for (unsigned i = 0; i < objective_count; ++i)
             hc_ctf_flag_probe[i] = ctf_flags.sprites[i].address;
     }
 #endif
@@ -3111,6 +3114,12 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
         HcStatus actor_status = hc_saturn_actors_open(&actors,edition,&interactive.game.session,&interactive.game.match,
                                      (HcBuffer){actor_scratch,actor_scratch_bytes,0});
         if (actor_status != HC_OK) return actor_status;
+#ifdef HC_RENDER_PROBE_CTF_FLAGS
+        if (ctf_flags.ready) {
+            if (!actors.is_shared_clut4) return HC_MISSING_SOURCE;
+            actors.objectives = &ctf_flags;
+        }
+#endif
     } else {
         memset(&actors, 0, sizeof(actors));
     }
@@ -4063,7 +4072,7 @@ static void stage_viewmodel(unsigned int view)
             hidden_in_vehicle = true;
     }
 #endif
-    if (!actor->alive || hidden_in_vehicle) {
+    if (!actor->alive || hidden_in_vehicle || hc_saturn_objective_carrier(&interactive.game.match, view)) {
         fired_weapon[view] = HC_MATCH_NO_SLOT;
         vm_kin[view].fire_ticks = 0u;
         vm_kin[view].fire_pose_ticks = 0u;
@@ -4239,7 +4248,10 @@ static HcStatus world_view(unsigned int view)
 #endif
 #ifdef HC_RENDER_PROBE_INTERACTIVE
     if (active_views > 1u) {
-        base_fov = in_veh_3p ? 96u : 90u;
+        /* Jo derives one focal length from the full display width. Preserve
+           the solo vertical field for third-person seats in an 80-line view.
+           Round 2 * atan(tan(70 deg / 2) * 184 / 80) to whole degrees. */
+        base_fov = in_veh_3p ? 116u : 90u;
         jo_3d_perspective_angle(base_fov);
         jo_3d_display_level(8);
     }
@@ -4261,6 +4273,12 @@ static HcStatus world_view(unsigned int view)
     }
 #endif
 #ifdef HC_RENDER_PROBE_MAP
+#if defined(HC_RENDER_PROBE_INTERACTIVE) && defined(HC_RENDER_PROBE_VEHICLES) && defined(HC_MATCH_WARTHOGS)
+    if (occ_seat == HC_VSEAT_DRIVER && interactive.game.match.actors[view].pitch > 0) {
+        const int overflow = hc_saturn_driver_overflow(occupied, &__jo_vdp1_windows[view]);
+        if (overflow) jo_3d_window(8, y, 311, y + height-1, 32000, 160, y + height/2-1 - overflow);
+    }
+#endif
     HcSaturnMapRenderRequest request = map_request();
     HcSaturnMapRenderStats stats;
     request.prepared = &prepared;
@@ -4275,6 +4293,7 @@ static HcStatus world_view(unsigned int view)
     const bool cacheable = cached_view->commands.data != NULL;
     const jo_camera *cached = &cached_view->camera;
     const bool repeated = cacheable && cached_view->observed && camera.z_angle == cached->z_angle &&
+        cached_view->center_y == __jo_vdp1_windows[view].center_y &&
         cached_view->projection == __jo_vdp1_projection_distance && cached_view->near == __jo_vdp1_near_z &&
         !memcmp(camera.viewpoint, cached->viewpoint, sizeof(camera.viewpoint)) &&
         !memcmp(camera.target, cached->target, sizeof(camera.target));
@@ -4295,6 +4314,7 @@ static HcStatus world_view(unsigned int view)
             }
             cached_view->observed = true;
             cached_view->camera = camera;
+            cached_view->center_y = __jo_vdp1_windows[view].center_y;
             cached_view->projection = __jo_vdp1_projection_distance;
             cached_view->near = __jo_vdp1_near_z;
         }
@@ -4426,7 +4446,7 @@ static HcStatus world_view(unsigned int view)
     stage_viewmodel(view);
 #endif
 #ifdef HC_RENDER_PROBE_PLASMA_METER
-    if (hc_saturn_plasma_meter_ready())
+    if (staged_weapon[view] != UINT32_MAX && hc_saturn_plasma_meter_ready())
         require_or_capacity(hc_saturn_plasma_meter_stage(&interactive.game.match,(HcEdition)map_bank.edition,
                                             active_views,view,(HcFpPose)(staged_weapon[view] & 255u)));
 #endif
@@ -4455,10 +4475,11 @@ static HcStatus world_view(unsigned int view)
     }
 #endif
 #ifdef HC_RENDER_PROBE_VENT_SPANS
+    if (!hc_saturn_objective_carrier(&interactive.game.match, view)
 #ifdef HC_MATCH_WARTHOGS
-    if (!hc_match_vehicle_occupant(&interactive.game.match,view,NULL))
+        && !hc_match_vehicle_occupant(&interactive.game.match,view,NULL)
 #endif
-    require_or_capacity(hc_saturn_plasma_vent_stage(&interactive.game.match,view));
+    ) require_or_capacity(hc_saturn_plasma_vent_stage(&interactive.game.match,view));
 #endif
 #ifdef HC_RENDER_PROBE_RETICLES
     const HcMatchActor *actor = &interactive.game.match.actors[view];
@@ -4467,8 +4488,9 @@ static HcStatus world_view(unsigned int view)
     if (occupied && occ_seat != HC_VSEAT_PASSENGER)
         mounted = seat_reticle(occupied, occ_seat);
 #endif
-    const bool hand_weapon = actor->alive && mounted == HC_HUD_VEHICLES;
-    if (actor->alive) {
+    const bool hand_weapon = actor->alive && mounted == HC_HUD_VEHICLES &&
+                             !hc_saturn_objective_carrier(&interactive.game.match, view);
+    if (hand_weapon || (actor->alive && mounted != HC_HUD_VEHICLES)) {
         uint8_t ret_state = HC_RETICLE_NEUTRAL;
         /* The driver marker is a unit overlay. Only sights track targets.
            Use the rendered camera, which already includes the seat collision sweep. */
@@ -4933,8 +4955,12 @@ static __attribute__((optimize("Os"), noinline)) void start_frontend_match(void)
 #endif
     }
     bool supported_mode = options->mode == HC_GAME_SLAYER && launch->game_variant < HC_MENU_GAME_COUNT;
+    if (launch->game_variant == HC_MENU_GAME_TEAM_SLAYER && options->roster.humans + options->roster.bots < 2)
+        supported_mode = false;
 #ifdef HC_RENDER_PROBE_CTF_FLAGS
     supported_mode |= options->mode == HC_GAME_CTF && options->roster.humans + options->roster.bots >= 2;
+#else
+    if (launch->game_variant == HC_MENU_GAME_ODDBALL) supported_mode = false;
 #endif
     if (options->map >= HC_MAPS || !combined_maps[options->map].map ||
         !options->roster.humans || options->roster.humans > HC_RENDER_PROBE_VIEWS ||

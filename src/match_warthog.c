@@ -286,7 +286,11 @@ static HC_MW_COLD const HcMatchWarthog *boardable(const HcMatch *match, unsigned
             if (hc_match_camera(match, (uint8_t)actor, &eye) != HC_OK) return NULL;
             have_eye = 1;
         }
-        const HcVehicleSeat seat = open_seat_for(car, player->position);
+        HcVehicleSeat seat = open_seat_for(car, player->position);
+        for (unsigned team = 0; team < HC_CTF_TEAMS; ++team)
+            if (match->flags[team].state == HC_FLAG_CARRIED && match->flags[team].carrier == actor)
+                seat = car->source->has_passenger && car->passenger == HC_MATCH_NO_SLOT ?
+                    HC_VSEAT_PASSENGER : HC_VSEAT_NONE;
         if (seat == HC_VSEAT_NONE) continue;
         HcCollisionPoint mount;
         HcSweepHit hit;
@@ -390,20 +394,6 @@ static uint8_t check_splatter(HcMatch *match, const HcMatchWarthog *car, unsigne
         const int64_t dz = (int64_t)victim->position.z - car->motion.position.z;
         if (dz < -biped->height[0] || dz > car->source->radius * 2) continue;
         if (dx * dx + dy * dy > reach_sq) continue;
-        victim->alive = 0;
-        victim->vitality = 0;
-        victim->shields = 0;
-        victim->grounded = 0;
-        victim->respawn_at = match->tick + match->config.rules->respawn_ticks;
-        if (victim->deaths != UINT16_MAX) ++victim->deaths;
-        if (driver_slot < HC_ACTORS) {
-            HcMatchActor *scorer = &match->actors[driver_slot];
-            if (scorer->team == HC_MATCH_NO_SLOT || scorer->team != victim->team) {
-                if (scorer->score != UINT16_MAX) ++scorer->score;
-                if (scorer->team < HC_CTF_TEAMS && match->team_score[scorer->team] != UINT16_MAX)
-                    ++match->team_score[scorer->team];
-            }
-        }
         mask |= (uint8_t)(1u << i);
     }
     return mask;
@@ -584,7 +574,7 @@ HC_MW_COLD HcStatus hc_match_vehicle_fire(HcMatch *match, unsigned actor_slot, b
     return HC_OK;
 }
 
-HcStatus hc_match_vehicle_step(HcMatch *match, unsigned slot, const HcActions *actions,
+HcStatus hc_match_vehicle_motion_step(HcMatch *match, unsigned slot, const HcActions *actions,
                                HcVehicleStepResult *result_opt, bool *consumed)
 {
     if (!match || !actions || !consumed) return HC_INVALID_ARGUMENT;
@@ -890,12 +880,9 @@ HC_MW_COLD HcStatus hc_match_warthog_camera_ex(const HcMatch *match, unsigned ac
             arm.y = base_arm.y;
             arm.z = (int32_t)(((int64_t)base_arm.x * sp + (int64_t)base_arm.z * cp) >> 16);
         }
-        if (split_screen) {
-            /* 1.1875x pullback (19/16) frames the full vehicle & turret in 2P split-screen. */
-            arm.x = (int32_t)(((int64_t)arm.x * 19) >> 4);
-            arm.y = (int32_t)(((int64_t)arm.y * 19) >> 4);
-            arm.z = (int32_t)(((int64_t)arm.z * 19) >> 4);
-        }
+        /* Framing belongs to the projection. Keep the same seat track and
+           collision sweep for the same pose in either viewport layout. */
+        (void)split_screen;
         status = hc_warthog_offset(pivot, cam_yaw, arm, &to);
         if (status != HC_OK) return status;
         from = pivot;

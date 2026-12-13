@@ -53,8 +53,17 @@ typedef enum { HC_FLAG_AT_BASE, HC_FLAG_CARRIED, HC_FLAG_DROPPED } HcMatchFlagSt
 typedef struct {
     HcCollisionPoint base, position;
     uint32_t dropped_at;
-    uint8_t state, carrier;
+    uint8_t state, carrier, release_mask, falling;
 } HcMatchFlag;
+
+/* Largest primary hill in the 19 scenario tables has 34 markers. */
+enum { HC_MATCH_HILL_LIMIT = 34 };
+typedef struct {
+    HcCollisionPoint ball, center;
+    const HcCollisionPoint *vertices;
+    int32_t low_z, high_z;
+    uint8_t has_ball, count;
+} HcMatchObjectives;
 
 /* Source units Q16.16. Velocities and acceleration are per simulation tick.
    Angles are a full turn per 65536. Slope normal threshold is Q1.30. */
@@ -66,6 +75,11 @@ typedef struct {
 } HcMatchBipedRules;
 
 typedef struct { int32_t minimum, maximum, flesh_modifier, shield_modifier, base; } HcMatchDamage;
+
+typedef struct {
+    uint16_t melee_ticks, melee_key;
+    HcMatchDamage melee_damage;
+} HcMatchObjectiveMelee;
 
 /* A converted trigger row. direct_ready requires a source-backed direct
    projectile without material response, detonation, battery or charge gates. */
@@ -187,6 +201,7 @@ typedef struct {
     const HcMatchStunRules *plasma_stun;
     const HcMatchBurnRules *flamethrower_burn;
     const HcMatchPowerupRules *powerups;
+    const HcMatchObjectiveMelee *objective_melee; /* Multiplayer flag and ball, in that order. */
 } HcMatchRules;
 
 typedef struct { HcCollisionPoint position; uint8_t available; } HcMatchPortalLanding;
@@ -239,6 +254,7 @@ typedef struct {
     int32_t hill_radius;
     int32_t min_walkable_z, void_kill_z;
     uint8_t has_min_walkable_z, has_void_kill_z, void_ledge_guard;
+    const HcMatchObjectives *objectives;
 } HcMatchConfig;
 
 enum { HC_MATCH_SHIELD_HIT = 1, HC_MATCH_SHIELD_DEPLETED = 2, HC_MATCH_FLESH_HIT = 4 };
@@ -332,6 +348,7 @@ typedef struct {
     uint32_t despawn_at;
     HcMatchWeapon weapon;
     uint8_t active;
+    uint16_t fall_tick; /* Next gravity step from rest. Zero once settled. */
 } HcMatchDroppedWeapon;
 
 typedef enum { HC_GRENADE_FREE, HC_GRENADE_FLIGHT, HC_GRENADE_REST, HC_GRENADE_ATTACHED } HcGrenadeState;
@@ -395,6 +412,8 @@ HcStatus hc_match_snap_pickups_to_floor(const HcCollisionWireView *collision,
     HcMatchGrenadeSite *grenades, size_t grenade_count);
 /* Query the active permutation (primary or alternate) at a weapon/powerup site. */
 void hc_match_weapon_site_current(const HcMatch *match, size_t index, uint8_t *kind, uint8_t *weapon);
+HcStatus hc_match_read_objectives(const HcMapTable *, HcCollisionPoint [HC_MATCH_HILL_LIMIT], HcMatchObjectives *);
+int hc_match_in_hill(const HcMatchConfig *, HcCollisionPoint);
 HcStatus hc_match_begin(HcMatch *match, const HcMatchConfig *config);
 HcStatus hc_match_tick(HcMatch *match, const HcActions actions[HC_ACTORS], HcMatchEvents *events);
 HcStatus hc_match_tick_inputs(HcMatch *match, const HcMatchInput *input, HcMatchEvents *events);
@@ -409,6 +428,8 @@ HcStatus hc_match_view_direction(const HcMatch *, uint8_t actor, HcCollisionPoin
 /* Active zoom magnification in Q8.8 (256 = 1x, 512 = 2x, 2560 = 10x). */
 HcStatus hc_match_zoom_factor_q8(const HcMatch *match, uint8_t actor, uint16_t *out_q8);
 #ifdef HC_MATCH_WARTHOGS
+/* Motion reports impacts. The simulation applies normal death and objective rules. */
+HcStatus hc_match_vehicle_motion_step(HcMatch *, unsigned, const HcActions *, HcVehicleStepResult *, bool *);
 HcVehicleWeaponId hc_match_vehicle_weapon_id(const HcMatchWarthog *car, bool secondary);
 const HcVehicleWeaponRules *hc_match_vehicle_weapon_rules(const HcMatch *match, uint8_t vehicle_weapon);
 #endif

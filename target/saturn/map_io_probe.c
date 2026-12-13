@@ -557,7 +557,7 @@ static HcStatus check_announcer(void) {
     const HcMatchVoiceEvent events[] = {
         {.cue=HC_VOICE_CAPTURE_THE_FLAG,.listeners=1},
         {.cue=HC_VOICE_RED_FLAG_TAKEN,.listeners=1},
-        {.cue=HC_VOICE_BLUE_FLAG_RETURNED,.listeners=1},
+        {.cue=HC_VOICE_COUNTDOWN_TIMER_END,.listeners=1},
         {.cue=HC_VOICE_DOUBLE_KILL,.listeners=1},
         {.cue=HC_VOICE_SLAYER,.listeners=1}
     };
