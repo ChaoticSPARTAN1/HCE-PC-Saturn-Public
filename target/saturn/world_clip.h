@@ -31,6 +31,13 @@ unsigned hc_saturn_clip_triangle(const HcSaturnClipPoint triangle[3], int32_t ne
 unsigned hc_saturn_clip_quad(const HcSaturnClipPoint quad[4], int32_t near_z,
     HcSaturnClipVertex output[8]);
 
+#ifdef HC_NEAR32
+void hc_saturn_world_clip_projective(const uint8_t *, const HcSaturnPatchCoordinate [4],
+                                     uint8_t *, unsigned, const uint8_t [4], unsigned);
+void hc_saturn_world_clip_close64(const uint8_t *, const HcSaturnPatchCoordinate [4], uint8_t *, unsigned);
+void hc_saturn_world_clip_near32(const uint8_t *, const HcSaturnPatchCoordinate [4], uint8_t *, unsigned);
+#endif
+
 /* A clipped VDP1 primitive uses the same 4-bit palette as its source patch.
    Reproject its texel centers into the source triangle before sampling. */
 void hc_saturn_world_clip_patch(const uint8_t *original,

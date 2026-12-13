@@ -1007,7 +1007,7 @@ static __attribute__((optimize("Os"))) uint8_t select_v4_pose(
 {
     if (pose_count <= 1u) return HC_ACTOR_POSE_IDLE;
     if (!state->alive) {
-        if (pose_count >= HC_ACTOR_V4_POSES) {
+        if (pose_count >= HC_ACTOR_INFANTRY_POSES) {
             const uint32_t respawn_ticks = (match->config.rules && match->config.rules->respawn_ticks)
                                            ? (uint32_t)match->config.rules->respawn_ticks : 90u;
             const uint32_t remaining = state->respawn_at > match->tick
@@ -1027,7 +1027,7 @@ static __attribute__((optimize("Os"))) uint8_t select_v4_pose(
     const uint32_t ax = (uint32_t)(vx < 0 ? -(int64_t)vx : (int64_t)vx);
     const uint32_t ay = (uint32_t)(vy < 0 ? -(int64_t)vy : (int64_t)vy);
 
-    if (pose_count >= HC_ACTOR_V4_POSES) {
+    if (pose_count >= HC_ACTOR_INFANTRY_POSES) {
         if (state->melee_wait > 0u) return HC_ACTOR_POSE_MELEE;
         if (state->throw_frame > 0u) return HC_ACTOR_POSE_GRENADE;
         if (state->stun_wait > 0u || fx->hit_ticks >= 11u || fx->flesh_hit_ticks >= 10u)
@@ -1035,7 +1035,7 @@ static __attribute__((optimize("Os"))) uint8_t select_v4_pose(
     }
     if (!state->grounded) return HC_ACTOR_POSE_AIRBORNE;
     if (state->stance != 0u) return HC_ACTOR_POSE_CROUCH;
-    if (active_weapon->fire_wait > 0u || (pose_count < HC_ACTOR_V4_POSES && state->melee_wait > 0u))
+    if (active_weapon->fire_wait > 0u || (pose_count < HC_ACTOR_INFANTRY_POSES && state->melee_wait > 0u))
         return HC_ACTOR_POSE_FIRE;
     if (ax + ay > 2048u)
         return (uint8_t)(HC_ACTOR_POSE_RUN_0 + (((match->tick / 4u) + actor) & 3u));
@@ -1197,11 +1197,27 @@ static __attribute__((optimize("Os"), noinline)) HcStatus seat_offset_oriented(
     return hc_warthog_offset(car->motion.position, car->motion.yaw, local, out);
 }
 
+/* Use each clip's original root at its own vehicle marker. The mounted
+   tiles include feet and hands, with the seat origin at the tile center. */
+static uint8_t mounted_pose(const HcMatchWarthog *car, HcVehicleSeat seat)
+{
+    const HcVehicleClass cls = (HcVehicleClass)car->source->chassis.vehicle_class;
+    if (cls == HC_VCLASS_WARTHOG) {
+        if (seat == HC_VSEAT_GUNNER) return HC_ACTOR_POSE_HOG_GUNNER;
+        if (seat == HC_VSEAT_PASSENGER) return HC_ACTOR_POSE_HOG_PASSENGER;
+        if (seat == HC_VSEAT_DRIVER) return HC_ACTOR_POSE_HOG_DRIVER;
+    }
+    if (cls == HC_VCLASS_SCORPION && seat == HC_VSEAT_PASSENGER) return HC_ACTOR_POSE_TANK_PASSENGER;
+    if (cls == HC_VCLASS_GHOST) return HC_ACTOR_POSE_GHOST_DRIVER;
+    if (cls == HC_VCLASS_TURRET) return HC_ACTOR_POSE_SHADE_GUNNER;
+    return 0;
+}
+
 /* Resolve open-seat vehicle occupant world position, facing yaw, seated-crop flag, and
    standing-gunner flag from owned seat marker offsets. Returns false for closed seats
    (Banshee closed canopy with baked pilot, Scorpion closed driver hatch). */
 static __attribute__((optimize("Os"), noinline)) bool resolve_vehicle_occupant_seat(
-    const HcMatchWarthog *car, HcVehicleSeat seat, uint16_t actor_yaw,
+    const HcMatchWarthog *car, HcVehicleSeat seat, uint16_t actor_yaw, bool use_mount,
     HcCollisionPoint *pos_out, uint16_t *yaw_out, bool *seated_out, bool *is_gunner_out)
 {
     if (!car || !car->source) return false;
@@ -1209,6 +1225,15 @@ static __attribute__((optimize("Os"), noinline)) bool resolve_vehicle_occupant_s
     if (vclass == HC_VCLASS_BANSHEE) return false;
     if (vclass == HC_VCLASS_SCORPION && seat == HC_VSEAT_DRIVER) return false;
 
+    if (use_mount) {
+        const HcCollisionPoint mount = seat == HC_VSEAT_GUNNER ? car->source->gunner_mount :
+            seat == HC_VSEAT_PASSENGER ? car->source->passenger_mount : car->source->mount;
+        *seated_out = false;
+        *is_gunner_out = seat == HC_VSEAT_GUNNER;
+        *yaw_out = (*is_gunner_out || vclass == HC_VCLASS_TURRET) ? car->motion.turret_yaw :
+                   seat == HC_VSEAT_PASSENGER ? actor_yaw : car->motion.yaw;
+        return seat_offset_oriented(car, mount, pos_out) == HC_OK;
+    }
     *seated_out = true;
     *is_gunner_out = false;
     if (seat == HC_VSEAT_GUNNER) {
@@ -1303,6 +1328,7 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
         const bool alive = state->alive != 0u;
         HcCollisionPoint render_pos = state->position;
         uint16_t render_yaw = state->yaw;
+        uint8_t seat_pose = 0;
         bool seated_crop = false;
         bool is_gunner = false;
         bool same_vehicle = false;
@@ -1310,9 +1336,11 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
         HcVehicleSeat occ_seat = HC_VSEAT_NONE;
         const HcMatchWarthog *const occ_car = hc_match_vehicle_occupant(match, actor, &occ_seat);
         if (occ_car) {
+            if (layer->is_shared_clut4 && layer->pose_count == HC_ACTOR_V4_POSES && occ_car->source)
+                seat_pose = mounted_pose(occ_car, occ_seat);
             if (!alive ||
                 (actor == viewer && occ_seat == HC_VSEAT_PASSENGER) ||
-                !resolve_vehicle_occupant_seat(occ_car, occ_seat, state->yaw,
+                !resolve_vehicle_occupant_seat(occ_car, occ_seat, state->yaw, seat_pose != 0,
                                                &render_pos, &render_yaw, &seated_crop, &is_gunner)) {
                 if (viewer < HC_VIEWS && actor < HC_ACTORS)
                     memset(&opp_muzzle[viewer][actor], 0, sizeof(opp_muzzle[viewer][actor]));
@@ -1353,7 +1381,9 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
 
 #ifdef HC_MATCH_WARTHOGS
         if (occ_car && layer->pose_count > 1u) {
-            if (layer->pose_count >= HC_ACTOR_V4_POSES &&
+            if (seat_pose) {
+                pose = seat_pose;
+            } else if (layer->pose_count >= HC_ACTOR_INFANTRY_POSES &&
                 (fx.hit_ticks >= 11u || fx.flesh_hit_ticks >= 10u)) {
                 pose = HC_ACTOR_POSE_FLINCH;
             } else if (is_gunner) {
@@ -1433,18 +1463,27 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
                 draw_h = crop_h;
         }
 
+        int32_t body_width, body_height;
+        if (seat_pose) {
+            /* Same world-space projection as the installer seat camera. */
+            body_width = (seat_pose == HC_ACTOR_POSE_HOG_GUNNER ? 9 : 14) * 4096;
+            body_height = 11 * 4096;
+        } else {
 #ifdef __sh__
-        const int32_t body_width = (sprite_width == ref_h) ? height
+        body_width = (sprite_width == ref_h) ? height
                                                            : jo_int_div((int)((int32_t)height * (int32_t)sprite_width), (int)ref_h);
-        const int32_t body_height = (draw_h == ref_h) ? height
+        body_height = (draw_h == ref_h) ? height
                                                       : jo_int_div((int)((int32_t)height * (int32_t)draw_h), (int)ref_h);
 #else
-        const int32_t body_width = (sprite_width == ref_h) ? height
+        body_width = (sprite_width == ref_h) ? height
                                                            : ((int32_t)height * (int32_t)sprite_width) / (int32_t)ref_h;
-        const int32_t body_height = (draw_h == ref_h) ? height
+        body_height = (draw_h == ref_h) ? height
                                                       : ((int32_t)height * (int32_t)draw_h) / (int32_t)ref_h;
 #endif
-        const HcBillboardExtent extent = {body_width, body_height, body_width >> 1, body_height};
+
+        }
+        const HcBillboardExtent extent = {body_width, body_height, body_width >> 1,
+                                          seat_pose ? body_height >> 1 : body_height};
         HcEffectRect rect;
         uint16_t depth;
         HcStatus status = hc_grenade_billboard(matrix, __jo_vdp1_projection_distance, __jo_vdp1_near_z,
@@ -1507,7 +1546,9 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_actors_stage(
            keeping genuinely occluded actors behind walls and behind 1P viewmodel/muzzle. */
         const int32_t head_dz_jo = (int32_t)(((int64_t)(-matrix[5]) * (int64_t)(body_height * 16)) >> 32);
         const int closer_depth = (head_dz_jo < 0) ? ((int)depth + (int)head_dz_jo) : (int)depth;
-        int key_raw = closer_depth - radius_jo + __jo_vdp1_depth_bias;
+        /* Mounted tiles are projected about the marker. Use the physical
+           capsule radius without an extra standing-height correction. */
+        int key_raw = (seat_pose ? (int)depth - radius_jo : closer_depth - radius_jo) + __jo_vdp1_depth_bias;
         if (key_raw < min_key) key_raw = min_key;
         const uint16_t key = key_raw > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key_raw;
         const uint16_t ctrl = (uint16_t)(JO_VDP1_CMD_SCALED_SPRITE | (h_flip ? JO_VDP1_H_FLIP : 0u));

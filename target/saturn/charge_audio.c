@@ -238,6 +238,25 @@ static uint32_t clip_aligned_bytes(const HcGameSfxBinding *binding, bool half_ra
     return (pcm + 31u) & ~UINT32_C(31);
 }
 
+/* Pick the least reduction of sample precision that fits the actual slice.
+   The four clips retain their source timing and the same half-rate filter. */
+static unsigned charge_precision(const uint32_t wide[4], const uint32_t narrow[4],
+                                 uint32_t available)
+{
+    unsigned choice=16u;
+    uint32_t best=0;
+    for (unsigned mask=0;mask<16u;++mask) {
+        uint32_t bytes=0;
+        for (unsigned i=0;i<4u;++i)
+            bytes += mask & (1u<<i) ? narrow[i] : wide[i];
+        if (bytes<=available && (choice==16u || bytes>best)) {
+            best=bytes;
+            choice=mask;
+        }
+    }
+    return choice;
+}
+
 static HcStatus upload_direct_clip(HcSaturnChargeAudio *audio, unsigned slot, const HcSaturnSfxPlayer *source,
                                    const HcGameSfxBinding *binding, uint32_t destination, uint32_t capacity,
                                    bool half_rate, uint32_t *used_bytes)
@@ -456,19 +475,35 @@ HcStatus hc_saturn_charge_audio_open_range(HcSaturnChargeAudio *audio, const HcS
     }
     if (!!bindings[OVERHEAT_EXIT].bytes != !!bindings[OVERHEAT_RECOIL].bytes) return HC_INTEGRITY;
     HcStatus status = HC_OK;
-    uint32_t direct_full = 0, direct_half = 0;
+    uint32_t direct_full = 0;
+    uint32_t wide[HC_PLASMA_AUDIO_CLIPS]={0}, narrow[HC_PLASMA_AUDIO_CLIPS]={0};
+    _Static_assert(HC_PLASMA_AUDIO_CLIPS==4, "charge layout");
     for (unsigned i = 0; i < HC_PLASMA_AUDIO_CLIPS; ++i) {
         if (!bindings[i].bytes) continue;
         direct_full += clip_aligned_bytes(&bindings[i], false);
-        direct_half += clip_aligned_bytes(&bindings[i], true);
+        wide[i] = clip_aligned_bytes(&bindings[i], true);
+        uint32_t frames = hc_game_sfx_half_rate_frames((bindings[i].bytes-32u)/2u);
+        narrow[i] = (frames+31u)&~UINT32_C(31);
     }
-    if (has_resident_slice && direct_half <= resident_end - resident_begin) {
+    unsigned mask = has_resident_slice ? charge_precision(wide,narrow,resident_end-resident_begin) : 16u;
+    if (has_resident_slice && mask==16u && resident_end<=HC_SATURN_PACKED_GAME_PCM_END)
+        return HC_CAPACITY; /* The packed announcer owns the thermal ring range. */
+    if (mask<16u) {
         bool half_rate = direct_full > resident_end - resident_begin;
         uint32_t cursor = resident_begin;
         for (unsigned i = 0; status == HC_OK && i < HC_PLASMA_AUDIO_CLIPS; ++i) {
             uint32_t used = 0;
             if (!bindings[i].bytes) continue;
-            status = upload_direct_clip(audio, i, source, &bindings[i], cursor, resident_end - cursor, half_rate, &used);
+            if (mask & (1u<<i)) {
+                status = hc_saturn_upload_charge8(source,&bindings[i],cursor,narrow[i],&audio->direct[i]);
+                if (status != HC_OK) break;
+                audio->clips[i].channels = 1;
+                audio->clips[i].sample_rate = 11025u;
+                audio->clips[i].frames = hc_game_sfx_half_rate_frames((bindings[i].bytes-32u)/2u);
+                used = narrow[i];
+            } else {
+                status = upload_direct_clip(audio, i, source, &bindings[i], cursor, resident_end - cursor, half_rate, &used);
+            }
             cursor += used;
         }
         if (status != HC_OK) { hc_saturn_charge_audio_close(audio); return status; }

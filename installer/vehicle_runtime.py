@@ -201,20 +201,103 @@ def _seat_camera_spec(seat, default_track_points, vehicle_pitch_range, fixed, tr
         pr = vehicle_pitch_range
     p_min = _rad_to_bam16(min(pr[0], pr[1]))
     p_max = _rad_to_bam16(max(pr[0], pr[1]))
-    return (fixed(pivot), tidx, p_min, p_max, third_person), legacy_cam
+    rest = _rad_to_bam16(seat.get("pitch_auto_level", 0.0))
+    return (fixed(pivot), tidx, p_min, p_max, third_person, rest), legacy_cam
 
 
 def _format_seat_camera(spec):
-    pivot_s, tidx, p_min, p_max, third_person = spec
+    pivot_s, tidx, p_min, p_max, third_person, rest = spec
     track_s = f"&vehicle_cam_track_{tidx}" if tidx is not None else "NULL"
     return (
         f"{{.pivot = {pivot_s}, .track = {track_s}, "
         f".pitch_min = {p_min}, .pitch_max = {p_max}, "
-        f".third_person = {third_person}, .valid = 1}}"
+        f".third_person = {third_person}, .valid = 1, .pitch_auto_level = {rest}}}"
     )
 
 
-def warthog_drive_header(report, maps):
+def chassis_supports(bank):
+    """Select exposed points on the fixed chassis, excluding moving parts."""
+    import struct
+    from . import vehicle_blender as vb
+    report = vb.verify_hybrid_bank(bank)
+    names = {spec["id"]: spec["enum"] for spec in vb.VEHICLE_SPECS}
+    result = {}
+    for i in range(report["count"]):
+        row = vb.BINARY_ROW.unpack_from(bank, vb.BINARY_HEADER.size + i * vb.BINARY_ROW.size)
+        name = names[row[0]]
+        if name in ("HC_GHOST_XBOX", "HC_GHOST_PC"):
+            directions = ((4, 1, -1), (0, 1, -1), (4, 1, 1), (-4, 1, -1))
+        elif name == "HC_SCORPION":
+            directions = ((1, 1, -1), (0, 1, -1), (3, 1, 0), (-8, 1, 0), (-2, 1, 0))
+        elif name == "HC_BANSHEE":
+            directions = ((0, 1, -1), (-2, 1, 0))
+        else:
+            continue
+        offset = row[-3]
+        end, = struct.unpack_from(">H", bank, offset)
+        if not end or row[10]:
+            continue
+        points = []
+        for n in range(end):
+            a, b, c = struct.unpack_from(">3i", bank, offset + vb.PARTS_HEADER_BYTES + n * 12)
+            local = (c, a, b) if row[4] == vb.HC_VEHICLE_AXES_Y_UP_Z_FWD else (a, c, -b)
+            if any(abs(x) >= 16 << 20 for x in local):
+                raise SourceError("INTEGRITY", "Vehicle support vertex exceeds local bounds")
+            points.append(tuple(round(x / 16) for x in local))
+        chosen = []
+        for f, side, up in directions:
+            for sign in (-1, 1):
+                point = max(points, key=lambda p: f*p[0] + side*sign*p[1] + up*p[2])
+                if point not in chosen:
+                    chosen.append(point)
+        if name == "HC_SCORPION":
+            # Include the lower tread edges between the front and rear corners.
+            middle = [p for p in points if abs(p[0])*2 <= max(abs(q[0]) for q in points)]
+            for sign in (-1, 1):
+                if middle:
+                    point = max(middle, key=lambda p: sign*p[1] - p[2])
+                    if point not in chosen:
+                        chosen.append(point)
+        result[name] = tuple(chosen)
+    return result
+
+
+def chassis_lines(source, supports):
+    lines = vehicle_rules_lines(source)
+    points = supports.get(source.get("vehicle_id", source["variant"]), ())
+    if points:
+        lines.extend([f"    .probe_count = {len(points)},", "    .probe = {"])
+        lines.extend("        {%d,%d,%d}," % p for p in points)
+        lines.append("    },")
+    # Integer bounds for the two endpoints and all interpolated positions.
+    # A quarter-wave sample pair has norm at most 65538. Linear interpolation
+    # and truncation can move a pair outward by less than two more Q16 units.
+    from .gameplay_vehicle_sources import _select_hull_points
+    radius = 0
+    low, high = 1 << 31, -(1 << 31)
+    for sphere in _select_hull_points(source["physics"]["mass_points"]):
+        x, y, z = (round(v * 65536) for v in sphere["position"])
+        r = round(sphere["radius"] * 65536)
+        radial = math.isqrt(x*x + y*y) + 1
+        radius = max(radius, radial + (radial + 16383)//16384 + r)
+        low, high = min(low, z-r), max(high, z+r)
+    if points:
+        extent = max(math.isqrt(x*x + y*y + z*z) + 1 for x, y, z in points)
+        # Three rotations, each with length growth bounded by 1/16384.
+        extent += (extent + 4095)//4096
+        radius = max(radius, extent)
+        high = max(high, extent)
+    if max(radius, abs(low), abs(high)) <= 16 * 65536:
+        lines.append(f"    .body_extent = {{{radius},{low},{high}}},")
+        if points:
+            rx = max(abs(p[0]) for p in points)
+            ry = max(abs(p[1]) for p in points)
+            rz = min(0, min(p[2] for p in points))
+            lines.append(f"    .support_extent = {{{rx},{ry},{rz}}},")
+    return lines
+
+
+def warthog_drive_header(report, maps, supports=None):
     rows = report.get("maps", ())
     if (report.get("schema") not in ("saturn-warthog-sources-v1", "saturn-vehicle-sources-v1")
             or report.get("map_count") != len(MAPS)
@@ -294,7 +377,7 @@ def warthog_drive_header(report, maps):
                 if vclass != "HC_VCLASS_TURRET" else 0
             )
             key = (
-                tuple(vehicle_rules_lines(source)),
+                tuple(chassis_lines(source, supports or {})),
                 fixed(driver["bind_position"]),
                 fixed(driver_cam),
                 round(source["bounding_radius"] * 65536),

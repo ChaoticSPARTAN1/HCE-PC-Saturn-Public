@@ -151,6 +151,17 @@ class ActorColorV4CubemapSpecularTests(unittest.TestCase):
             "trace": {},
         }
 
+    def test_mounted_animation_order_and_sprite_budget(self):
+        self.assertEqual([p[1] for p in V4_POSES[14:]], [
+            "W-driver unarmed idle", "W-gunner fixed idle", "W-passenger rifle idle",
+            "G-driver unarmed idle", "GT-gunner fixed idle", "scorpionLF rifle idle"])
+        total = 4 * 13 * 32
+        for pose in V4_POSES:
+            tile_bytes = pose[5] * pose[6] // 2
+            self.assertEqual(tile_bytes % 32, 0)
+            total += tile_bytes * len(V4_ANGLES)
+        self.assertLessEqual((total + 127) & ~127, 48 * 1024)
+
     def test_black_armor_renders_glossy_gunmetal_from_cubemap_specular(self):
         editions = [self._make_v4_edition("xbox"), self._make_v4_edition("pc")]
         profile_colors = [(255, 255, 255), (0, 0, 0)] + [

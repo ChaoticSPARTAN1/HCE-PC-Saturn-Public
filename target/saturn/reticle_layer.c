@@ -1,5 +1,8 @@
 #include "reticle_layer.h"
 #include "disc_io.h"
+#ifdef HC_RENDER_PROBE_SKYBOX
+#include "skybox_layer.h"
+#endif
 #include "scene_transaction.h"
 #include <string.h>
 
@@ -12,6 +15,7 @@ enum {
 };
 
 static const uint8_t *g_scope_bank;
+static const uint8_t *g_reticle_colors;
 static const uint8_t *g_scope_rows;
 static uint16_t g_scope_count;
 static uint16_t g_scope_mask;
@@ -28,27 +32,35 @@ static __attribute__((optimize("Os"))) HcStatus open_bank(
     unsigned views, HcSaturnReticleLayer *out)
 {
     HcSaturnReticleLayer layer = {0};
-    const size_t payload = HEADER + ROW * ENTRIES;
+    if (bytes < HEADER) return HC_INTEGRITY;
+    const unsigned version = u16(data + 4);
+    const unsigned count = ENTRIES + (version >= 2u ? 2u*(4u+HC_HUD_VEHICLES) : 0u);
+    const unsigned stride = version == 3u ? 1u : 4u;
+    const size_t payload = HEADER + ROW * count + (version == 3u ? 1024u : 0u);
     size_t rgba_end = payload;
-    if (bytes < payload || u32(data) != MAGIC_HCHR || u16(data + 4) != 1u ||
-        u16(data + 6) != ENTRIES || u32(data + 8) != bytes)
+    if (bytes < payload || u32(data) != MAGIC_HCHR || (version < 1u || version > 3u) ||
+        u16(data + 6) != count || u32(data + 8) != bytes)
         return HC_INTEGRITY;
     const uint8_t *p = data + HEADER;
     const uint8_t want_layout = (uint8_t)(views - 1u);
     for (unsigned e = HC_XBOX; e <= HC_PC; ++e) {
         for (unsigned layout = 0; layout < 2; ++layout) {
-            for (unsigned weapon = 0; weapon < (e == HC_XBOX ? 8u : HC_WEAPONS); ++weapon, p += ROW) {
+            const unsigned hands = e == HC_XBOX ? 8u : HC_WEAPONS;
+            const unsigned seats = version >= 2u ? (e == HC_XBOX ? 4u : HC_HUD_VEHICLES) : 0u;
+            for (unsigned i = 0; i < hands + seats; ++i, p += ROW) {
+                const unsigned weapon = i < hands ? i : HC_WEAPONS + i - hands;
                 int16_t x = (int16_t)u16(p + 4), y = (int16_t)u16(p + 6);
                 unsigned w = u16(p + 8), h = u16(p + 10);
                 uint32_t offset = u32(p + 12);
                 if (p[0] != e || p[1] != layout || p[2] != weapon || p[3] ||
                     x < -160 || x > 160 || y < -112 || y > 112 || !w || w > 96u || !h || h > 96u ||
-                    offset < payload || offset > bytes || w * h * 4u > bytes - offset)
+                    offset < payload || offset > bytes || w * h * stride > bytes - offset)
                     return HC_INTEGRITY;
-                if (offset + w * h * 4u > rgba_end) rgba_end = offset + w * h * 4u;
-                if ((e == (unsigned)edition || (edition == HC_XBOX && e == HC_PC && weapon >= HC_FUEL_ROD)) &&
+                if (offset + w * h * stride > rgba_end) rgba_end = offset + w * h * stride;
+                if ((e == (unsigned)edition || (edition == HC_XBOX && e == HC_PC &&
+                        ((weapon >= HC_FUEL_ROD && weapon < HC_WEAPONS) || weapon >= HC_WEAPONS+4u))) &&
                     layout == want_layout)
-                    layer.weapon[weapon] = (HcSaturnReticle){{data + offset, w * h * 4u, w, h, HC_EFFECT_ADD}, x, y};
+                    layer.weapon[weapon] = (HcSaturnReticle){{data + offset, w * h * stride, w, h, HC_EFFECT_ADD}, x, y};
             }
         }
     }
@@ -76,6 +88,7 @@ static __attribute__((optimize("Os"))) HcStatus open_bank(
                 scope_mask |= (uint16_t)(1u << sr[2]);
         }
     }
+    g_reticle_colors = version == 3u ? data + HEADER + ROW * count : NULL;
     g_scope_bank = scope_count ? data : NULL;
     g_scope_rows = scope_rows;
     g_scope_count = scope_count;
@@ -92,6 +105,7 @@ __attribute__((optimize("Os"))) HcStatus hc_saturn_reticles_open(
     HcSaturnDiscFile file = {0};
     if (!out || (unsigned)edition > HC_PC || !views || views > HC_VIEWS || !storage.data)
         return HC_INVALID_ARGUMENT;
+    g_reticle_colors = NULL;
     g_scope_bank = NULL;
     g_scope_rows = NULL;
     g_scope_count = 0u;
@@ -128,12 +142,18 @@ static __attribute__((optimize("Os"))) HcStatus paint_reticle_tinted(
     const int bottom = dy + (int)frame->height < window->bottom + 1 ? dy + (int)frame->height : window->bottom + 1;
     if (left >= right || top >= bottom) return HC_OK;
     volatile uint16_t *fb = (volatile uint16_t *)JO_VDP1_FB;
+    const uint8_t *colors = g_reticle_colors;
+    const unsigned stride = colors ? 1u : 4u;
     for (int y = top; y < bottom; ++y) {
-        const uint8_t *src = frame->rgba + ((size_t)(y - dy) * frame->width + (size_t)(left - dx)) * 4u;
+        const uint8_t *texel = frame->rgba + ((size_t)(y - dy) * frame->width + (size_t)(left - dx)) * stride;
         volatile uint16_t *pixel = fb + (size_t)y * 512u + left;
-        for (int x = left; x < right; ++x, src += 4, ++pixel) {
+        for (int x = left; x < right; ++x, texel += stride, ++pixel) {
+            const uint8_t *src = colors ? colors + 4u * *texel : texel;
             if (!src[3] || !(src[0] | src[1] | src[2])) continue;
-            const unsigned int old = *pixel;
+            unsigned int old = *pixel;
+#ifdef HC_RENDER_PROBE_SKYBOX
+            if (!old) old = hc_sky_paint_pixel(window,x,y);
+#endif
             if (old && !(old & 0x8000u)) continue;
             unsigned int sr = src[0], sg = src[1], sb = src[2];
             if (state != HC_RETICLE_NEUTRAL) {
@@ -169,9 +189,11 @@ static HcStatus paint_reticle_ally(void *context, const jo_vdp1_window *window)
     return paint_reticle_tinted((const HcSaturnReticle *)context, window, HC_RETICLE_ALLY);
 }
 
-HcStatus hc_saturn_reticle_stage_colored(const HcSaturnReticleLayer *layer, HcWeaponId weapon, uint8_t target_state)
+HcStatus hc_saturn_reticle_stage_colored(const HcSaturnReticleLayer *layer, unsigned weapon, uint8_t target_state)
 {
-    if (!layer || (unsigned)weapon >= HC_WEAPONS) return HC_INVALID_ARGUMENT;
+    if (!layer || weapon >= HC_WEAPONS+HC_HUD_VEHICLES) return HC_INVALID_ARGUMENT;
+    /* A legacy bank has no vehicle HUD. Never substitute a handheld sight. */
+    if (weapon >= HC_WEAPONS && !layer->weapon[weapon].frame.rgba) return HC_OK;
     const HcSaturnReticle *reticle = &layer->weapon[weapon];
     if (!reticle->frame.rgba) return HC_MISSING_SOURCE;
     if ((unsigned)__jo_vdp1_current_window < HC_VIEWS)

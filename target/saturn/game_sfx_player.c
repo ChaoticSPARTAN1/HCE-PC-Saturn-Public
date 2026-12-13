@@ -384,6 +384,17 @@ static HcStatus upload_sound_mode(const HcSaturnSfxPlayer *player, const HcGameS
     return HC_OK;
 }
 
+HcStatus hc_saturn_upload_charge8(const HcSaturnSfxPlayer *source, const HcGameSfxBinding *clip,
+                                  uint32_t destination, uint32_t capacity, jo_sound *sound)
+{
+    bool filtered = false;
+    HcStatus status = upload_sound_mode(source,clip,destination,capacity,UPLOAD_HALF_8,sound,&filtered);
+    if (status != HC_OK) return status;
+    if (!filtered || sound->sample_rate != 11025u || sound->mode != JoSoundMono8Bit)
+        return HC_UNSUPPORTED_VERSION;
+    return HC_OK;
+}
+
 static HcStatus upload_sound(const HcSaturnSfxPlayer *player, const HcGameSfxBinding *binding,
                              uint32_t destination, uint32_t capacity, jo_sound *sound) {
     return upload_sound_mode(player, binding, destination, capacity, UPLOAD_FULL_16, sound, NULL);
@@ -849,6 +860,14 @@ static HcStatus play_weapon_cue(HcSaturnWeaponAudio *audio, const HcSaturnWeapon
         ++scanned;
     }
     if (scanned == starts) {
+        /* Prefer a non-blast voice when sustained fire fills the pool. Never
+           take an engine or charge channel and fall back to the original
+           rotation when all eligible channels are playing detonations. */
+        for (unsigned n = 0; n < starts; ++n) {
+            const unsigned mask = ((1u << parts)-1u) << first;
+            if (!(audio->blast_mask & mask) && !weapon_channels_protected(audio,first,parts)) break;
+            first = (first+1u)%starts;
+        }
         unsigned available = 0;
         while (available < starts && weapon_channels_protected(audio,first,parts)) {
             first = (first+1u)%starts;
@@ -867,6 +886,9 @@ static HcStatus play_weapon_cue(HcSaturnWeaponAudio *audio, const HcSaturnWeapon
         ++audio->replaced;
     }
     const unsigned assigned = ((1u << parts)-1u) << first;
+    audio->blast_mask &= (uint8_t)~assigned;
+    if (cue == &audio->needler_supercombine)
+        audio->blast_mask |= (uint8_t)assigned;
     /* A completed part can be reused while the old cue's tail still plays. */
     for (unsigned i = 0; i < HC_SATURN_WEAPON_CHANNELS; ++i)
         audio->voice_group[i] &= (uint8_t)~assigned;

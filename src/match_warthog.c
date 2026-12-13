@@ -615,7 +615,9 @@ HcStatus hc_match_vehicle_step(HcMatch *match, unsigned slot, const HcActions *a
             car->passenger = (uint8_t)slot;
         }
         actor->velocity = (HcCollisionPoint){0,0,0};
-        actor->pitch = 0;
+        actor->pitch = (seat == HC_VSEAT_DRIVER &&
+                        car->source->chassis.vehicle_class == HC_VCLASS_WARTHOG &&
+                        car->source->driver_cam.valid) ? car->source->driver_cam.pitch_auto_level : 0;
         actor->stance = 0;
         actor->grounded = 0;
         actor->ladder = UINT16_MAX;
@@ -745,8 +747,21 @@ HcStatus hc_match_vehicle_step(HcMatch *match, unsigned slot, const HcActions *a
         }
         actor->yaw = (vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET) ?
             car->motion.turret_yaw : car->motion.yaw;
-        actor->pitch = (vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET) ?
-            car->motion.turret_pitch : (vclass == HC_VCLASS_BANSHEE ? car->motion.pitch : 0);
+        if (vclass == HC_VCLASS_WARTHOG && car->source->driver_cam.valid) {
+            const HcVehicleSeatCamera *cam = &car->source->driver_cam;
+            const int32_t step = car->source->chassis.pitch_step;
+            int32_t pitch = actor->pitch;
+            if (actions->look_y)
+                pitch += (int32_t)actions->look_y * step / HC_AXIS_ONE;
+            else if (ctrl.throttle && step) {
+                int32_t delta = cam->pitch_auto_level - pitch;
+                pitch += delta > step ? step : delta < -step ? -step : delta;
+            }
+            actor->pitch = v_clamp_pitch(pitch, cam->pitch_min, cam->pitch_max);
+        } else {
+            actor->pitch = (vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET) ?
+                car->motion.turret_pitch : (vclass == HC_VCLASS_BANSHEE ? car->motion.pitch : 0);
+        }
     } else if (seat == HC_VSEAT_GUNNER) {
         const HcWarthogRules *cr = &car->source->chassis;
         const HcVehicleSeatCamera *gcam = &car->source->gunner_cam;
@@ -776,8 +791,12 @@ HcStatus hc_match_vehicle_step(HcMatch *match, unsigned slot, const HcActions *a
         const HcMatchBipedRules *biped = &match->config.rules->biped;
         if (actions->look_x)
             actor->yaw = (uint16_t)(actor->yaw - (int32_t)actions->look_x * biped->turn_yaw / HC_AXIS_ONE);
-        if (actions->look_y)
-            actor->pitch = v_clamp_pitch(actor->pitch + (int32_t)actions->look_y * biped->turn_pitch / HC_AXIS_ONE, -12000, 12000);
+        if (actions->look_y) {
+            const HcVehicleSeatCamera *cam = &car->source->passenger_cam;
+            const bool limited = cam->valid && cam->pitch_min < cam->pitch_max;
+            actor->pitch = v_clamp_pitch(actor->pitch + (int32_t)actions->look_y * biped->turn_pitch / HC_AXIS_ONE,
+                                        limited ? cam->pitch_min : -12000, limited ? cam->pitch_max : 12000);
+        }
     }
 
     *consumed = true;
@@ -827,7 +846,8 @@ HC_MW_COLD HcStatus hc_match_warthog_camera_ex(const HcMatch *match, unsigned ac
     const uint16_t cam_yaw = (seat == HC_VSEAT_GUNNER || vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET) ?
         car->motion.turret_yaw : (seat == HC_VSEAT_PASSENGER ? match->actors[actor].yaw : car->motion.yaw);
     const int16_t cam_pitch = (seat == HC_VSEAT_GUNNER || vclass == HC_VCLASS_SCORPION || vclass == HC_VCLASS_TURRET) ?
-        car->motion.turret_pitch : (seat == HC_VSEAT_PASSENGER ? match->actors[actor].pitch :
+        car->motion.turret_pitch : (seat == HC_VSEAT_PASSENGER ||
+        (vclass == HC_VCLASS_WARTHOG && car->source->driver_cam.valid) ? match->actors[actor].pitch :
         (vclass == HC_VCLASS_BANSHEE ? car->motion.pitch : 0));
 
     const HcVehicleSeatCamera *scam = seat_camera_config(car->source, seat);

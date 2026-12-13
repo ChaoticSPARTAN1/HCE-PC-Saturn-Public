@@ -95,6 +95,31 @@ def _sample_model(vehicle_id=0, faces_count=12, has_wheels=False, verts_count=No
 
 
 class VehicleBlenderUnitTests(unittest.TestCase):
+    def test_chassis_rotation_envelope(self):
+        import re
+        source = (Path(__file__).resolve().parents[1] / "src/vehicle_motion.c").read_text(encoding="utf-8")
+        wave = re.search(r"quarter\[\]\s*=\s*\{([^}]+)\}", source)
+        quarter = [int(x) for x in wave.group(1).split(",")]
+        self.assertEqual(len(quarter), 17)
+        self.assertEqual(quarter, sorted(quarter))
+        self.assertTrue(all(x*x+y*y <= 65538**2 for x, y in zip(quarter, reversed(quarter))))
+        self.assertLess((65540/65536)**3, 1+1/4096)
+
+    def test_chassis_supports_use_only_original_rigid_vertices(self):
+        from installer.vehicle_runtime import chassis_supports
+        sample = _sample_model(vehicle_id=5)
+        bank = encode_hybrid_bank({5: sample, 0: _sample_model()})
+        points = chassis_supports(bank)
+        self.assertEqual(set(points), {"HC_SCORPION"})
+        actual = points["HC_SCORPION"]
+        self.assertTrue(0 < len(actual) <= 12)
+        self.assertEqual(len(set(actual)), len(actual))
+        end = sample["part_vert_end"][0]
+        rigid = {(z//16, x//16, y//16) for x, y, z in sample["vertices"][:end]}
+        self.assertLessEqual(set(actual), rigid)
+        with self.assertRaises(SourceError):
+            chassis_supports(bank[:-1])
+
     def test_quantize_patch_clut4_caps_colors_deterministically(self):
         patch = [rgb555_from_float((i / 63.0, ((i * 3) % 64) / 63.0, ((i * 7) % 64) / 63.0, 1.0), False) for i in range(64)]
         q1 = quantize_patch_clut4(patch)

@@ -76,6 +76,9 @@ typedef struct {
 } ViewImpactBatch;
 
 static Impact impacts[IMPACT_LAYERS];
+/* Isolate the two most recent super detonations from rapid contact sparks. */
+static Impact combines[4];
+static unsigned combine_next;
 static SurfaceDecal decals[DECAL_LAYERS];
 static ViewImpactBatch view_batches[HC_VIEWS];
 static uint32_t serial, decal_serial, last_record_tick;
@@ -84,6 +87,8 @@ volatile uint32_t hc_live_weapon_impacts[1+4*HC_VIEWS];
 void hc_saturn_weapon_impacts_reset(void)
 {
     memset(impacts,0,sizeof(impacts));
+    memset(combines,0,sizeof(combines));
+    combine_next = 0;
     memset(decals,0,sizeof(decals));
     memset(view_batches,0,sizeof(view_batches));
     memset((void *)hc_live_weapon_impacts,0,sizeof(hc_live_weapon_impacts));
@@ -194,6 +199,13 @@ void hc_saturn_weapon_impacts_record(unsigned map, uint32_t tick, const HcMatchE
     }
     for (size_t i = 0; i < events->count; ++i) {
         const HcMatchEvent *event = &events->items[i];
+        if (event->kind == HC_MATCH_SUPERCOMBINE) {
+            for (unsigned j = 0; j < 2; ++j) {
+                combines[combine_next++ & 3u] = (Impact){event->position,tick,65536u,
+                    combine_routes[map][j],3u,IMPACT_FLAG_EXPLOSIVE};
+            }
+            continue;
+        }
         /* World-space vehicle cannon / turret / chaingun muzzle flashes. */
         if (event->kind == HC_MATCH_FIRED && event->vehicle_weapon != HC_VEH_WEP_NONE) {
             uint32_t muzzle_scale = 24u; /* 1.5x */
@@ -510,8 +522,8 @@ HcStatus hc_saturn_weapon_impacts_stage(unsigned view, uint32_t tick)
     }
 
     /* 2. Collect transient additive impact spark flashes & explosive fireballs into the same batch. */
-    for (unsigned i = 0; i < IMPACT_LAYERS && batch->impact_count < MAX_VISIBLE_IMPACTS; ++i) {
-        const Impact *impact = &impacts[i];
+    for (unsigned i = 0; i < IMPACT_LAYERS + 4 && batch->impact_count < MAX_VISIBLE_IMPACTS; ++i) {
+        const Impact *impact = i < 4 ? &combines[i] : &impacts[i-4];
         if (!impact->program || tick < impact->tick) continue;
         const ImpactProgram *program = &impact_programs[impact->program-1];
         const uint32_t hold = impact->frame_hold ? impact->frame_hold : 1u;

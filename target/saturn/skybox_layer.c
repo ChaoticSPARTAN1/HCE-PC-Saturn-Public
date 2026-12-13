@@ -13,6 +13,8 @@ enum {
     SKY_NONE = 0xFF,
     SKY_WIDTH = 512,
     SKY_HEIGHT = 256,
+    /* Leave one scanline for NBG0 sampling at the lower bitmap edge. */
+    SKY_LAST_ROW = SKY_HEIGHT - 2,
     SKY_PALETTE_COLORS = 256,
     SKY_PALETTE_BYTES = SKY_PALETTE_COLORS * 2,
     SKY_PIXEL_BYTES = SKY_WIDTH * SKY_HEIGHT,
@@ -48,6 +50,88 @@ static volatile uint32_t sky_pending_tag;
 static volatile uint8_t sky_staged_views = 1u;
 static volatile uint8_t sky_dirty;
 
+static struct { uint16_t yaw; int16_t pitch; } paint_camera[HC_VIEWS];
+
+void hc_sky_paint_camera(unsigned view, uint16_t yaw, int16_t pitch)
+{
+    if (view < HC_VIEWS) {
+        paint_camera[view].yaw = yaw;
+        paint_camera[view].pitch = pitch;
+    }
+}
+
+/* VDP1 sees clear pixels where NBG0 will display the panorama. Read only the
+   source texels underneath luminous ink, using the same scroll as write_lsta. */
+uint16_t hc_sky_paint_pixel(const jo_vdp1_window *w, int x, int y)
+{
+    if (!sky_active) return 0;
+    const unsigned v = w->top == __jo_vdp1_windows[0].top ? 0u : 1u;
+    const unsigned center = (0u - (unsigned)paint_camera[v].yaw) << 9;
+    const unsigned col = ((center + (unsigned)((x - w->center_x) * SKY_ZMX_Q16)) >> 16) & 511u;
+    /* The line-scroll data for the displayed framebuffer starts one scanline earlier. */
+    int row = ((SKY_HORIZON_ROW << 16) - (int)paint_camera[v].pitch * 720 +
+               (y - 1 - w->center_y) * SKY_ZMY_Q16) >> 16;
+    if (row < 0) row = 0;
+    if (row > SKY_LAST_ROW) row = SKY_LAST_ROW;
+    const volatile uint16_t *bitmap = (const volatile uint16_t *)SKY_VRAM_BITMAP_ADDR;
+    const volatile uint16_t *palette = (const volatile uint16_t *)SKY_CRAM_BANK1_ADDR;
+    const unsigned pair = bitmap[(unsigned)row * 256u + (col >> 1)];
+    return palette[(col & 1u) ? pair & 255u : pair >> 8] | 0x8000u;
+}
+
+/* Match the normal half-transparent pass over VDP1. Where the destination
+   is clear, add the luminous CLUT texel to the underlying panorama. */
+__attribute__((optimize("Os"))) HcStatus hc_sky_paint_glow(void *context, const jo_vdp1_window *w)
+{
+    const HcSkyGlow *g = context;
+    const volatile uint16_t *image = (const volatile uint16_t *)(JO_VDP1_VRAM + 8u * (uintptr_t)g->srca);
+    const volatile uint16_t *lut = (const volatile uint16_t *)(JO_VDP1_VRAM + 8u * (uintptr_t)g->lut);
+    volatile uint16_t *fb = (volatile uint16_t *)JO_VDP1_FB;
+    const unsigned dx = ((unsigned)g->tex_width << 16) / g->width;
+    const unsigned dy = ((unsigned)g->tex_height << 16) / g->height;
+    const int x0 = g->left < w->left ? w->left : g->left;
+    const int y0 = g->top < w->top ? w->top : g->top;
+    int right = g->left + g->width, bottom = g->top + g->height;
+    if (right > w->right + 1) right = w->right + 1;
+    if (bottom > w->bottom + 1) bottom = w->bottom + 1;
+    const unsigned u0 = dx * (unsigned)(x0 - g->left) + (dx >> 1);
+    unsigned v = dy * (unsigned)(y0 - g->top) + (dy >> 1);
+    for (int y = y0; y < bottom; ++y, v += dy) {
+        unsigned sy = v >> 16;
+        if (g->flip_y) sy = g->tex_height - 1u - sy;
+        const volatile uint16_t *row = image + sy * (g->tex_width >> 2);
+        /* Each packed word covers four adjacent texels. */
+        unsigned prev = ~0u, packed = 0u;
+        unsigned u = u0;
+        for (int x = x0; x < right; ++x, u += dx) {
+            unsigned sx = u >> 16;
+            if (g->flip_x) sx = g->tex_width - 1u - sx;
+            if ((sx >> 2) != prev) {
+                prev = sx >> 2;
+                packed = row[prev];
+            }
+            const unsigned index = (packed >> (12u - 4u * (sx & 3u))) & 15u;
+            if (!index) continue;
+            const unsigned ink = lut[index];
+            if (!(ink & 0x7fffu)) continue;
+            volatile uint16_t *dst = fb + 512u * (unsigned)y + x;
+            const unsigned old = *dst;
+            if (old) {
+                if (old & 0x8000u)
+                    *dst = (uint16_t)(0x8000u | (((old & 0x7bdeu) + (ink & 0x7bdeu)) >> 1));
+                continue;
+            }
+            const unsigned sky = hc_sky_paint_pixel(w,x,y);
+            unsigned r = (sky & 31u) + (ink & 31u);
+            unsigned green = (sky & 992u) + (ink & 992u);
+            unsigned b = (sky & 31744u) + (ink & 31744u);
+            *dst = (uint16_t)(0x8000u | (r > 31u ? 31u : r) |
+                    (green > 992u ? 992u : green) | (b > 31744u ? 31744u : b));
+        }
+    }
+    return HC_OK;
+}
+
 static SkyWindow capture_window(const jo_vdp1_window *w)
 {
     return (SkyWindow){w->left, w->top, w->right, w->bottom, w->center_x, w->center_y};
@@ -78,7 +162,7 @@ static __attribute__((noinline)) void write_lsta(unsigned views, const uint16_t 
         for (int y = top; y <= bottom; ++y) {
             int32_t clamped = row_q16;
             if (clamped < 0) clamped = 0;
-            else if (clamped > (255 << 16)) clamped = (255 << 16);
+            else if (clamped > (SKY_LAST_ROW << 16)) clamped = (SKY_LAST_ROW << 16);
             lsta[(unsigned)y * 2u + 0u] = (uint32_t)left_x_q16;
             lsta[(unsigned)y * 2u + 1u] = (uint32_t)clamped;
             row_q16 += SKY_ZMY_Q16;

@@ -94,6 +94,14 @@ def _find_host_cc():
 
 
 class GameplayReticlesScopeTests(unittest.TestCase):
+    def test_exact_overlay_palette_or_lossless_fallback(self):
+        from installer.gameplay_reticles import _exact_palette
+        colors = [bytes([x,0,1,255]) for x in range(256)]
+        row = ((0,0,0),(0,0,16,16,b"".join(colors)))
+        self.assertEqual(_exact_palette([row,row]),dict(zip(colors,range(256))))
+        extra = ((0,0,1),(0,0,1,1,bytes([0,0,1,254])))
+        self.assertIsNone(_exact_palette([row,extra]))
+
     def test_rle2_roundtrip_including_long_runs(self):
         w, h = 150, 4
         grid = [
@@ -169,6 +177,79 @@ class GameplayReticlesScopeTests(unittest.TestCase):
             run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
             self.assertEqual(run.returncode, 0, f"C contract failed:\n{run.stdout}\n{run.stderr}")
             self.assertIn("reticle_scope_contracts: PASS", run.stdout)
+
+
+class FlashContractTests(unittest.TestCase):
+    def test_player_flash_banks(self):
+        cc = _find_host_cc()
+        if not cc:
+            self.skipTest("No host C compiler available")
+        hud = (ROOT / "target/saturn/player_hud.c").read_text(encoding="utf-8")
+        logic = hud[hud.index("enum { FLASH_SPLIT_PLANES"):hud.index("static void draw_damage_quadrant")]
+        logic = logic.replace("__attribute__((interrupt_handler))", "")
+        fixture = """
+#include <stdint.h>
+#include <stdbool.h>
+#include <assert.h>
+enum { HC_HUMANS=2 };
+typedef struct {
+    uint8_t screen_flash_ticks[2], screen_flash_max[2];
+    int8_t screen_flash_rgb[2][3];
+} HcSaturnPlayerHud;
+static struct { int top,bottom; } __jo_vdp1_windows[]={{32,111},{120,199}};
+static struct {
+    int16_t flash_rgb[2][3];
+    unsigned arm_views,flash_active;
+    bool flash_hw_on;
+} plane;
+static unsigned JO_VDP2_CLOFEN,JO_VDP2_CLOFSL,HC_FLASH_TIMER_LINE,HC_FLASH_TIMER_MODE;
+static unsigned JO_VDP2_COAR,JO_VDP2_COAG,JO_VDP2_COAB,JO_VDP2_COBR,JO_VDP2_COBG,JO_VDP2_COBB;
+static void __jo_core_restore_scu_mask(void) {}
+""" + logic + """
+int main(void) {
+    HcSaturnPlayerHud h={{6,6},{6,12},{{96,24,-12},{16,44,96}}};
+    plane.arm_views=2;
+    plane.flash_active=flash_colors(&h,2,plane.flash_rgb);
+    assert(plane.flash_active==3);
+    publish_flash();
+    assert(JO_VDP2_CLOFEN==0x41 && !JO_VDP2_CLOFSL);
+    assert(JO_VDP2_COAR==64 && JO_VDP2_COAG==16 && JO_VDP2_COAB==504);
+    assert(JO_VDP2_COBR==5 && JO_VDP2_COBG==14 && JO_VDP2_COBB==32);
+    assert(HC_FLASH_TIMER_MODE && HC_FLASH_TIMER_LINE>111 && HC_FLASH_TIMER_LINE<120);
+    flash_boundary();
+    assert(JO_VDP2_CLOFSL==0x41);
+    for (unsigned i=0;i<2;++i) {
+        h.screen_flash_ticks[i]=0;
+        h.screen_flash_ticks[1-i]=6;
+        plane.flash_active=flash_colors(&h,2,plane.flash_rgb);
+        assert(plane.flash_active==(1u<<(1-i)));
+        publish_flash();
+        assert(!JO_VDP2_CLOFSL);
+        assert(JO_VDP2_COAR==(i ? 64u : 0u) && JO_VDP2_COBB==(i ? 0u : 32u));
+        flash_boundary();
+    }
+    plane.flash_active=0;
+    publish_flash();
+    flash_boundary();
+    assert(!HC_FLASH_TIMER_MODE && !JO_VDP2_CLOFSL && !JO_VDP2_CLOFEN);
+    assert(!JO_VDP2_COAR && !JO_VDP2_COBB && !plane.flash_hw_on);
+    plane.arm_views=1;
+    h.screen_flash_ticks[0]=1;
+    h.screen_flash_max[0]=0;
+    plane.flash_active=flash_colors(&h,1,plane.flash_rgb);
+    publish_flash();
+    assert(JO_VDP2_COAR==96 && JO_VDP2_CLOFEN==0x61 && !HC_FLASH_TIMER_MODE);
+    stop_flash();
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp)/"flash.c", Path(tmp)/"flash.exe"
+            src.write_text(fixture, encoding="utf-8")
+            env = os.environ.copy()
+            env["PATH"] = str(Path(cc).parent) + os.pathsep + env.get("PATH", "")
+            subprocess.run([cc, "-std=c11", "-Wall", "-Werror", str(src), "-o", str(exe)], env=env, check=True)
+            subprocess.run([str(exe)], env=env, check=True)
 
 
 if __name__ == "__main__":

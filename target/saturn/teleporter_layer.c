@@ -84,14 +84,15 @@ static size_t frame_vram_bytes(uint16_t width, uint16_t height, uint8_t format)
 static HcStatus read_disc_index(const HcSaturnDiscFile *file, const uint8_t *p, HcEdition edition,
                                 DiscFrameRow rows[HC_SATURN_TELEPORTER_MAX_FRAMES], unsigned *out_count)
 {
-    if (memcmp(p, "HCTP", 4) != 0 || read_u32(p + 4) != 1u || read_u32(p + 12) != file->bytes)
+    const uint32_t version = read_u32(p + 4);
+    if (memcmp(p, "HCTP", 4) != 0 || (version != 1u && version != 2u) || read_u32(p + 12) != file->bytes)
         return HC_INTEGRITY;
     const uint32_t total_rows = read_u32(p + 8);
     if (!total_rows || total_rows > 2u * HC_SATURN_TELEPORTER_MAX_FRAMES ||
         HCTP_HEADER_BYTES + (size_t)total_rows * HCTP_ROW_BYTES > HC_DISC_SECTOR_BYTES)
         return HC_INTEGRITY;
 
-    uint32_t expected_offset = HC_DISC_SECTOR_BYTES;
+    uint32_t expected_offset = version * HC_DISC_SECTOR_BYTES;
     unsigned matched = 0u;
     for (uint32_t i = 0; i < total_rows; ++i) {
         const uint8_t *r = p + HCTP_HEADER_BYTES + (size_t)i * HCTP_ROW_BYTES;
@@ -132,11 +133,28 @@ static HcStatus read_disc_index(const HcSaturnDiscFile *file, const uint8_t *p, 
     }
     if (expected_offset != file->bytes) return HC_INTEGRITY;
     if (!matched) return HC_MISSING_SOURCE;
+    if (version == 2u) {
+        if (matched <= HC_RECEIVER_ROWS) return HC_INTEGRITY;
+        const unsigned first = matched - HC_RECEIVER_ROWS;
+        for (unsigned i = 0; i < matched; ++i) {
+            const DiscFrameRow *row = &rows[i];
+            if (i < first) {
+                if (row->flags & 12u) return HC_INTEGRITY;
+                continue;
+            }
+            const bool cone = ((i - first) & 1u) != 0;
+            if (row->flags != (cone ? 8u : 4u) ||
+                row->format != HC_TELEPORTER_TEX_CLUT4 ||
+                row->blend != (cone ? HC_TELEPORTER_BLEND_HALF : HC_TELEPORTER_BLEND_OPAQUE) ||
+                memcmp(&row->extent, &rows[first].extent, sizeof(row->extent))) return HC_INTEGRITY;
+        }
+    }
     *out_count = matched;
     return HC_OK;
 }
 
-static HcStatus open_disc_index(HcSaturnDiscFile *file, HcEdition edition, HcBuffer scratch,
+static HcStatus open_disc_index(HcSaturnDiscFile *file, HcEdition edition, unsigned map,
+                                HcSaturnTeleporterLayer *layer, HcBuffer scratch,
                                 DiscFrameRow rows[HC_SATURN_TELEPORTER_MAX_FRAMES], unsigned *count)
 {
     if (!scratch.data || scratch.capacity < HC_DISC_SECTOR_BYTES)
@@ -144,17 +162,44 @@ static HcStatus open_disc_index(HcSaturnDiscFile *file, HcEdition edition, HcBuf
     HcStatus status = hc_saturn_disc_open(file, "TELEPORT.HCT");
     if (status == HC_OK) status = hc_saturn_disc_read(file, 0u, HC_DISC_SECTOR_BYTES, &scratch);
     if (status == HC_OK) status = read_disc_index(file, scratch.data, edition, rows, count);
-    return status;
+    if (status != HC_OK || read_u32((const uint8_t *)scratch.data + 4) == 1u) return status;
+    if (map >= HC_MAPS) return HC_INVALID_ARGUMENT;
+    status = hc_saturn_disc_read(file, HC_DISC_SECTOR_BYTES, HC_DISC_SECTOR_BYTES, &scratch);
+    if (status != HC_OK) return status;
+    const uint8_t *p = scratch.data;
+    if (read_u32(p) != 14u || hc_map_crc32(p+8, HC_DISC_SECTOR_BYTES-8) != read_u32(p+4))
+        return HC_INTEGRITY;
+    unsigned sites = 0;
+    for (unsigned i = 0; i < 14u; ++i) {
+        const uint8_t *r = p+8+i*28u;
+        if (read_u32(r) >= HC_MAPS) return HC_INTEGRITY;
+        if (read_u32(r) != map) continue;
+        if (sites >= HC_RECEIVER_SITES) return HC_INTEGRITY;
+        if (layer) {
+            layer->receivers[sites].exit = (HcCollisionPoint){
+                (int32_t)read_u32(r+4), (int32_t)read_u32(r+8), (int32_t)read_u32(r+12)};
+            layer->receivers[sites].origin = (HcCollisionPoint){
+                (int32_t)read_u32(r+16), (int32_t)read_u32(r+20), (int32_t)read_u32(r+24)};
+        }
+        ++sites;
+    }
+    if (layer) {
+        layer->has_sites = 1;
+        layer->receiver_count = (uint8_t)sites;
+        layer->receiver_extent = rows[*count-HC_RECEIVER_ROWS].extent;
+    }
+    if (!sites) *count -= HC_RECEIVER_ROWS;
+    return HC_OK;
 }
 
-HcStatus hc_saturn_teleporters_budget_disc(HcEdition edition, HcBuffer scratch,
+HcStatus hc_saturn_teleporters_budget_disc(HcEdition edition, unsigned map, HcBuffer scratch,
                                            size_t *bytes, unsigned *sprites)
 {
     if ((unsigned)edition > HC_PC || !bytes || !sprites) return HC_INVALID_ARGUMENT;
     HcSaturnDiscFile file = {0};
     DiscFrameRow rows[HC_SATURN_TELEPORTER_MAX_FRAMES];
     unsigned count = 0u;
-    HcStatus status = open_disc_index(&file, edition, scratch, rows, &count);
+    HcStatus status = open_disc_index(&file, edition, map, NULL, scratch, rows, &count);
     hc_saturn_disc_close(&file);
     if (status != HC_OK) return status;
     size_t total = 0u;
@@ -226,7 +271,7 @@ static void init_layer_defaults(HcSaturnTeleporterLayer *layer, int first_sprite
     layer->ready = true;
 }
 
-HcStatus hc_saturn_teleporters_open_disc(HcSaturnTeleporterLayer *out, HcEdition edition,
+HcStatus hc_saturn_teleporters_open_disc(HcSaturnTeleporterLayer *out, HcEdition edition, unsigned map,
                                          HcBuffer scratch)
 {
     if (!out || out->ready || (unsigned)edition > HC_PC || !scratch.data)
@@ -241,7 +286,7 @@ HcStatus hc_saturn_teleporters_open_disc(HcSaturnTeleporterLayer *out, HcEdition
     const unsigned free_before = jo_sprite_free_memory();
     HcSaturnTeleporterLayer layer = {0};
 
-    HcStatus status = open_disc_index(&file, edition, scratch, rows, &count);
+    HcStatus status = open_disc_index(&file, edition, map, &layer, scratch, rows, &count);
     for (unsigned i = 0; status == HC_OK && i < count; ++i) {
         const DiscFrameRow *row = &rows[i];
         if (scratch.capacity < row->bytes) {
@@ -272,7 +317,7 @@ HcStatus hc_saturn_teleporters_open_disc(HcSaturnTeleporterLayer *out, HcEdition
         return status;
     }
     init_layer_defaults(&layer, first, free_before - jo_sprite_free_memory(),
-                        (uint8_t)count, rows[0].frame_ticks, rows[0].flags, rows[0].extent);
+                        (uint8_t)(count - (layer.receiver_count ? HC_RECEIVER_ROWS : 0u)), rows[0].frame_ticks, rows[0].flags, rows[0].extent);
     *out = layer;
     return HC_OK;
 }
@@ -360,7 +405,18 @@ HcStatus hc_saturn_teleporters_bind_map(HcSaturnTeleporterLayer *layer,
     if (!(layer->flags & HC_TELEPORTER_FLAG_ENTRANCES_ONLY)) {
         for (size_t i = 0; i < count; ++i) {
             const HcCollisionPoint ex = {teleporters[i].exit[0], teleporters[i].exit[1], teleporters[i].exit[2]};
-            add_unique_pad(layer, ex, 1u);
+            if (!layer->has_sites) {
+                add_unique_pad(layer, ex, 1u);
+                continue;
+            }
+            /* Match the gameplay destination exactly, but draw at the authored scenery pivot. */
+            for (unsigned j = 0; j < layer->receiver_count; ++j) {
+                const HcCollisionPoint key = layer->receivers[j].exit;
+                if (ex.x == key.x && ex.y == key.y && ex.z == key.z) {
+                    add_unique_pad(layer, layer->receivers[j].origin, 1u);
+                    break;
+                }
+            }
         }
     }
     return HC_OK;
@@ -436,7 +492,8 @@ HcStatus hc_saturn_teleporters_stage(HcSaturnTeleporterLayer *layer, const HcMat
         uint16_t depth;
         HcStatus status = hc_grenade_billboard(matrix, __jo_vdp1_projection_distance, __jo_vdp1_near_z,
                                                window->center_x, window->center_y,
-                                               pad->position, layer->extent, &rect, &depth);
+                                               pad->position, pad->is_exit_only && layer->receiver_count
+                                                   ? layer->receiver_extent : layer->extent, &rect, &depth);
         if (status == HC_NOT_READY) continue;
         if (status != HC_OK) return status;
         const int x0 = rect.x - window->origin_x;
@@ -472,23 +529,32 @@ HcStatus hc_saturn_teleporters_stage(HcSaturnTeleporterLayer *layer, const HcMat
         const StagedCandidate *c = &nearest[i];
         const HcSaturnTeleporterPad *pad = &layer->pads[c->pad_index];
         const uint32_t step = anim_step + pad->phase;
-        const unsigned fidx = (unsigned)(step % nframes);
-        const bool hflip = pingpong && (((step / nframes) & 1u) != 0u);
-        const HcSaturnTeleporterSprite *spr = &layer->frames[fidx];
-        const jo_vdp1_command command = {
-            .ctrl = (unsigned short)(JO_VDP1_CMD_SCALED_SPRITE | (hflip ? JO_VDP1_H_FLIP : 0u)),
-            .pmod = spr->pmod,
-            .colr = spr->lut,
-            .srca = spr->address,
-            .size = spr->size,
-            .xa = c->x0, .ya = c->y0,
-            .xc = c->x1, .yc = c->y1
-        };
-        const int key = (int)c->depth + __jo_vdp1_depth_bias;
-        HcStatus status = hc_saturn_scene_append(&command,
-            key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
-        if (status != HC_OK) return status;
-        ++emitted;
+        const bool receiver = pad->is_exit_only && layer->receiver_count;
+        const unsigned passes = receiver ? 2u : 1u;
+        if (passes > available - emitted) break;
+        const unsigned fidx = receiver ? nframes + 2u*(step % (HC_RECEIVER_ROWS/2u)) : step % nframes;
+        const bool hflip = !receiver && pingpong && (((step / nframes) & 1u) != 0u);
+        for (unsigned pass = 0; pass < passes; ++pass) {
+            const HcSaturnTeleporterSprite *spr = &layer->frames[fidx+pass];
+            const jo_vdp1_command command = {
+                .ctrl = (unsigned short)(JO_VDP1_CMD_SCALED_SPRITE | (hflip ? JO_VDP1_H_FLIP : 0u)),
+                .pmod = spr->pmod,
+                .colr = spr->lut,
+                .srca = spr->address,
+                .size = spr->size,
+                .xa = c->x0, .ya = c->y0,
+                .xc = c->x1, .yc = c->y1
+            };
+            /* Sort the pad by its front edge to limit floor triangles cutting the base.
+               One world unit is 16 Jo depth units. Keep the cone in front of the pad. */
+            const int radius = receiver ? (layer->receiver_extent.width + 8191) >> 13 : 0;
+            int key = (int)c->depth + __jo_vdp1_depth_bias - radius - (int)pass;
+            if (receiver && key < 3 - (int)pass) key = 3 - (int)pass;
+            HcStatus status = hc_saturn_scene_append(&command,
+                key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
+            if (status != HC_OK) return status;
+            ++emitted;
+        }
     }
     if (staged_count) *staged_count = emitted;
     return HC_OK;

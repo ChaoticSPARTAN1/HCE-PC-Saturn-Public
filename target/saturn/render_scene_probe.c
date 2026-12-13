@@ -106,6 +106,9 @@ static HcBuffer plasma_meter_work;
 #ifdef HC_RENDER_PROBE_STREAM
 #include "disc_io.h"
 #include "render_patch_cache.h"
+#ifdef HC_RELIEF
+#include "relief.h"
+#endif
 #include "render_stream_inputs.h"
 #endif
 
@@ -119,10 +122,17 @@ enum { active_views = HC_RENDER_PROBE_VIEWS };
 #endif
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
 enum { PROBE_COMMAND_CAPACITY = 3072 };
+#ifdef HC_RENDER_PROBE_COMBINED
+static unsigned active_command_budget = PROBE_COMMAND_CAPACITY;
+#endif
 #elif defined(HC_RENDER_PROBE_MAP)
 enum { PROBE_COMMAND_CAPACITY = 4096 };
 #else
 enum { PROBE_COMMAND_CAPACITY = 8192 };
+#endif
+
+#if !defined(HC_RENDER_PROBE_SELECTIVE_MAP) || !defined(HC_RENDER_PROBE_COMBINED)
+#define active_command_budget PROBE_COMMAND_CAPACITY
 #endif
 
 #ifndef HC_RENDER_PROBE_MAP
@@ -627,10 +637,24 @@ static HcStatus read_geometry_sectors(void *file, uint32_t offset, uint32_t byte
 static HcStatus selective_patch_read(void *context, uint32_t offset, uint32_t bytes, HcBuffer *buffer)
 {
     const HcRenderPatchBank *bank = context;
-    if (offset < bank->index_bytes || offset > bank->file_bytes || bytes != HC_MAP_SECTOR_BYTES ||
+    if (offset < bank->index_bytes || offset > bank->file_bytes ||
         bytes > bank->file_bytes - offset || bytes > buffer->capacity)
         return HC_INVALID_ARGUMENT;
     const uint32_t relative = offset - bank->index_bytes;
+    if (bytes == HC_RENDER_PATCH_BYTES) {
+        const uint32_t within = relative % HC_MAP_SECTOR_BYTES;
+        if (within % HC_RENDER_PATCH_BYTES || within + bytes > HC_MAP_SECTOR_BYTES)
+            return HC_INVALID_ARGUMENT;
+        const bool high = relative < patch_high_bytes;
+        const uint32_t start = high ? relative : relative - patch_high_bytes;
+        const uint32_t limit = high ? patch_high_bytes : patch_low_bytes;
+        const uint8_t *data = high ? patch_payload : patch_low_payload;
+        if (!data || start > limit || bytes > limit - start) return HC_INVALID_ARGUMENT;
+        memcpy(buffer->data, data + start, HC_RENDER_PATCH_BYTES);
+        buffer->used = HC_RENDER_PATCH_BYTES;
+        return HC_OK;
+    }
+    if (bytes != HC_MAP_SECTOR_BYTES) return HC_INVALID_ARGUMENT;
     if (relative < patch_high_bytes)
         return resident_patch_read(context, offset, bytes, buffer);
     if (relative - patch_high_bytes >= patch_low_bytes) {
@@ -1379,7 +1403,7 @@ static __attribute__((optimize("Os"), noinline)) HcStatus selective_texture_budg
     {
         size_t tp_bytes = 0u;
         unsigned tp_sprites = 0u;
-        HcStatus tp_status = hc_saturn_teleporters_budget_disc(edition, header, &tp_bytes, &tp_sprites);
+        HcStatus tp_status = hc_saturn_teleporters_budget_disc(edition, map_bank.map_index, header, &tp_bytes, &tp_sprites);
         if (tp_status == HC_OK) {
             sprite_bytes += tp_bytes;
             sprite_ids += tp_sprites;
@@ -2097,6 +2121,18 @@ static __attribute__((optimize("Os"), noinline)) HcStatus cache_remaining_patch_
     }
 #endif
     hc_saturn_patch_cache_set_validated_bytes(&texture_cache, patch_high_bytes + patch_low_bytes);
+#ifdef HC_NEAR32
+    /* These immutable spans have just passed sector and patch validation.
+       Keep the ordinary reader for any partial, unavailable or unaligned span. */
+    if (patch_high_bytes <= texture_cache.validated_ram_bytes &&
+        patch_low_bytes == texture_cache.validated_ram_bytes - patch_high_bytes &&
+        !(patch_high_bytes % HC_MAP_SECTOR_BYTES) &&
+        (!patch_high_bytes || patch_payload) && (!patch_low_bytes || patch_low_payload)) {
+        texture_cache.verified_high = patch_payload;
+        texture_cache.verified_low = patch_low_payload;
+        texture_cache.high_bytes = patch_high_bytes;
+    }
+#endif
 #endif
 #ifdef HC_RENDER_PROBE_MATCH_AUDIO
     /* Match/voice PCM now resides in SCSP. The active stream has its own
@@ -2338,6 +2374,9 @@ static __attribute__((optimize("Os"), noinline)) HcStatus observe_match(const Hc
 #endif
 #ifdef HC_RENDER_PROBE_WEAPON_IMPACTS
     hc_saturn_weapon_impacts_record(hc_render_map_index,match->tick,&events);
+#endif
+#ifdef HC_RELIEF
+    hc_relief_events(&events,match);
 #endif
 #ifdef HC_RENDER_PROBE_TRACERS
 #if defined(HC_RENDER_PROBE_TRACER_VISUAL) && !defined(HC_RENDER_PROBE_TRACER_CONTROL)
@@ -2836,6 +2875,18 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_match_audio(const
             (UINT64_C(1) << physics->body_material) | (UINT64_C(1) << physics->shield_material);
         status = hc_saturn_weapon_audio_prepare_range(&weapon_audio,&source,weapons,
                                                       layout.weapon_begin,layout.weapon_end);
+#if defined(HC_SATURN_CHARGE_AUDIO) && defined(HC_SATURN_MATCH_VOICE_STREAM)
+        /* A full vehicle sound set can exceed the ordinary charge reservation.
+           Retry only the capacity failure. Keep grenade, voice and feedback
+           regions fixed and let the charge loader use the actual remainder. */
+        if (status == HC_CAPACITY && config->plasma_preview &&
+            layout.charge_reserve == HC_CHARGE_DIRECT_HALF_BYTES) {
+            const uint32_t end = layout.feedback_begin - layout.grenade_reserve - HC_CHARGE_DIRECT_8_BYTES;
+            if (end > layout.weapon_end && end < layout.feedback_begin)
+                status = hc_saturn_weapon_audio_prepare_range(&weapon_audio,&source,weapons,
+                                                             layout.weapon_begin,end);
+        }
+#endif
 #ifdef HC_RENDER_PROBE_SHOTGUN
         hc_live_match_audio[11] = status;
         hc_live_match_audio[12] = weapon_audio.resident_bytes;
@@ -2954,10 +3005,23 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
     static HcSweepInterval intervals[96];
     static HcSweepScratch scratch = {.intervals=intervals,.interval_capacity=96,.visit_limit=32768};
     static HcSweepPlaneLength plane_lengths[32];
+#ifdef HC_NEAR32
+    static HcSweepBranch branches[128];
+    static HcSweepPrefix prefixes[HC_SWEEP_PREFIX_COUNT];
+    static HcSweepRayNode ray_nodes[HC_SWEEP_RAY_COUNT];
+#endif
     hc_render_boot_stage = 9;
     load_match_data(&gameplay_map);
     HcStatus status = hc_collision_sweep_cache_lengths(&scratch,&gameplay_map.collision,plane_lengths,
         sizeof(plane_lengths)/sizeof(*plane_lengths));
+#ifdef HC_NEAR32
+    if (status == HC_OK)
+        status = hc_collision_sweep_cache_branches(&scratch,branches,sizeof(branches)/sizeof(*branches));
+    if (status == HC_OK)
+        status = hc_collision_sweep_cache_prefixes(&scratch,prefixes);
+    if (status == HC_OK)
+        status = hc_collision_sweep_cache_rays(&scratch,ray_nodes);
+#endif
     if (status != HC_OK) return status;
 #ifdef HC_RENDER_PROBE_COMBINED
     hc_render_boot_stage = 10;
@@ -3057,7 +3121,7 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
     HcStatus hybrid_status = hc_saturn_vehicles_set_hybrid_bank(&hc_vehicle_hybrid_bank);
     if (hybrid_status != HC_OK) return hybrid_status;
 #endif
-    hc_saturn_vehicles_set_command_budget(PROBE_COMMAND_CAPACITY);
+    hc_saturn_vehicles_set_command_budget(active_command_budget);
     HcStatus vehicle_status = hc_saturn_vehicles_open(gameplay_map.bank.map_index,edition,
         &interactive.game.match,(HcBuffer){actor_scratch,actor_scratch_bytes,0});
     if (vehicle_status != HC_OK) return vehicle_status;
@@ -3115,11 +3179,11 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
 #endif
 #ifdef HC_RENDER_PROBE_TELEPORTERS
     {
-        HcStatus tp_status = hc_saturn_teleporters_open_disc(&teleporter_layer, edition,
+        HcStatus tp_status = hc_saturn_teleporters_open_disc(&teleporter_layer, edition, gameplay_map.bank.map_index,
             (HcBuffer){actor_scratch, actor_scratch_bytes, 0});
         if (tp_status == HC_OK) {
             hc_saturn_teleporters_set_limits(&teleporter_layer, active_views > 1u ? 8u : 12u,
-                HC_SATURN_TELEPORTER_DEFAULT_MAX_DIST_Q16, PROBE_COMMAND_CAPACITY);
+                HC_SATURN_TELEPORTER_DEFAULT_MAX_DIST_Q16, active_command_budget);
             tp_status = hc_saturn_teleporters_bind_map(&teleporter_layer,
                 interactive.game.match.config.teleporters, interactive.game.match.config.teleporter_count);
             if (tp_status != HC_OK) return tp_status;
@@ -3141,7 +3205,7 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
             (HcBuffer){actor_scratch, actor_scratch_bytes, 0});
         if (pf_status == HC_OK) {
             hc_saturn_projectiles_set_limits(&proj_layer, HC_SATURN_PROJ_DEFAULT_PER_VIEW,
-                active_views > 1u ? 8u : 12u, PROBE_COMMAND_CAPACITY);
+                active_views > 1u ? 8u : 12u, active_command_budget);
         } else if (pf_status != HC_MISSING_SOURCE) {
             return pf_status;
         }
@@ -3238,6 +3302,16 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_interactive_match
     HcBuffer *vm_expansion = NULL;
 #ifdef HC_RENDER_PROBE_SELECTIVE_MAP
     if (open_map_expansion()) vm_expansion = &map_expansion;
+#endif
+#ifdef HC_RELIEF
+    /* Allocate optional lighting before the variable-size pose cache. Keep
+       two full-size slots available even on the largest streamed maps. */
+    HcBuffer light_space = vm_expansion ? *vm_expansion : (HcBuffer){0};
+    const size_t reserve = 2u * (HC_VIEWMODEL_SLOT_SOLO_BYTES + HC_DISC_SECTOR_BYTES);
+    if (light_space.capacity >= reserve) light_space.capacity -= reserve;
+    else light_space.capacity = 0;
+    hc_relief_load(map_bank.map_index,patch_bank.patches,&light_space);
+    if (vm_expansion) vm_expansion->used = light_space.used;
 #endif
     const HcSaturnDiscStream vm_stream = {NULL, service_viewmodel_disc, NULL, 4u};
     HcStatus viewmodel_status = hc_saturn_viewmodels_open_banded(
@@ -4074,16 +4148,20 @@ static void stage_viewmodel(unsigned int view)
 }
 #endif
 
-#ifdef HC_RENDER_PROBE_RETICLES
-static bool reticle_viewer_camera(const HcMatch *match, uint8_t viewer,
-                                  HcCollisionPoint *eye_out, HcCollisionPoint *fwd_out)
+#if defined(HC_RENDER_PROBE_RETICLES) && defined(HC_MATCH_WARTHOGS)
+static HcSeatReticle seat_reticle(const HcMatchWarthog *car, HcVehicleSeat seat)
 {
-#ifdef HC_MATCH_WARTHOGS
-    if (hc_match_warthog_camera(match, viewer, eye_out, fwd_out) == HC_OK)
-        return true;
-#endif
-    return hc_match_camera(match, viewer, eye_out) == HC_OK &&
-           hc_match_view_direction(match, viewer, fwd_out) == HC_OK;
+    switch (car->source->chassis.vehicle_class) {
+        case HC_VCLASS_WARTHOG:
+            if (seat == HC_VSEAT_DRIVER) return HC_HUD_HOG_DRIVER;
+            return hc_match_vehicle_weapon_id(car, false) == HC_VEH_WEP_ROCKET_WARTHOG
+                ? HC_HUD_ROCKET_GUNNER : HC_HUD_HOG_GUNNER;
+        case HC_VCLASS_GHOST: return HC_HUD_GHOST;
+        case HC_VCLASS_SCORPION: return HC_HUD_SCORPION;
+        case HC_VCLASS_BANSHEE: return HC_HUD_BANSHEE;
+        case HC_VCLASS_TURRET: return HC_HUD_SHADE;
+        default: return HC_HUD_VEHICLES;
+    }
 }
 #endif
 
@@ -4145,17 +4223,21 @@ static HcStatus world_view(unsigned int view)
 #endif
     jo_3d_push_matrix();
     jo_3d_camera_look_at(&camera);
+#ifdef HC_RELIEF
+    hc_relief_camera((HcCollisionPoint){camera.viewpoint[0]/16,camera.viewpoint[2]/16,
+                    (int32_t)(-(int64_t)camera.viewpoint[1]/16)},
+                    (HcCollisionPoint){(camera.viewpoint[0]-camera.target[0])/8192,
+                    (camera.viewpoint[2]-camera.target[2])/8192,
+                    (camera.target[1]-camera.viewpoint[1])/8192},interactive.game.match.tick,view);
+#endif
     uint16_t base_fov = WORLD_FOV_DEGREES;
     bool in_veh_3p = false;
-#ifdef HC_RENDER_PROBE_INTERACTIVE
-#ifdef HC_MATCH_WARTHOGS
-    {
-        HcVehicleSeat fov_seat = HC_VSEAT_NONE;
-        if (hc_match_vehicle_occupant(&interactive.game.match, (uint8_t)view, &fov_seat) &&
-            fov_seat != HC_VSEAT_PASSENGER)
-            in_veh_3p = true;
-    }
+#if defined(HC_MATCH_WARTHOGS) && (defined(HC_RENDER_PROBE_INTERACTIVE) || defined(HC_RENDER_PROBE_RETICLES))
+    HcVehicleSeat occ_seat = HC_VSEAT_NONE;
+    const HcMatchWarthog *occupied = hc_match_vehicle_occupant(&interactive.game.match, view, &occ_seat);
+    in_veh_3p = occupied && occ_seat != HC_VSEAT_PASSENGER;
 #endif
+#ifdef HC_RENDER_PROBE_INTERACTIVE
     if (active_views > 1u) {
         base_fov = in_veh_3p ? 96u : 90u;
         jo_3d_perspective_angle(base_fov);
@@ -4292,7 +4374,7 @@ static HcStatus world_view(unsigned int view)
         require_or_capacity(hc_saturn_shield_fx_stage_world(&shield_fx, &interactive.game.match, (uint8_t)view, &shield_staged));
     }
 #endif
-#if defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PICKUPS)
+#if defined(HC_RENDER_PROBE_VEHICLES) || defined(HC_RENDER_PROBE_TELEPORTERS) || defined(HC_RENDER_PROBE_PICKUPS) || defined(HC_RENDER_PROBE_RETICLES)
     const HcCollisionPoint source_eye = {camera.viewpoint[0]/16,camera.viewpoint[2]/16,
                                          (int32_t)(-(int64_t)camera.viewpoint[1]/16)};
 #endif
@@ -4380,20 +4462,23 @@ static HcStatus world_view(unsigned int view)
 #endif
 #ifdef HC_RENDER_PROBE_RETICLES
     const HcMatchActor *actor = &interactive.game.match.actors[view];
-    bool in_vehicle_weapon = false;
+    HcSeatReticle mounted = HC_HUD_VEHICLES;
 #ifdef HC_MATCH_WARTHOGS
-    {
-        HcVehicleSeat occ_seat = HC_VSEAT_NONE;
-        if (hc_match_vehicle_occupant(&interactive.game.match, view, &occ_seat) &&
-            occ_seat != HC_VSEAT_PASSENGER)
-            in_vehicle_weapon = true;
-    }
+    if (occupied && occ_seat != HC_VSEAT_PASSENGER)
+        mounted = seat_reticle(occupied, occ_seat);
 #endif
-    const bool hand_weapon = actor->alive && !in_vehicle_weapon;
+    const bool hand_weapon = actor->alive && mounted == HC_HUD_VEHICLES;
     if (actor->alive) {
         uint8_t ret_state = HC_RETICLE_NEUTRAL;
-        HcCollisionPoint eye_pt, aim_dir;
-        if (reticle_viewer_camera(&interactive.game.match, (uint8_t)view, &eye_pt, &aim_dir)) {
+        /* The driver marker is a unit overlay. Only sights track targets.
+           Use the rendered camera, which already includes the seat collision sweep. */
+        if (mounted != HC_HUD_HOG_DRIVER) {
+            const HcCollisionPoint eye_pt = source_eye;
+            const HcCollisionPoint aim_dir = {
+                (camera.target[0]-camera.viewpoint[0])/16,
+                (camera.target[2]-camera.viewpoint[2])/16,
+                (camera.viewpoint[1]-camera.target[1])/16
+            };
             const HcMatch *rm = &interactive.game.match;
             const bool is_teams = rm->config.mode == HC_GAME_CTF ||
                                   rm->config.variant == HC_MODE_CTF ||
@@ -4403,6 +4488,7 @@ static HcStatus world_view(unsigned int view)
                 if (a == view || !rm->actors[a].alive || rm->actors[a].kind == HC_EMPTY) continue;
 #ifdef HC_RENDER_PROBE_ACTORS
 #ifdef HC_MATCH_WARTHOGS
+                if (occupied && (a == occupied->driver || a == occupied->gunner || a == occupied->passenger)) continue;
                 if (!(actor_mask & (1u << a)) && !hc_match_vehicle_occupant(rm, a, NULL)) continue;
 #else
                 if (!(actor_mask & (1u << a))) continue;
@@ -4434,9 +4520,8 @@ static HcStatus world_view(unsigned int view)
                 }
             }
         }
-        const HcWeaponId ret_wid = hand_weapon
-            ? (HcWeaponId)actor->weapons[actor->active_weapon].id
-            : HC_ASSAULT_RIFLE;
+        const unsigned ret_wid = hand_weapon
+            ? actor->weapons[actor->active_weapon].id : HC_WEAPONS + (unsigned)mounted;
         require_or_capacity(hc_saturn_reticle_stage_colored(&reticles, ret_wid, ret_state));
 #ifdef HC_RENDER_PROBE_SHIELD_FX
         if (hand_weapon && actor->zoom_level > 0u) {
@@ -4575,6 +4660,22 @@ static __attribute__((optimize("Os"), noinline)) HcStatus draw_scene(void)
     sequential = sequential && interactive.game.session.phase != HC_SESSION_MENU;
 #endif
 #endif
+#if defined(HC_RENDER_PROBE_SKYBOX) && defined(HC_RENDER_PROBE_INTERACTIVE)
+    uint16_t sky_yaws[HC_VIEWS] = {0, 0};
+    int16_t sky_pitches[HC_VIEWS] = {0, 0};
+    if (interactive.game.session.phase != HC_SESSION_MENU && hc_saturn_skybox_active()) {
+        for (unsigned int v = 0; v < active_views && v < HC_VIEWS; ++v) {
+            jo_camera cam;
+            if (hc_saturn_match_driver_camera(&interactive, (uint8_t)v, &cam) == HC_OK)
+                hc_saturn_skybox_angles_from_camera(&cam, &sky_yaws[v], &sky_pitches[v]);
+            else {
+                sky_yaws[v] = interactive.game.match.actors[v].yaw;
+                sky_pitches[v] = interactive.game.match.actors[v].pitch;
+            }
+            hc_sky_paint_camera(v,sky_yaws[v],sky_pitches[v]);
+        }
+    }
+#endif
     status = sequential ? hc_saturn_scene_begin_views(active_views) : hc_saturn_scene_begin();
     if (status != HC_OK) return status;
 #ifdef HC_RENDER_PROBE_INTERACTIVE
@@ -4617,17 +4718,6 @@ static __attribute__((optimize("Os"), noinline)) HcStatus draw_scene(void)
     metrics = hc_saturn_scene_metrics();
 #if defined(HC_RENDER_PROBE_SKYBOX) && defined(HC_RENDER_PROBE_INTERACTIVE)
     if (interactive.game.session.phase != HC_SESSION_MENU && hc_saturn_skybox_active()) {
-        uint16_t sky_yaws[HC_VIEWS] = {0, 0};
-        int16_t sky_pitches[HC_VIEWS] = {0, 0};
-        for (unsigned int v = 0; v < active_views && v < HC_VIEWS; ++v) {
-            jo_camera cam;
-            if (hc_saturn_match_driver_camera(&interactive, (uint8_t)v, &cam) == HC_OK)
-                hc_saturn_skybox_angles_from_camera(&cam, &sky_yaws[v], &sky_pitches[v]);
-            else {
-                sky_yaws[v] = interactive.game.match.actors[v].yaw;
-                sky_pitches[v] = interactive.game.match.actors[v].pitch;
-            }
-        }
         hc_saturn_skybox_stage(active_views, sky_yaws, sky_pitches, metrics.completed);
     }
 #endif
@@ -4707,6 +4797,22 @@ static __attribute__((optimize("Os"), noinline)) HcStatus draw_scene(void)
     hc_render_second_eye[1] = second_observations;
 #endif
 #ifdef HC_RENDER_PROBE_STREAM
+#ifdef HC_NEAR32
+    /* Repeatedly scanning more patches than fit will evict the entire
+       previous frame on a FIFO. Recycle a batch window under pressure,
+       moving it between frames so an old camera cannot pin stale slots. */
+    if (texture_cache.slots && !texture_cache.resident) {
+        const uint32_t delta=texture_cache.evictions-texture_cache.previous_evictions;
+        texture_cache.previous_evictions=texture_cache.evictions;
+        const uint32_t slots=texture_cache.slots;
+        if (delta>=slots) texture_cache.reuse_window=1u;
+        else if (delta<=(slots>>1)) texture_cache.reuse_window=0u;
+        if (texture_cache.reuse_window) {
+            uint32_t cursor=texture_cache.cursor+((slots+15u)>>4);
+            texture_cache.cursor=cursor>=slots ? cursor-slots : cursor;
+        }
+    }
+#endif
     hc_render_benchmark[13] = texture_cache.uploads;
     hc_render_benchmark[14] = texture_cache.sector_reads;
     hc_render_benchmark[15] = texture_cache.evictions;
@@ -4848,10 +4954,17 @@ static __attribute__((optimize("Os"), noinline)) void start_frontend_match(void)
     capture_ready = 0;
     require(hc_game_input_init(&game->controls, &game->session, &front_policy));
     jo_set_displayed_screens(JO_NBG0_SCREEN | JO_SPRITE_SCREEN);
-    size_t arena_bytes = hc_saturn_scene_workspace(PROBE_COMMAND_CAPACITY);
+#ifdef HC_RENDER_PROBE_SELECTIVE_MAP
+    /* The elevated Death Island exit can fill the 3072-command world staging
+       area before the last visible pages. Only that map trades mesh cache for space. */
+    active_command_budget = options->map == 17u ? 5120u : PROBE_COMMAND_CAPACITY;
+#endif
+    size_t arena_bytes = hc_saturn_scene_workspace(active_command_budget);
     if (!front_scene_enabled) {
-        require(hc_saturn_scene_enable((void *)JO_WORK_RAM_LOW, arena_bytes, PROBE_COMMAND_CAPACITY));
+        require(hc_saturn_scene_enable((void *)JO_WORK_RAM_LOW, arena_bytes, active_command_budget));
         front_scene_enabled = true;
+    } else {
+        require(hc_saturn_scene_resize_idle(arena_bytes, active_command_budget));
     }
     combined_map = options->map;
     active_views = options->roster.humans;

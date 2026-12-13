@@ -363,6 +363,7 @@ class VehiclePhase4Tests(unittest.TestCase):
             track_path="camera\\banshee_driver_loose", cam_pos=(-2.93, 0.0, 1.18),
             secondary=True,
         )
+        hog["driver"]["pitch_auto_level"] = -0.3141592741012573
         maps_meta = []
         report_maps = []
         for idx, (name, edition) in enumerate(MAPS):
@@ -411,7 +412,10 @@ class VehiclePhase4Tests(unittest.TestCase):
         self.assertIn(".driver_cam = {.pivot = {0,0,0}, .track = &vehicle_cam_track_0,", text)
         self.assertIn(".gunner_cam = {.pivot = {-14680,0,53281}, .track = &vehicle_cam_track_0,", text)
         self.assertIn(".passenger_cam = {.pivot = {4719,-10420,52822}, .track = NULL,", text)
-        self.assertIn(".third_person = 0, .valid = 1}", text)
+        self.assertIn(".third_person = 0, .valid = 1, .pitch_auto_level = 0}", text)
+        self.assertIn(".third_person = 1, .valid = 1, .pitch_auto_level = -3277}", text)
+        del hog["driver"]["pitch_auto_level"]
+        self.assertNotIn(".pitch_auto_level = -3277", warthog_drive_header(report, maps_meta).decode("ascii"))
         self.assertNotIn("-148767", text)
 
         # Warthog / Rocket Warthog without gunner seat must fail closed

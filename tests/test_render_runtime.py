@@ -823,5 +823,128 @@ class RenderRuntimeTests(unittest.TestCase):
         self.assertGreater(avg_b, avg_r + 20, "Ocean water must stay cool blue-teal")
 
 
+class TextureTransferTests(unittest.TestCase):
+    def test_sequential_vram_runs(self):
+        from pathlib import Path
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("No host C compiler available")
+        root = Path(__file__).resolve().parents[1]
+        target = root / "target/saturn"
+        header = (target / "render_patch_cache.h").read_text()
+        source = (target / "render_patch_cache.c").read_text()
+        bank = (root / "src/render_patch_bank.c").read_text()
+        code = """
+#include "hc/render_patch_bank.h"
+#include <string.h>
+#include <stdbool.h>
+#include <assert.h>
+typedef HcStatus (*HcSaturnMapRead)(void *, uint32_t, uint32_t, HcBuffer *);
+enum { S=32, N=84, B=HC_RENDER_PATCH_BYTES, K=HC_MAP_SECTOR_BYTES };
+static uint8_t memory[S*B], payload[4*K];
+static unsigned copies, fail_offset=UINT32_MAX;
+#define JO_VDP1_VRAM ((uintptr_t)memory)
+static void jo_dma_copy(const void *src,void *dst,unsigned n) {
+    assert((uint8_t *)dst>=memory && (uint8_t *)dst+n<=memory+sizeof(memory) && n<=K);
+    memcpy(dst,src,n);
+    ++copies;
+}
+static uint32_t be32(const uint8_t *p) { (void)p; assert(0); return 0; }
+static HcStatus read_bytes(void *ctx,uint32_t offset,uint32_t n,HcBuffer *buf) {
+    assert(offset+n<=sizeof(payload) && n<=buf->capacity);
+    if (offset==fail_offset) return HC_IO_ERROR;
+    memcpy(buf->data,(uint8_t *)ctx+offset,n);
+    buf->used=n;
+    return HC_OK;
+}
+HcStatus hc_render_patch_validate_sector(const HcRenderPatchBank *b,uint32_t off,const void *p,size_t n) {
+    assert(n==K && !memcmp(payload+off,p,n)); return HC_OK;
+}
+HcStatus hc_render_patch_validate(const HcRenderPatch *p,const void *data,size_t n) {
+    assert(n==B && !memcmp(payload+p->sector_offset+p->patch_offset,data,n)); return HC_OK;
+}
+"""
+        code += header[header.index("typedef struct {"):header.index("size_t hc_saturn_patch_cache_workspace")]
+        code += bank[bank.index("HcStatus hc_render_patch_at("):bank.index("HcStatus hc_render_patch_validate_sector(")]
+        code += source[source.index("enum {\n    PATCH_WORKSPACE"):source.index("#ifdef HC_RENDER_WORLD_CLIP\n#include")]
+        code += source[source.index("static inline int needed("):source.index("static inline int proxy(")]
+        code += source[source.index("typedef struct { uint32_t first, count; }"):source.index("HC_PATCH_COLD HcStatus hc_saturn_patch_cache_prefill")]
+        code += """
+int main(void) {
+    uint8_t sector[K], needed_bits[(N+7)/8]={0};
+    uint16_t slots[S],lookup[N];
+    memset(slots,255,sizeof(slots)); memset(lookup,255,sizeof(lookup));
+    HcRenderPatchBank bank={.index=payload,.patches=N,.sector_crc=1};
+    HcSaturnPatchCache cache={.bank=&bank,.sector=sector,.slots=S,.slot_patch=slots,
+        .patch_slot=lookup,.needed=needed_bits,.read=read_bytes,.read_context=payload,
+        .validated_ram_bytes=3*K,.sector_offset=UINT32_MAX};
+    for (unsigned i=0;i<N;++i)
+        memset(payload+(i/21)*K+(i%21)*B,i+1,B);
+    PatchRun run={0};
+    for (unsigned i=0;i<S;++i) assert(load_patch(&cache,i,&run)==HC_OK);
+    flush_run(&cache,&run);
+    assert(copies==2 && cache.cursor==0);
+    needed_bits[0]=4; /* protect slot 2 */
+    for (unsigned i=S;i<40;++i) assert(load_patch(&cache,i,&run)==HC_OK);
+    fail_offset=(40/21)*K+(40%21)*B;
+    assert(load_patch(&cache,40,&run)==HC_IO_ERROR);
+    flush_run(&cache,&run);
+    assert(lookup[40]==HC_RENDER_NO_PATCH && slots[2]==2 && copies==4);
+    assert(load_patch(&cache,41,&run)==HC_OK);
+    assert(load_patch(&cache,64,&run)==HC_OK); /* first unverified sector */
+    assert(!run.count && copies==6 && cache.sector_reads==1);
+    for (unsigned i=0;i<S;++i) {
+        unsigned id=slots[i];
+        assert(id<N && lookup[id]==i);
+        assert(!memcmp(memory+i*B,payload+(id/21)*K+(id%21)*B,B));
+    }
+#ifdef HC_NEAR32
+    /* Exercise both sides of every sector-aligned split. The ordinary
+       reader is unavailable throughout the verified part of the test. */
+    for (unsigned split=0; split<=3; ++split) {
+        uint8_t high[3*K], low[3*K];
+        memcpy(high,payload,split*K);
+        memcpy(low,payload+split*K,(3-split)*K);
+        cache.verified_high=split ? high : NULL;
+        cache.verified_low=split<3 ? low : NULL;
+        cache.high_bytes=split*K;
+        cache.read=NULL;
+        cache.cursor=0;
+        memset(slots,255,sizeof(slots));
+        memset(lookup,255,sizeof(lookup));
+        memset(needed_bits,0,sizeof(needed_bits));
+        for (unsigned id=0; id<63; ++id) {
+            assert(load_patch(&cache,id,&run)==HC_OK);
+            if ((id&7)==7 || id==62) {
+                flush_run(&cache,&run);
+                for (unsigned i=0;i<S;++i) if(slots[i]!=HC_RENDER_NO_PATCH) {
+                    unsigned active=slots[i];
+                    assert(active<N && lookup[active]==i);
+                    assert(!memcmp(memory+i*B,payload+(active/21)*K+(active%21)*B,B));
+                }
+            }
+        }
+        cache.read=read_bytes;
+        fail_offset=3*K;
+        assert(load_patch(&cache,63,&run)==HC_IO_ERROR);
+        assert(lookup[63]==HC_RENDER_NO_PATCH);
+    }
+#endif
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp)/"transfer.c", Path(tmp)/"transfer.exe"
+            src.write_text(code,encoding="utf-8")
+            subprocess.run([cc,"-std=c11","-O2","-I",str(root/"include"),str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+            subprocess.run([cc,"-std=c11","-O2","-DHC_NEAR32","-I",str(root/"include"),str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

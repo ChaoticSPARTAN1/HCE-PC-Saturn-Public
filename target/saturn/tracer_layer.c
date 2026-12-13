@@ -3,6 +3,9 @@
 #include "disc_io.h"
 #include "hc/map_bank.h"
 #include "tracer_layer.h"
+#ifdef HC_RENDER_PROBE_SKYBOX
+#include "skybox_layer.h"
+#endif
 #include "scene_transaction.h"
 
 typedef struct { unsigned hold_us, transition_us; int32_t half_width; uint8_t rgba[4]; } SniperState;
@@ -1832,6 +1835,12 @@ HcStatus hc_saturn_projectiles_stage(const HcSaturnProjectileLayer *layer, const
         if (desired > emit_cap) emit_cap = desired < max_allowed ? desired : max_allowed;
     }
 
+#ifdef HC_RENDER_PROBE_SKYBOX
+    /* Bound extra hardware synchronization. Keep trails, smoke, distant
+       overflow and other formats on their normal VDP1 path. */
+    static HcSkyGlow heads[HC_VIEWS][2];
+    unsigned head_count = 0;
+#endif
     unsigned emitted = 0u;
     const unsigned lists_n[2] = {other_count, flame_count};
     const StagedProjectile *lists[2] = {other_list, flame_list};
@@ -1856,6 +1865,28 @@ HcStatus hc_saturn_projectiles_stage(const HcSaturnProjectileLayer *layer, const
             command.srca = spr->address;
             command.size = spr->size;
             const int key = (int)c->depth + __jo_vdp1_depth_bias;
+#ifdef HC_RENDER_PROBE_SKYBOX
+            if (!c->is_streak && l == 0u && head_count < 2u && hc_saturn_skybox_active() &&
+                spr->pmod == proj_pmod(HC_PROJ_TEX_CLUT4,HC_PROJ_BLEND_HALF)) {
+                bool luminous = false;
+                for (unsigned j = HC_PROJ_VISUAL_PLASMA_PISTOL_TAP; j <= HC_PROJ_VISUAL_FUEL_ROD; ++j) {
+                    const HcSaturnProjectileSlotState *slot = &layer->slots[j];
+                    if (slot->ready && slot->first_frame == c->sprite_index) luminous = true;
+                }
+                const int width = c->xc - c->xa + 1, height = c->yc - c->ya + 1;
+                if (luminous && width > 0 && width <= 36 && height > 0 && height <= 36) {
+                    HcSkyGlow *g = &heads[view][head_count++];
+                    *g = (HcSkyGlow){(int16_t)(c->xa + window->origin_x), (int16_t)(c->ya + window->origin_y),
+                        spr->address, spr->lut, (uint8_t)width, (uint8_t)height,
+                        (uint8_t)((spr->size >> 8) * 8u), (uint8_t)spr->size, 0u, 0u};
+                    HcStatus glow = hc_saturn_scene_paint(hc_sky_paint_glow,g,
+                        key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
+                    if (glow != HC_OK) return glow;
+                    ++emitted;
+                    continue;
+                }
+            }
+#endif
             HcStatus status = hc_saturn_scene_append(&command,
                 key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
             if (status != HC_OK) return status;

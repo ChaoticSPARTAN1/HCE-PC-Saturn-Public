@@ -214,6 +214,72 @@ static void test_v1_compat_and_fail_closed(void)
     assert(staged == 0u);
 }
 
+static void test_seat_layout_and_bounds(void)
+{
+    uint8_t bank[2048] = {0}, storage_mem[2048];
+    HcSaturnReticleLayer ret = {0};
+    HcBuffer storage = {storage_mem, sizeof(storage_mem), 0u};
+    const unsigned total = 58, pixels = 12 + total*16;
+    memcpy(bank, "HCHR", 4);
+    put_u16(bank + 4, 2);
+    put_u16(bank + 6, total);
+    put_u32(bank + 8, pixels + total*4);
+    unsigned i=0;
+    for (unsigned ed=0; ed<2; ++ed)
+        for (unsigned split=0; split<2; ++split)
+            for (unsigned slot=0; slot<(ed ? 17u : 14u); ++slot) {
+                if (!ed && (slot==8 || slot==9)) continue;
+                uint8_t *row=bank+12+i*16;
+                row[0]=ed; row[1]=split; row[2]=slot;
+                put_u16(row+8,1); put_u16(row+10,1);
+                put_u32(row+12,pixels+i*4);
+                bank[pixels+i*4]=(uint8_t)(1+ed*64+split*32+slot);
+                ++i;
+            }
+    assert(i==total);
+    g_disc_blob=bank; g_disc_bytes=pixels+total*4;
+    for (unsigned ed=0; ed<2; ++ed)
+        for (unsigned split=0; split<2; ++split) {
+            assert(hc_saturn_reticles_open(&ret,(HcEdition)ed,split+1,storage)==HC_OK);
+            for (unsigned slot=0; slot<17; ++slot) {
+                const unsigned expected_ed=ed || slot==8 || slot==9 || slot>=14;
+                assert(ret.weapon[slot].frame.rgba);
+                assert(ret.weapon[slot].frame.rgba[0]==1+expected_ed*64+split*32+slot);
+            }
+        }
+    /* Version 3 preserves the layout but indexes an exact RGBA table. */
+    uint8_t indexed[2048]={0};
+    const unsigned start = pixels+1024;
+    memcpy(indexed,bank,pixels);
+    put_u16(indexed+4,3);
+    put_u32(indexed+8,start+total);
+    for (unsigned n=0; n<total; ++n) {
+        put_u32(indexed+12+n*16+12,start+n);
+        indexed[start+n]=(uint8_t)(255-n);
+        indexed[pixels+4*(255-n)+2]=248;
+        indexed[pixels+4*(255-n)+3]=255;
+    }
+    g_disc_blob=indexed; g_disc_bytes=start+total;
+    setup_solo_window();
+    assert(hc_saturn_reticles_open(&ret,HC_PC,1,storage)==HC_OK);
+    memset(hc_host_vdp1_fb,0,sizeof(hc_host_vdp1_fb));
+    assert(hc_saturn_reticle_stage_colored(&ret,HC_WEAPONS+HC_HUD_ROCKET_GUNNER,HC_RETICLE_NEUTRAL)==HC_OK);
+    flush_paints();
+    assert(hc_host_vdp1_fb[111*512+160]==0xfc00u);
+    put_u32(indexed+12+12,start-1);
+    assert(hc_saturn_reticles_open(&ret,HC_PC,1,storage)==HC_INTEGRITY);
+    put_u32(indexed+12+12,start+total);
+    assert(hc_saturn_reticles_open(&ret,HC_PC,1,storage)==HC_INTEGRITY);
+    g_disc_blob=bank; g_disc_bytes=pixels+total*4;
+    bank[12+8*16+2]=1;
+    assert(hc_saturn_reticles_open(&ret,HC_XBOX,1,storage)==HC_INTEGRITY);
+    bank[12+8*16+2]=10;
+    put_u32(bank+12+8*16+12,g_disc_bytes-3);
+    assert(hc_saturn_reticles_open(&ret,HC_XBOX,1,storage)==HC_INTEGRITY);
+    g_disc_bytes=8;
+    assert(hc_saturn_reticles_open(&ret,HC_PC,2,storage)==HC_INTEGRITY);
+}
+
 static void test_scope_rendering_and_states(void)
 {
     uint8_t bank[4096], storage_mem[4096];
@@ -396,6 +462,7 @@ int main(int argc, char **argv)
                                   atoi(argv[8]), atoi(argv[9]));
     }
     test_v1_compat_and_fail_closed();
+    test_seat_layout_and_bounds();
     test_scope_rendering_and_states();
     test_corrupt_scope_trailers_fail_closed();
     puts("reticle_scope_contracts: PASS");

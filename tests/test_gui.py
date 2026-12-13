@@ -1,10 +1,13 @@
 """Unit tests for installer GUI branding, setup fields, and build progress handling."""
 
+import hashlib
+import json
 from pathlib import Path
 import queue
+import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from installer.dependencies import SETUP_PATHS
 from installer.gui import BUILD_STAGE_DETAILS, SETUP_FIELDS, STAGE_MESSAGES, InstallerWindow
@@ -69,6 +72,7 @@ class InstallerGuiTests(unittest.TestCase):
                 "map_count": 19,
                 "manifest": {"files": []},
                 "features": {
+                    "relief": True,
                     "plasma": True,
                     "weapon_effects": True,
                     "impact_effects": True,
@@ -89,8 +93,49 @@ class InstallerGuiTests(unittest.TestCase):
         self.assertEqual(window.progress["maximum"], 5)
         self.assertEqual(window.progress["value"], 5)
         self.assertIn("19 maps", window.message.get())
+        self.assertIn("experimental lighting", window.detail.get())
         self.assertIn("plasma weapons", window.detail.get())
         self.assertIn("drivable vehicles", window.detail.get())
+
+    def test_lighting_selection_and_prepared_receipt(self):
+        work = ROOT / ".private/build"
+        work.mkdir(parents=True, exist_ok=True)
+        for relief, saved_relief, altered in (
+            (True, True, False), (False, False, False),
+            (True, False, False), (False, True, False), (True, True, True),
+        ):
+            with self.subTest(relief=relief, saved=saved_relief, altered=altered), tempfile.TemporaryDirectory(dir=work) as tmp:
+                window = self._headless_window()
+                window.project_root = Path(tmp)
+                window.build_button = Mock()
+                catalogue = {"extraction_manifest_sha256": "b" * 64, "sources": [
+                    {"key": "xbox:beavercreek", "path": str(Path(tmp) / "beavercreek.map")}]}
+                reports = {"relief/MANIFEST.json": "c" * 64} if saved_relief else {}
+                result = {"map_count": 19, "ladder_map_count": 12, "reports": reports}
+                data = json.dumps({**result, "map_count": 1} if altered else result).encode()
+
+                def prepare(**kwargs):
+                    output = kwargs["output"]
+                    output.mkdir(parents=True)
+                    (output / "GAME_DATA.json").write_bytes(data)
+                    return result
+
+                with (patch("installer.gui.world_dependencies", return_value={}),
+                      patch("installer.gui.decoder_tools", return_value={}),
+                      patch("installer.game_data.prepare_game_data", side_effect=prepare) as cook):
+                    window.convert_worker(catalogue, "backup.iso", relief)
+                self.assertIs(cook.call_args.kwargs["relief"], relief)
+                self.assertEqual(cook.call_args.kwargs["extraction_manifest"], Path(tmp) / "EXTRACTION.json")
+                window.drain()
+                if relief != saved_relief or altered:
+                    self.assertIsNone(window.prepared)
+                    self.assertIn("INTEGRITY", window.message.get())
+                    continue
+                self.assertEqual(window.prepared, (cook.call_args.kwargs["output"], hashlib.sha256(data).hexdigest()))
+                self.assertIn("experimental lighting" if relief else "standard lighting", window.message.get())
+                window.relief_changed()
+                self.assertIsNone(window.prepared)
+                window.build_button.configure.assert_called_once_with(state="disabled")
 
     def test_drain_updates_build_stage_progress_and_cancellation(self):
         window = self._headless_window()

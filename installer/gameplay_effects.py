@@ -424,6 +424,21 @@ class _Effects:
                    "projectile": trigger["projectile"]["name"],
                    "projectiles_between_contrails": _scalar(trigger["tag_fields"], "projectiles between contrails"),
                    "creation": self.effect(projectile["creation"]), "attachments": attachments}
+            if name == "needler":
+                # Follow this edition's actual multiplayer projectile.
+                from .source_world import _dependency
+                proj = self.reader.tag(trigger["projectile"]["datum"])
+                if not proj or proj.name != row["projectile"] or proj.group_name != "proj":
+                    raise SourceError("INTEGRITY", "Needler projectile reference differs")
+                field = fields(self.definitions, "Projectile")["super detonation"][0]
+                datum = _dependency(self.reader, proj.address + field)
+                visual = _effect_visual(self.reader, self.definitions, datum)
+                if not visual:
+                    raise SourceError("MISSING_SOURCE", "Needler super detonation effect missing")
+                row["supercombine"] = self.effect(visual)
+                for event in row["supercombine"]["events"]:
+                    event["systems"] = [self._system(part, retain_shading=True)
+                                        for part in event["parts"] if part["class"] == "pctl"]
             if surface:
                 row["impacts"] = [{"material": item["material"],
                                    "response": self._material_response(item["source_fields"]),

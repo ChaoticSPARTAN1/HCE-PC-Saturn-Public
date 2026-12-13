@@ -160,6 +160,33 @@ class TeleporterFxTests(unittest.TestCase):
             self.assertEqual(row["format"], FORMAT_CLUT4)
             self.assertEqual(row["blend"], BLEND_HALF)
 
+    def test_receiver_pairs_and_positions(self):
+        from installer.gameplay_teleporter_fx import (
+            BLEND_OPAQUE, FLAG_RECEIVER_BASE, FLAG_RECEIVER_CONE, RECEIVER_ROWS,
+        )
+        # Structural fixtures only, with unique spawn keys and noncoincident pivots.
+        sites = [dict(map=j, exit=(1, 2, 3), position=(2, 4, 6)) for j in range(14)]
+        first = _make_frame(0)
+        frames = [first] + [dict(first, frame=j+1,
+                         flags=FLAG_RECEIVER_CONE if j%2 else FLAG_RECEIVER_BASE,
+                         blend=BLEND_HALF if j%2 else BLEND_OPAQUE)
+                         for j in range(RECEIVER_ROWS)]
+        data = encode_teleporter_pack([(0, frames), (1, frames)], sites)
+        result = verify_teleporter_pack(data)
+        self.assertEqual(result["version"], 2)
+        self.assertEqual(result["sites"][4], (4,1,2,3,2,4,6))
+        self.assertEqual(result["rows"][0]["offset"], SECTOR_BYTES*2)
+        for off in (SECTOR_BYTES + 8, HEADER.size + ROW.size + 11, HEADER.size + 2*ROW.size + 9):
+            damaged = bytearray(data)
+            damaged[off] ^= 1
+            with self.assertRaises(SourceError):
+                verify_teleporter_pack(damaged)
+        for bad in (sites[:-1], sites[:-1]+sites[:1], sites[:-1]+[dict(sites[-1],map=19)]):
+            with self.assertRaises(SourceError):
+                encode_teleporter_pack([(0, frames), (1, frames)], bad)
+        with self.assertRaises(SourceError):
+            encode_teleporter_pack([(0,frames[:-1]), (1,frames)], sites)
+
     def test_verify_rejects_corrupt_crc_header_and_bounds(self):
         xbox = [_make_frame(0, seed=1)]
         pc = [_make_frame(0, seed=2)]

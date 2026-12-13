@@ -1,4 +1,5 @@
 #include "world_clip.h"
+#include "surface_light.h"
 
 #include <assert.h>
 #include <string.h>
@@ -87,8 +88,136 @@ static void expect_quad_fan_textures(const uint8_t *original, const HcSaturnClip
     }
 }
 
+#ifdef HC_NEAR32
+/* Evaluate each shared node from scratch, independent of the incremental
+   span stepping, packed byte offsets and fetch paths in the renderer. */
+static unsigned reference_node(unsigned x, unsigned y, const HcSaturnPatchCoordinate c[4],
+                               const uint8_t depth[4], unsigned axis)
+{
+    const unsigned weights[4]={(4-x)*(4-y), x*(4-y), x*y, (4-x)*y};
+    unsigned numerator=0,denominator=0;
+    for (unsigned j=0;j<4;++j) {
+        const unsigned weight=weights[j]*depth[j];
+        numerator+=weight*(axis ? c[j].c : c[j].b);
+        denominator+=weight;
+    }
+    const unsigned q=numerator*2048u/denominator;
+    return q>=262144u ? 262143u : q;
+}
+
+static void check_projection(void)
+{
+    uint8_t source[2048],guarded[1026];
+    for (unsigned i=0;i<sizeof(source);++i) source[i]=(uint8_t)(11u*i+(i>>6));
+    uint32_t seed=212u;
+    for (unsigned n=0;n<160;++n) {
+        uint8_t depth[4];
+        HcSaturnPatchCoordinate c[4];
+        for (unsigned j=0;j<4;++j) {
+            seed=seed*1664525u+1013904223u;
+            c[j].b=n<2 ? n*128u : ((seed>>8)%129);
+            c[j].c=n<4 ? (n&1u)*128u : ((seed>>16)%129);
+            depth[j]=n<8 ? (j==0 ? 1 : 255) : 1+seed%255u;
+        }
+        if (n%7u==0u) { c[3]=c[2]; depth[3]=depth[2]; }
+        for (unsigned side=32;side<=64;side*=2)
+        for (unsigned shape=16;shape<=64;shape*=2) {
+            if (side==32 && shape!=32) continue;
+            const unsigned width=shape==64 ? 64 : 32, height=shape==16 ? 64 : 32;
+            const unsigned dxs=width/4, dys=height/4, limit=1+width*height/2;
+            guarded[0]=0x5a; guarded[limit]=0xa5;
+            hc_saturn_world_clip_projective(source,c,guarded+1,side,depth,shape);
+            assert(guarded[0]==0x5a && guarded[limit]==0xa5);
+            for (unsigned y=0;y<height;++y) for (unsigned x=0;x<width;++x) {
+                unsigned s=(x%dxs)*2+1,t=(y%dys)*2+1;
+                unsigned index=0;
+                for (unsigned axis=0;axis<2;++axis) {
+                    unsigned sum=0;
+                    for (unsigned j=0;j<4;++j) {
+                        unsigned dx=j&1u,dy=j>>1;
+                        sum+=(dx?s:2*dxs-s)*(dy?t:2*dys-t)*(reference_node(x/dxs+dx,y/dys+dy,c,depth,axis)>>(shape!=32));
+                    }
+                    const unsigned texel=sum/(67108864u/side);
+                    assert(texel<side);
+                    index+=axis ? side*texel : texel;
+                }
+                unsigned want=source[index/2]>>((index&1)?0:4);
+                unsigned got=guarded[1+y*(width/2)+x/2]>>((x&1)?0:4);
+                assert((got&15u)==(want&15u));
+            }
+        }
+    }
+}
+
+static void check_near_coordinates(void)
+{
+    uint8_t src[2048], result[512];
+    for (unsigned i=0;i<2048;++i) src[i]=(uint8_t)((i*137u)^(i>>3));
+    uint32_t seed=112;
+    for (unsigned n=0;n<1024;++n) {
+        const unsigned quad=n&1;
+        HcSaturnPatchCoordinate c[4];
+        for (unsigned j=0;j<4;++j) {
+            seed=1664525u*seed+1013904223u;
+            unsigned u=(seed>>16)%129u;
+            seed=1664525u*seed+1013904223u;
+            unsigned v=(seed>>16)%(quad?129u:129u-u);
+            /* Exact endpoints and a collapsed apex exercise both clamp paths. */
+            if (n==1u || n==5u) u=128u;
+            if (n==0u || n==3u || n==5u) v=128u;
+            if (n==0u) u=0;
+            /* All points on b+c=1, including a repeated apex. Then
+               move one endpoint inward by the smallest packed step. */
+            if (n==2u || n==4u || n==6u || n==8u) {
+                u=n==6u ? 128u : (j==0u ? 1u : j==1u ? 128u : 0u);
+                v=128u-u;
+                if (j==0u && n==4u) --u;
+                if (n==8u) { u=0u; v=j==0u ? 127u : 128u; }
+            }
+            c[j]=(HcSaturnPatchCoordinate){(uint16_t)u,(uint16_t)v};
+        }
+        PackedPatchCoord packed[4];
+        unsigned s=0,t=0;
+        for (unsigned j=0;j<4;++j) {
+            packed[j]=(PackedPatchCoord){c[j].b,c[j].c};
+            s+=c[j].b;
+            t+=c[j].c;
+        }
+        HcLightGeometry plane={{{0,0,256},{512,0,256},{quad ? 512 : 0,512,256},{0,512,256}}};
+        int16_t center[3];
+        assert(hc_crop_center(&plane,packed,quad,center));
+        assert(center[0]==(int)(quad ? (s+1)&~1u : s));
+        assert(center[1]==(int)(quad ? (t+1)&~1u : t));
+        assert(center[2]==256);
+        plane.vertex[0][0]=INT16_MIN;
+        assert(!hc_crop_center(&plane,packed,quad,center));
+        for (unsigned side=32;side<=64;side*=2) {
+            if (side==64) hc_saturn_world_clip_close64(src,c,result,quad);
+            else hc_saturn_world_clip_near32(src,c,result,quad);
+            for (unsigned y=0;y<32;++y) for (unsigned x=0;x<32;++x) {
+                const unsigned u=2*x+1, v=2*y+1;
+                const unsigned w[]={ (64-u)*(64-v), u*(64-v), u*v, (64-u)*v };
+                unsigned b=0,t=0;
+                for (unsigned j=0;j<4;++j) { b+=w[j]*c[j].b; t+=w[j]*c[j].c; }
+                unsigned den=quad ? 524288u : 524288u-t;
+                unsigned sx=den ? side*b/den : 0, sy=side*t/524288u;
+                if (sx>=side) sx=side-1;
+                if (sy>=side) sy=side-1;
+                unsigned actual=result[y*16+x/2]>>((x&1)?0:4);
+                unsigned expected=src[sy*(side/2)+sx/2]>>((sx&1)?0:4);
+                assert((actual&15)==(expected&15));
+            }
+        }
+    }
+}
+#endif
+
 int main(void)
 {
+#ifdef HC_NEAR32
+    check_near_coordinates();
+    check_projection();
+#endif
     HcSaturnClipPoint triangle[] = {{-12, -6, 10}, {12, -6, 14}, {0, 10, 2}};
     HcSaturnClipVertex vertices[4];
     uint8_t patch[BYTES];

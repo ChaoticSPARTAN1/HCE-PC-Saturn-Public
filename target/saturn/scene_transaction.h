@@ -20,6 +20,7 @@ typedef HcStatus (*HcSaturnScenePaint)(void *, const jo_vdp1_window *);
 /* Arena is exclusive, 4-byte-aligned Work RAM. Enable after jo_core_init and
    before any Jo scene submission. The transaction owns VDP1 until reset. */
 size_t hc_saturn_scene_workspace(uint32_t command_capacity);
+HcStatus hc_saturn_scene_resize_idle(size_t bytes, uint32_t command_capacity);
 HcStatus hc_saturn_scene_enable(void *arena, size_t bytes, uint32_t command_capacity);
 HcStatus hc_saturn_scene_set_batch_resolver(HcSaturnBatchResolve resolve, void *context);
 HcStatus hc_saturn_scene_set_batch_limit(uint32_t max_draws);

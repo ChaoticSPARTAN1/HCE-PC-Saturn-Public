@@ -78,7 +78,7 @@ typedef struct {
     const HcSaturnMenuAssets *wheel_font;
     jo_vdp1_window wheels[HC_HUMANS], visible_wheels[HC_HUMANS];
     uint32_t wheel_sig[HC_HUMANS];
-    volatile int16_t flash_rgb[3];
+    volatile int16_t flash_rgb[HC_HUMANS][3];
     volatile uint8_t dirty[HC_HUMANS], waypoint_dirty, score_dirty, damage_dirty, arm_dirty, wheel_dirty, flash_active;
     volatile uint32_t pending_tag;
     bool visible, callback_added, flash_hw_on;
@@ -343,23 +343,89 @@ static __attribute__((optimize("Os"), noinline)) void draw_wheel(const jo_vdp1_w
     }
 }
 
-static void apply_vdp2_color_offset(bool active, int16_t r, int16_t g, int16_t b) {
-    if (active) {
-        JO_VDP2_CLOFSL = 0x0000u;
-        JO_VDP2_COAR = (uint16_t)((unsigned)r & 0x01FFu);
-        JO_VDP2_COAG = (uint16_t)((unsigned)g & 0x01FFu);
-        JO_VDP2_COAB = (uint16_t)((unsigned)b & 0x01FFu);
-        /* Apply hardware color offset to VDP1 Sprite (0x40), Back (0x20), and NBG0 sky (0x01).
-           Keep NBG1 HUD (0x02) crisp and unaffected. */
-        JO_VDP2_CLOFEN = 0x0061u;
-        plane.flash_hw_on = true;
-    } else if (plane.flash_hw_on) {
-        JO_VDP2_CLOFEN = 0x0000u;
-        JO_VDP2_COAR = 0x0000u;
-        JO_VDP2_COAG = 0x0000u;
-        JO_VDP2_COAB = 0x0000u;
-        plane.flash_hw_on = false;
+/* Timer 0 is reserved by the HUD while a split flash is visible.
+   Bank A starts the field. One register write switches to B at the
+   lower window, leaving the HUD plane itself unaffected. */
+#define HC_FLASH_TIMER_LINE (*(volatile uint32_t *)0x25fe0090u)
+#define HC_FLASH_TIMER_MODE (*(volatile uint32_t *)0x25fe0098u)
+/* Color only sprites and NBG0 in split screen. Keep the divider and
+   borders black even on renderers that latch back color once per field. */
+enum { FLASH_SPLIT_PLANES=0x41u, FLASH_FULL_PLANES=0x61u };
+static volatile uint8_t split_flash;
+volatile uint32_t hc_flash_probe[6];
+
+static void __attribute__((interrupt_handler)) flash_boundary(void)
+{
+    if (split_flash) {
+        JO_VDP2_CLOFSL=FLASH_SPLIT_PLANES;
+        ++hc_flash_probe[0];
     }
+    __jo_core_restore_scu_mask();
+}
+
+static unsigned flash_colors(const HcSaturnPlayerHud *hud, unsigned views,
+                             int16_t rgb[HC_HUMANS][3])
+{
+    unsigned mask=0;
+    for (unsigned eye=0;eye<views;++eye) {
+        const unsigned ticks=hud->screen_flash_ticks[eye];
+        if (!ticks) {
+            rgb[eye][0]=rgb[eye][1]=rgb[eye][2]=0;
+            continue;
+        }
+        const unsigned span=hud->screen_flash_max[eye] ? hud->screen_flash_max[eye] : 1u;
+        mask|=1u<<eye;
+        for (unsigned c=0;c<3;++c) {
+            int v=(int)hud->screen_flash_rgb[eye][c]*(int)ticks/(int)span;
+            rgb[eye][c]=(int16_t)(views>1 ? v*2/3 : v);
+        }
+    }
+    return mask;
+}
+
+static void stop_flash(void)
+{
+    if (split_flash) {
+        split_flash=0;
+        HC_FLASH_TIMER_MODE=0;
+    }
+    if (!plane.flash_hw_on) return;
+    JO_VDP2_CLOFEN=0;
+    JO_VDP2_CLOFSL=0;
+    JO_VDP2_COAR=JO_VDP2_COAG=JO_VDP2_COAB=0;
+    JO_VDP2_COBR=JO_VDP2_COBG=JO_VDP2_COBB=0;
+    plane.flash_hw_on=false;
+}
+
+static void publish_flash(void)
+{
+    unsigned mask=plane.flash_active;
+    hc_flash_probe[1]=mask;
+    if (!mask) {
+        stop_flash();
+        return;
+    }
+    JO_VDP2_CLOFSL=0;
+    JO_VDP2_COAR=(unsigned)plane.flash_rgb[0][0]&511u;
+    JO_VDP2_COAG=(unsigned)plane.flash_rgb[0][1]&511u;
+    JO_VDP2_COAB=(unsigned)plane.flash_rgb[0][2]&511u;
+    if (plane.arm_views==2) {
+        JO_VDP2_COBR=(unsigned)plane.flash_rgb[1][0]&511u;
+        JO_VDP2_COBG=(unsigned)plane.flash_rgb[1][1]&511u;
+        JO_VDP2_COBB=(unsigned)plane.flash_rgb[1][2]&511u;
+        hc_flash_probe[2]=__jo_vdp1_windows[1].top;
+        hc_flash_probe[3]=__jo_vdp1_windows[0].bottom;
+        ++hc_flash_probe[4];
+        if (!split_flash) {
+            /* Switch inside the divider, leaving time for interrupt latency. */
+            HC_FLASH_TIMER_LINE=((unsigned)__jo_vdp1_windows[0].bottom+
+                                 (unsigned)__jo_vdp1_windows[1].top+1u)/2u;
+            split_flash=1;
+            HC_FLASH_TIMER_MODE=0x101u;
+        }
+    }
+    JO_VDP2_CLOFEN=split_flash ? FLASH_SPLIT_PLANES : FLASH_FULL_PLANES;
+    plane.flash_hw_on=true;
 }
 
 static void draw_damage_quadrant(unsigned eye, unsigned q, uint16_t color) {
@@ -407,8 +473,7 @@ static void publish_plane(void) {
 #else
     JO_VDP2_BGON = JO_NBG1_SCREEN;
 #endif
-    apply_vdp2_color_offset(plane.flash_active != 0u,
-                            plane.flash_rgb[0], plane.flash_rgb[1], plane.flash_rgb[2]);
+    publish_flash();
     uint32_t tag = plane.pending_tag;
     if (!tag || hc_render_published_tag < tag) return;
     for (unsigned eye = 0; eye < HC_HUMANS; ++eye) {
@@ -528,7 +593,7 @@ void hc_saturn_player_hud_hide(void) {
     plane.visible = false;
     plane.flash_active = 0u;
     plane.flash_hw_on = true;
-    apply_vdp2_color_offset(false, 0, 0, 0);
+    stop_flash();
     __jo_core_restore_interrupts(saved);
     plane.radar_skip = 0u;
     plane.arm_dirty = 0u;
@@ -1112,10 +1177,14 @@ static __attribute__((optimize("Os"), noinline)) HcStatus open_plane(const HcSat
     plane.wheel_font = NULL;
     plane.arm_mask = hud->fp_arm_mask;
     plane.arm_views = (uint8_t)views;
+    if (views==2) {
+        __jo_core_set_interrupt_handler(JO_VECTOR_TIMER0,flash_boundary);
+        __jo_core_enable_scu_interrupts(JO_SCU_INT_TIMER0);
+    }
     plane.flash_active = 0;
     plane.flash_hw_on = true;
     plane.radar_skip = 0;
-    apply_vdp2_color_offset(false, 0, 0, 0);
+    stop_flash();
     for (unsigned eye = 0; eye < HC_HUMANS; ++eye) {
         plane.dirty[eye] = 0;
         plane.damage_dir_mask[eye] = 0;
@@ -1381,13 +1450,7 @@ HcStatus hc_saturn_player_hud_present(HcSaturnPlayerHud *hud, const HcMatch *mat
     unsigned saved = __jo_core_disable_interrupts();
     plane.pending_tag = 0;
     __jo_core_restore_interrupts(saved);
-    unsigned best_flash_eye = HC_HUMANS;
-    uint8_t best_flash_ticks = 0u;
     for (unsigned eye = 0; eye < views; ++eye) {
-        if (hud->screen_flash_ticks[eye] > best_flash_ticks) {
-            best_flash_ticks = hud->screen_flash_ticks[eye];
-            best_flash_eye = eye;
-        }
         const bool wheel_open = hud->wheel[eye].open != 0u;
         update_score(match, session, font, eye, (scoreboard_mask & (1u << eye)) != 0, wheel_open);
         const uint32_t wsig = wheel_signature(&hud->wheel[eye]);
@@ -1544,22 +1607,12 @@ HcStatus hc_saturn_player_hud_present(HcSaturnPlayerHud *hud, const HcMatch *mat
         }
         hud_probe(paint, pixels);
     }
-    int16_t flash_rgb[3] = {0, 0, 0};
-    uint8_t flash_active = 0u;
-    if (best_flash_eye < HC_HUMANS && best_flash_ticks > 0u) {
-        const unsigned denom = hud->screen_flash_max[best_flash_eye] ? hud->screen_flash_max[best_flash_eye] : 1u;
-        for (unsigned c = 0; c < 3u; ++c) {
-            int16_t v = (int16_t)(((int32_t)hud->screen_flash_rgb[best_flash_eye][c] * (int32_t)best_flash_ticks) / (int32_t)denom);
-            if (views > 1u) v = (int16_t)(v * 2 / 3);
-            flash_rgb[c] = v;
-        }
-        flash_active = 1u;
-    }
+    int16_t rgb[HC_HUMANS][3];
+    const unsigned mask=flash_colors(hud,views,rgb);
     saved = __jo_core_disable_interrupts();
-    plane.flash_rgb[0] = flash_rgb[0];
-    plane.flash_rgb[1] = flash_rgb[1];
-    plane.flash_rgb[2] = flash_rgb[2];
-    plane.flash_active = flash_active;
+    for (unsigned eye=0;eye<views;++eye)
+        for (unsigned c=0;c<3;++c) plane.flash_rgb[eye][c]=rgb[eye][c];
+    plane.flash_active=(uint8_t)mask;
     plane.pending_tag = scene_tag;
     __jo_core_restore_interrupts(saved);
     return HC_OK;

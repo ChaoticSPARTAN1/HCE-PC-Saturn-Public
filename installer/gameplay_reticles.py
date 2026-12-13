@@ -196,7 +196,87 @@ def _reticle(hud, weapon):
     return image,(ox,oy,sx,sy,flags,tint),{**evidence,"hud":definition.name,"default_argb":tint}
 
 
-def _project(image, placement, split):
+# Order agrees with HcSeatReticle. The first four slots exist on both editions.
+_VEHICLE_SLOTS = {"HC_WARTHOG_XBOX":1, "HC_WARTHOG_PC":1, "HC_GHOST_XBOX":2,
+                   "HC_GHOST_PC":2, "HC_SCORPION_XBOX":3, "HC_SCORPION_PC":3,
+                   "HC_ROCKET_WARTHOG":4, "HC_BANSHEE":5, "HC_GUN_TURRET":6}
+
+
+def _vehicle_reticles(hud, edition):
+    from .gameplay_vehicle_sources import MULTIPLAYER_VEHICLE_SPECS
+    slots = {}
+    driver_flag = 1 << hud.definitions.bitfields["UnitSeatFlags"]["fields"].index("driver")
+    def one(items):
+        if len(items) != 1:
+            raise SourceError("MISSING_SOURCE","Missing or ambiguous vehicle HUD binding")
+        return items[0]
+
+    def add(slot, owner, definition, bitmap, row, prefix=""):
+        if bitmap is None:
+            raise SourceError("MISSING_SOURCE","Missing vehicle HUD sprite atlas")
+        def read(name, fmt):
+            return hud.value(*row, prefix + name, "<" + fmt)
+        seq = read("sequence index","h")
+        ox,oy = read("anchor offset","2h")
+        sx,sy = read("width scale","f"),read("height scale","f")
+        flags,tint = read("scaling flags","H"),read("default color","I")
+        if flags & ~3 or not (0 < sx <= 4 and 0 < sy <= 4):
+            raise SourceError("UNSUPPORTED_FORMAT","Unsupported vehicle reticle scale")
+        image,trace = hud.crop(bitmap,seq)
+        group = hud.rows(bitmap.address,"Bitmap","bitmap group sequence",256)[seq]
+        sprite = one(hud.rows(*group,"sprites",256))
+        rx,ry = hud.value(*sprite,"registration point","<2f")
+        atlas = hud.decode_bitmap_index(bitmap,trace["image"])
+        pivot = rx*atlas.width,ry*atlas.height
+        if not (0 <= pivot[0] <= image.width and 0 <= pivot[1] <= image.height):
+            raise SourceError("INTEGRITY","Invalid vehicle HUD registration")
+        placement = (ox,oy,sx,sy,flags,tint)
+        frames = [_project(image,placement,split,pivot) for split in (0,1)]
+        evidence = dict(trace,slot=slot,hud=definition.name,hud_datum=definition.datum,
+                        placement=placement,registration=pivot,owners=[owner])
+        if slot in slots:
+            previous,details = slots[slot]
+            if slot != 0 or previous != frames or details["hud_datum"] != definition.datum:
+                raise SourceError("INTEGRITY","Conflicting vehicle reticle sources")
+            details["owners"].append(owner)
+        else:
+            slots[slot] = frames,evidence
+
+    for tag in hud.reader.tags:
+        if tag.group_name != "vehi":
+            continue
+        spec = MULTIPLAYER_VEHICLE_SPECS.get((edition,tag.name))
+        if spec is None:
+            continue
+        slot = _VEHICLE_SLOTS[spec[0]]
+        if slot in (1,4):
+            seat = one([row for row in hud.rows(tag.address,"Vehicle","seats",16)
+                        if hud.value(*row,"flags","<I") & driver_flag])
+            ref = one(hud.rows(*seat,"unit hud interface",4))
+            unit = hud.dependency(*ref,"hud","unhi")
+            if not unit or hud.value(unit.address,"UnitHUDInterface","anchor","<H") != 4:
+                raise SourceError("UNSUPPORTED_FORMAT","Expected center-anchored driver HUD")
+            row = unit.address,"UnitHUDInterface"
+            bitmap = hud.dependency(*row,"hud background interface bitmap","bitm")
+            add(0, tag.name, unit, bitmap, row, "hud background ")
+        mount = one(hud.rows(tag.address,"Vehicle","weapons",8))
+        gun = hud.dependency(*mount,"weapon","weap")
+        definition = gun and hud.dependency(gun.address,"Weapon","hud interface","wphi")
+        if definition is None:
+            raise SourceError("MISSING_SOURCE","Missing mounted HUD")
+        cross = one([row for row in hud.rows(definition.address,"WeaponHUDInterface","crosshairs",19)
+                     if hud.value(*row,"crosshair type","<H") == 0])
+        overlay = one(hud.rows(*cross,"crosshair overlays",16))
+        if hud.value(*cross,"allowed view type","<H") or hud.value(*overlay,"flags","<I") != 1:
+            raise SourceError("UNSUPPORTED_FORMAT","Unsupported mounted overlay")
+        add(slot,tag.name,definition,hud.dependency(*cross,"crosshair bitmap","bitm"),overlay)
+        slots[slot][1]["weapon"] = gun.name
+    if sorted(slots) != list(range(4 if edition == "xbox" else 7)):
+        raise SourceError("MISSING_SOURCE","Incomplete vehicle HUD inventory")
+    return slots
+
+
+def _project(image, placement, split, registration=None):
     ox,oy,sx,sy,flags,tint = placement
     size_scale = .25 if split and not flags&2 else .5
     offset_scale = .25 if split and not flags&1 else .5
@@ -225,6 +305,9 @@ def _project(image, placement, split):
     if bounds is None:
         raise SourceError("INTEGRITY","Original reticle resolves to no visible pixels")
     x,y = round(ox*offset_scale)-width//2+bounds[0],round(oy*offset_scale)-height//2+bounds[1]
+    if registration is not None:
+        x += width//2 - round(registration[0]*width/image.width)
+        y += height//2 - round(registration[1]*height/image.height)
     packed = rgb.crop(bounds).convert("RGBA")
     return x,y,packed.width,packed.height,packed.tobytes()
 
@@ -377,6 +460,17 @@ def _cook_scope_badge(badge_image, placement, split):
     return px,py,cw,ch_out,rle
 
 
+def _exact_palette(rows):
+    """Use a shared table only if every original RGBA value fits."""
+    colors = {}
+    for _,(_,_,_,_,rgba) in rows:
+        for i in range(0,len(rgba),4):
+            colors.setdefault(rgba[i:i+4],len(colors))
+            if len(colors) > 256:
+                return None
+    return colors
+
+
 def build_reticle_bundle(*, catalogue, definitions, output, palette, cancel=None, progress=None):
     sources = _catalogue(catalogue)
     target = _private_output(output)
@@ -389,6 +483,7 @@ def build_reticle_bundle(*, catalogue, definitions, output, palette, cancel=None
         return False
     palette = load_palette(palette)
     rows, scope_rows, evidence, scope_evidence = [], [], [], []
+    vehicles = []
     for edition_id,(name,edition,count) in enumerate(SOURCES):
         budget.check(stage="gameplay-reticles",map=name)
         source = sources[f"{edition}:{name}"]
@@ -402,6 +497,10 @@ def build_reticle_bundle(*, catalogue, definitions, output, palette, cancel=None
             context = nullcontext()
         with context as resources:
             hud = _Hud(reader,definitions,resources,palette,check)
+            for slot,(frames,trace) in _vehicle_reticles(hud,edition).items():
+                vehicles.append(dict(trace,edition=edition,map=name,cache_sha256=reader.sha256))
+                for split,frame in enumerate(frames):
+                    rows.append(((edition_id,split,len(WEAPON_NAMES)+slot),frame))
             for weapon_id,weapon in enumerate(WEAPON_NAMES[:count]):
                 image,placement,trace = _reticle(hud,weapon)
                 evidence.append({"edition":edition,"map":name,"cache_sha256":reader.sha256,"weapon":weapon,**trace})
@@ -424,11 +523,18 @@ def build_reticle_bundle(*, catalogue, definitions, output, palette, cancel=None
                         "crosshairs":[c[2] for c in cross_pieces],
                         "badges":badge_traces,"rle_bytes":len(ov[4])})
     index,pixels,offsets = bytearray(),bytearray(),{}
+    colors = _exact_palette(rows)
+    version = 3 if colors else 2
+    if colors:
+        pixels.extend(b"".join(colors).ljust(1024,b"\x00"))
     start = HEADER.size+len(rows)*ROW.size
     for key,(x,y,width,height,rgba) in sorted(rows):
         if rgba not in offsets:
             offsets[rgba] = start+len(pixels)
-            pixels.extend(rgba)
+            if colors:
+                pixels.extend(colors[rgba[i:i+4]] for i in range(0,len(rgba),4))
+            else:
+                pixels.extend(rgba)
         index.extend(ROW.pack(*key,0,x,y,width,height,offsets[rgba]))
     ext_start = start+len(pixels)
     scope_index,scope_blobs,scope_offsets = bytearray(),bytearray(),{}
@@ -442,12 +548,12 @@ def build_reticle_bundle(*, catalogue, definitions, output, palette, cancel=None
                  + scope_index + scope_blobs
                  + SCOPE_FOOT.pack(b"HCSZ",ext_start))
     total_bytes = ext_start+len(scope_ext)
-    data = HEADER.pack(b"HCHR",1,len(rows),total_bytes)+index+pixels+scope_ext
+    data = HEADER.pack(b"HCHR",version,len(rows),total_bytes)+index+pixels+scope_ext
     if len(data) > MAX_BYTES:
         raise SourceError("CAPACITY","Cooked reticle bank exceeds the live overlay budget")
     receipt = {"schema":"saturn-reticles-v1","file":"RETICLE.HUD","sha256":_sha(data),
                "entries":len(rows),"scope_entries":len(scope_rows),"bytes":len(data),
-               "sources":evidence,"scopes":scope_evidence,
+               "sources":evidence,"scopes":scope_evidence,"vehicle_reticles":vehicles,"bank_version":version,
                "limits":["Additive Saturn reticle composition with 2-bit RLE owned scope masks, crosshairs, and 2x/10x badges.",
                          "Exact original HUD alpha blend, warning flashes, and night-vision desaturation remain open."]}
     staging.mkdir(parents=True)

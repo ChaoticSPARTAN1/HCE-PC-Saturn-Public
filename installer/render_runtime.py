@@ -19,6 +19,7 @@ from .source_catalog import MAPS
 from .source_pack import inspect_pack
 from .source_surface_cache import decode_clut4, encode_clut4
 from .source_visibility import VisibilityLimits, decode_visibility
+from .vista_mask import apply_vista_mask
 from .source_world import fields
 from .xiso import _private_output
 
@@ -98,22 +99,23 @@ def _linear_sample(data, width, height, x, xden, y, yden, wrap):
                  // denominator for channel in range(4))
 
 
-def _pixels(plane, uv, *, wrap, linear=False):
+def _pixels(plane, uv, *, wrap, linear=False, patch_size=(WIDTH, HEIGHT)):
+    pw, ph = patch_size
     width, height, data = plane
     if width <= 0 or height <= 0 or len(data) != width * height * 4:
         raise SourceError("INTEGRITY", "Render plane dimensions disagree with source bytes")
     (x0, x1, x2), xden = _scale(tuple(v[0] for v in uv), width)
     (y0, y1, y2), yden = _scale(tuple(v[1] for v in uv), height)
-    factor = 4 * WIDTH * HEIGHT
+    factor = 4 * pw * ph
     xden *= factor
     yden *= factor
-    for row in range(HEIGHT):
+    for row in range(ph):
         b = 2 * row + 1
-        front, end = 2 * HEIGHT - b, 2 * WIDTH * b
-        x = ((2 * WIDTH - 1) * x0 + x1) * front + end * x2
-        y = ((2 * WIDTH - 1) * y0 + y1) * front + end * y2
+        front, end = 2 * ph - b, 2 * pw * b
+        x = ((2 * pw - 1) * x0 + x1) * front + end * x2
+        y = ((2 * pw - 1) * y0 + y1) * front + end * y2
         dx, dy = 2 * (x1 - x0) * front, 2 * (y1 - y0) * front
-        for _ in range(WIDTH):
+        for _ in range(pw):
             if linear:
                 yield _linear_sample(data, width, height, x, xden, y, yden, wrap)
                 x, y = x + dx, y + dy
@@ -128,13 +130,14 @@ def _pixels(plane, uv, *, wrap, linear=False):
             x, y = x + dx, y + dy
 
 
-def _quad_pixels(plane, uv4, *, wrap, linear=False):
+def _quad_pixels(plane, uv4, *, wrap, linear=False, patch_size=(WIDTH, HEIGHT)):
     """Sample a 4-corner quad (uv_a, uv_b, uv_c, uv_d) using exact VDP1 bilinear UV mapping.
 
     Corner order matches Saturn VDP1 DISTORTED_SPRITE:
       (s=0,t=0)->a, (s=1,t=0)->b, (s=1,t=1)->c, (s=0,t=1)->d.
     Reduces identically to _pixels() when uv_d == uv_c.
     """
+    pw, ph = patch_size
     width, height, data = plane
     if width <= 0 or height <= 0 or len(data) != width * height * 4:
         raise SourceError("INTEGRITY", "Render plane dimensions disagree with source bytes")
@@ -142,17 +145,17 @@ def _quad_pixels(plane, uv4, *, wrap, linear=False):
         raise SourceError("INVALID_ARGUMENT", "Quad sampling requires four corner texture coordinates")
     (x0, x1, x2, x3), xden = _scale(tuple(v[0] for v in uv4), width)
     (y0, y1, y2, y3), yden = _scale(tuple(v[1] for v in uv4), height)
-    factor = 4 * WIDTH * HEIGHT
+    factor = 4 * pw * ph
     xden *= factor
     yden *= factor
-    for row in range(HEIGHT):
+    for row in range(ph):
         b = 2 * row + 1
-        front = 2 * HEIGHT - b
-        x = ((2 * WIDTH - 1) * x0 + x1) * front + ((2 * WIDTH - 1) * x3 + x2) * b
-        y = ((2 * WIDTH - 1) * y0 + y1) * front + ((2 * WIDTH - 1) * y3 + y2) * b
+        front = 2 * ph - b
+        x = ((2 * pw - 1) * x0 + x1) * front + ((2 * pw - 1) * x3 + x2) * b
+        y = ((2 * pw - 1) * y0 + y1) * front + ((2 * pw - 1) * y3 + y2) * b
         dx = 2 * (x1 - x0) * front + 2 * (x2 - x3) * b
         dy = 2 * (y1 - y0) * front + 2 * (y2 - y3) * b
-        for _ in range(WIDTH):
+        for _ in range(pw):
             if linear:
                 yield _linear_sample(data, width, height, x, xden, y, yden, wrap)
                 x, y = x + dx, y + dy
@@ -167,7 +170,7 @@ def _quad_pixels(plane, uv4, *, wrap, linear=False):
             x, y = x + dx, y + dy
 
 
-def _planes(pack, metadata):
+def _planes(pack, metadata, *, mip_chains=None):
     start = _aligned(16 + struct.unpack_from(">I", pack, 8)[0], 16)
     chunks = {chunk["name"]: chunk for chunk in metadata["chunks"]}
     result = {}
@@ -176,14 +179,57 @@ def _planes(pack, metadata):
         key = row["tag_datum"], row["descriptor"]["index"]
         for plane in row["planes"]:
             provenance = plane["provenance"]
-            if provenance["source_face"] or provenance["mip"]:
+            level = provenance["mip"]
+            if provenance["source_face"] or (level and mip_chains is None):
                 continue
-            if key in result:
-                raise SourceError("INTEGRITY", "Duplicate source render plane")
             chunk = chunks[plane["chunk"]]
             at = start + chunk["payload_offset"]
-            result[key] = (plane["width"], plane["height"], data[at:at + chunk["bytes"]])
+            value = (plane["width"], plane["height"], data[at:at + chunk["bytes"]])
+            if level:
+                base = row["descriptor"]
+                if (not isinstance(level, int) or not 0 < level <= 16 or
+                        value[:2] != (max(1, base["width"] >> level), max(1, base["height"] >> level)) or
+                        len(value[2]) != value[0]*value[1]*4 or level in mip_chains.get(key, {})):
+                    raise SourceError("INTEGRITY", "Invalid or duplicate source mip level")
+                mip_chains.setdefault(key, {})[level] = value
+            else:
+                if key in result:
+                    raise SourceError("INTEGRITY", "Duplicate source render plane")
+                result[key] = value
     return result
+
+
+def _source_mip(base, chain, uv, patch_size=(WIDTH, HEIGHT)):
+    """Choose a retained level by UV footprint, retaining one level of fine detail.
+
+    Use the narrowest footprint as a cap to avoid blurring elongated surfaces.
+    This is per primitive at conversion time, independent of the camera.
+    """
+    pw, ph = patch_size
+    if not chain:
+        return 0, base
+    w, h = base[:2]
+    points = [(float(u)*w, float(v)*h) for u, v in uv]
+    a, b, c = points[:3]
+    d = points[-1]
+    def vector(p, q):
+        return q[0]-p[0], q[1]-p[1]
+    # A triangular patch collapses one horizontal edge at its apex.
+    x, y = vector(a, b), vector(a, d)
+    if len(points) == 4:
+        x2, y2 = vector(d, c), vector(b, c)
+        x = ((x[0]+x2[0])/2, (x[1]+x2[1])/2)
+        y = ((y[0]+y2[0])/2, (y[1]+y2[1])/2)
+    else:
+        x, y = (x[0]/2, x[1]/2), (y[0]-x[0]/2, y[1]-x[1]/2)
+    x = (x[0]/pw, x[1]/pw)
+    y = (y[0]/ph, y[1]/ph)
+    longest = max(math.hypot(*x), math.hypot(*y))
+    if not longest:
+        return 0, base
+    narrow = abs(x[0]*y[1]-x[1]*y[0])/longest
+    level = max((m for m in chain if 2**(m+1) <= narrow), default=0)
+    return level, chain.get(level, base)
 
 
 def _opaque_chicago_base(reader, definitions, shader, planes):
@@ -296,6 +342,17 @@ def _water_transparent_spec(reader, definitions, shader, planes):
     return ("water_stages", tuple(stages), is_wave)
 
 
+def _swat_rgb(refl_mean, rp, tint, rip):
+    # Perturb reflection brightness subtly from owned ripple normal slope.
+    slope = ((rip[0] - 128) + (rip[1] - 128)) / 256.0
+    shimmer = max(0.75, min(1.30, 1.0 + slope * 0.55))
+    rgb = []
+    for c in range(3):
+        refl_c = ((refl_mean[c] * 0.65 + rp[c] * 0.35) * 0.90 + 48.0) * tint[c] * shimmer
+        rgb.append(min(255, max(0, round(refl_c))))
+    return tuple(rgb)
+
+
 def _eval_water_patch_colors(spec, poly_uv, measured):
     """Sample a 16x8 CLUT4 patch for owned swat / waterfall / stream / wave surfaces."""
     kind = spec[0]
@@ -315,14 +372,7 @@ def _eval_water_patch_colors(spec, poly_uv, measured):
             if bp[3] < 16:
                 colors.append(0)
                 continue
-            # Perturb reflection brightness subtly from owned ripple normal slope.
-            slope = ((rip[0] - 128) + (rip[1] - 128)) / 256.0
-            shimmer = max(0.75, min(1.30, 1.0 + slope * 0.55))
-            rgb = []
-            for c in range(3):
-                refl_c = ((refl_mean[c] * 0.65 + rp[c] * 0.35) * 0.90 + 48.0) * tint[c] * shimmer
-                rgb.append(min(255, max(0, round(refl_c))))
-            rgb_t = tuple(rgb)
+            rgb_t = _swat_rgb(refl_mean, rp, tint, rip)
             colors.append(_nearest555(rgb_t))
             measured["opaque_samples"] += 1
             measured["rgb8_sum"] += sum(rgb_t)
@@ -850,7 +900,7 @@ def _map_quad_plans(world, map_bytes):
 
 
 def _surface_patches(reader, definitions, world, planes, budget, *, emission, xbox_authority, default_2d,
-                     quad_plans=None):
+                     quad_plans=None, mip_chains=None):
     starts, surfaces = [], []
     patches, by_bytes = [], {}
     unsupported, passes = {}, {}
@@ -860,6 +910,7 @@ def _surface_patches(reader, definitions, world, planes, budget, *, emission, xb
     emission_counts = {"fixed_lane_surfaces": 0, "static_pass_surfaces": 0, "unresolved_surfaces": 0}
     emission_reasons = {}
     plane_stats_cache = {}
+    mip_counts = measured["source_mip_levels"] = {}
     offsets = fields(definitions, "ShaderEnvironment")
     for bsp_index, bsp in enumerate(world["bsps"]):
         plan = quad_plans[bsp_index] if quad_plans is not None else None
@@ -984,7 +1035,13 @@ def _surface_patches(reader, definitions, world, planes, budget, *, emission, xb
                 else:
                     sampler = _quad_pixels if len(indices) == 4 else _pixels
                     colors = []
-                    base_pixels = sampler(base, [base_uv[i] for i in indices], wrap=True)
+                    uv = [base_uv[i] for i in indices]
+                    selected_base = base
+                    if (mip_chains and key == "senv" and not flags & 1 and not illumination
+                            and bitmap != 0xffffffff):
+                        level, selected_base = _source_mip(base, mip_chains.get((bitmap, 0)), uv)
+                        mip_counts[str(level)] = mip_counts.get(str(level), 0) + 1
+                    base_pixels = sampler(selected_base, uv, wrap=True)
                     light_pixels = sampler(light, [light_uv[i] for i in indices], wrap=False) if light_uv else None
                     glow_pixels = (sampler(glow_plane, [glow_uv[i] for i in indices], wrap=True,
                                            linear=not (illumination["flags"] & 1)) if glow_uv else None)
@@ -1103,7 +1160,7 @@ def _encode(map_index, source_sha, map_sha, starts, surfaces, patches):
 
 
 def cook_render_data(*, catalogue, source_build, map_build, definitions, output, xbox_executable=None,
-                     limits=RenderCookLimits(), cancel=None, progress=None):
+                     limits=RenderCookLimits(), cancel=None, progress=None, source_mips=False):
     """Cook reviewed environment patches for all 19 maps in one private transaction.
 
     Unresolved source surface IDs remain explicit in every bank. This stage
@@ -1178,12 +1235,17 @@ def cook_render_data(*, catalogue, source_build, map_build, definitions, output,
         if _sha(map_bytes) != map_row["map_sha256"]:
             raise SourceError("INTEGRITY", "Map bank differs from its receipt")
         quad_plans = _map_quad_plans(world, map_bytes)
+        mip_chains = {} if source_mips else None
+        planes = _planes(packed, metadata, mip_chains=mip_chains)
         starts, surfaces, patches, unsupported, measured, passes, emission_counts = _surface_patches(
-            reader, definitions, world, _planes(packed, metadata), budget, emission=emission,
+            reader, definitions, world, planes, budget, emission=emission,
             xbox_authority=xbox_authority, default_2d=rasterizer["default 2d"]["datum"],
-            quad_plans=quad_plans)
+            quad_plans=quad_plans, mip_chains=mip_chains)
         if len(surfaces) != map_row["triangles"]:
             raise SourceError("INTEGRITY", "Render map surface count differs from streamed geometry")
+        vista_stats, _ = apply_vista_mask(name, reader, definitions, world, planes, quad_plans,
+                                          starts, surfaces, patches, budget)
+        del planes, mip_chains
         payload = _encode(index, reader.sha256, map_row["map_sha256"], starts, surfaces, patches)
         output_name = map_name[:-1] + "R"
         write(staging / output_name, payload)
@@ -1194,6 +1256,8 @@ def cook_render_data(*, catalogue, source_build, map_build, definitions, output,
                      "unresolved_surfaces": unsupported, "source_passes": passes,
                      "unresolved_emission_surfaces": emission_counts["unresolved_surfaces"],
                      "emission": emission_counts, "color_sample_sums": measured})
+        if vista_stats:
+            rows[-1]["vista"] = vista_stats
         water_trim = death_island_water_trim(world)
         if water_trim:
             rows[-1]["water_trim"] = water_trim
@@ -1207,8 +1271,10 @@ def cook_render_data(*, catalogue, source_build, map_build, definitions, output,
               "material_input_cooker_sha256": _sha(Path(__file__).with_name("environment_materials.py").read_bytes()),
               "source_build_sha256": _sha(source_receipt), "map_build_sha256": _sha(map_receipt),
               "cook_sha256": _sha(Path(__file__).read_bytes()),
+              "vista_cooker_sha256": _sha(Path(__file__).with_name("vista_mask.py").read_bytes()),
               "quad_merge_cooker_sha256": _sha(Path(__file__).with_name("quad_merge.py").read_bytes()),
-              "recipe": "Source-rational base repeat and lightmap clamp, RGB8 multiply, zero-only alpha test, fixed Xbox two-pass lightmap plus RGB self-illumination modulated by base at retained mip zero, nearest RGB555, deterministic 14-color lookup",
+              "source_mips": source_mips,
+              "recipe": ("Retained opaque base mip by UV footprint. " if source_mips else "") + "Source-rational base repeat and lightmap clamp, RGB8 multiply, zero-only base alpha test, Timberland tree bump alpha rounded to 1-bit, fixed Xbox two-pass lightmap plus RGB self-illumination modulated by base at retained mip zero, nearest RGB555, deterministic 14-color lookup",
               "open": ["Original material composition, gamma, remaining shader classes and detail/sky/lens-flare passes",
                        "Native complete-scene texture residency and read scheduling", "Physical hardware performance"]}
     write(staging / "RENDER_BUILD.json", (json.dumps(result, sort_keys=True, indent=2) + "\n").encode())

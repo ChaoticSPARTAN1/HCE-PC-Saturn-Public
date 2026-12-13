@@ -2443,12 +2443,21 @@ static HC_SETUP_OS HcSaturnClipVertex clip_guard_edge(HcSaturnClipVertex inside,
 }
 
 static HC_SETUP_OS __attribute__((noinline)) unsigned clip_guard_plane(const HcSaturnClipVertex *in, unsigned count,
-                                 int32_t pd, unsigned plane, HcSaturnClipVertex *out,
+                                 const ProjTransform *pt, unsigned plane, HcSaturnClipVertex *out,
                                  int *clipped_out)
 {
-    /* Keep clipped world vertices within +/-224 px of viewport center so VDP1
-       edge spans stay <= 448 px (fast and tear-free within VDP1 11-bit limits). */
+    const int32_t pd=pt->pd;
+#ifdef HC_NEAR32
+    /* Spend the finite texture samples on the visible portion of a cut
+       face. Bound each side separately in projected window coordinates.
+       Keep a small margin for vertex rounding and VDP1 edge coverage. */
+    const int extent=plane==0u ? pt->cx-pt->win_left :
+                     plane==1u ? pt->win_right-pt->cx :
+                     plane==2u ? pt->cy-pt->win_top : pt->win_bottom-pt->cy;
+    const int32_t GUARD_LIM=(extent>0 && extent<218 ? extent+6 : 224)*65536;
+#else
     enum { GUARD_LIM = 224 * 65536 };
+#endif
     if (count < 3u || count > 12u) return 0u;
     int64_t d[12];
     unsigned inside_count = 0u;
@@ -2626,6 +2635,22 @@ static HC_SETUP_OS bool emit_projected_strip(
         if (qv[k].zc < zmin) zmin = qv[k].zc;
         else if (qv[k].zc > zmax) zmax = qv[k].zc;
     }
+#ifdef HC_NEAR32
+    /* For large clipped faces use the depth at the mean projected
+       vertex position. Reciprocal depth varies linearly on the screen. */
+    if (st->sort_mode==JO_3D_SORT_CENTER && mark_uv &&
+        (cross>8192 || cross< -8192) && zmin>65535 && zmin<SUBDIV_CLOSE_ZMIN) {
+        unsigned count=piece_is_quad ? 4u : 3u;
+        unsigned sum=0;
+        for (unsigned j=0;j<count;++j)
+            sum+=(unsigned)fast_recip_proj(1<<23,qv[j].zc & ~PROJ_CODE_MASK);
+        unsigned mean=(unsigned)fast_recip_proj((int32_t)(count<<23),(int32_t)sum);
+        if (mean<(unsigned)zmin) mean=(unsigned)zmin;
+        if (mean>(unsigned)zmax) mean=(unsigned)zmax;
+        keys[out_idx]=compute_sort_key4(st->sort_mode,mean,mean,mean,mean,
+                                         zmin,zmax,true,depth_bias);
+    } else
+#endif
     keys[out_idx] = compute_sort_key4(st->sort_mode, qv[0].zc, qv[1].zc, qv[2].zc, qv[3].zc,
                                       zmin, zmax, piece_is_quad, depth_bias);
     jo_vdp1_command *cmd = &commands[out_idx];
@@ -2634,6 +2659,16 @@ static HC_SETUP_OS bool emit_projected_strip(
         const bool marked = is_quad_source
             ? hc_saturn_patch_clip_mark_quad(cmd, corners)
             : hc_saturn_patch_clip_mark_bc(cmd, corners);
+#ifdef HC_NEAR32
+        /* Keep reciprocal depths in the same order as the submitted corners,
+           including the two swaps for a back-facing double-sided primitive. */
+        if (marked && is_quad_source && (cross>16384 || cross< -16384) &&
+            zmin>4095 && zmax-zmin>(zmin>>3)) {
+            const unsigned flip = cross<0;
+            hc_saturn_patch_clip_depth(zmin,qv[flip].zc,qv[1^flip].zc,
+                                        qv[2^flip].zc,qv[3^flip].zc);
+        }
+#endif
         if (!marked && !is_quad_source && piece_is_quad) {
             /* Split unresampled clipped quad into 2 triangles (0,1,2) + (0,2,3)
                rather than collapsing xd=xc and dropping half the polygon. */
@@ -2867,7 +2902,7 @@ static HC_SETUP_OS __attribute__((noinline)) bool emit_clipped_world_quad(const 
     HcSaturnClipVertex *alt = buf_b;
     for (unsigned plane = 0u; plane < 4u; ++plane) {
         int did_clip = 0;
-        n = clip_guard_plane(cur, n, pt->pd, plane, alt, &did_clip);
+        n = clip_guard_plane(cur, n, pt, plane, alt, &did_clip);
         if (n < 3u) return true;
         if (did_clip) {
             HcSaturnClipVertex *tmp = cur;

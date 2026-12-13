@@ -6,7 +6,9 @@
 #include "hc/sim.h"
 
 enum {
-    HC_SATURN_TELEPORTER_MAX_FRAMES = 16,
+    HC_SATURN_TELEPORTER_MAX_FRAMES = 24,
+    HC_RECEIVER_ROWS = 8,
+    HC_RECEIVER_SITES = 4,
     HC_SATURN_TELEPORTER_MAX_PORTALS = 64,
     HC_SATURN_TELEPORTER_MAX_PER_VIEW = 16,
     HC_SATURN_TELEPORTER_DEFAULT_MAX_PER_VIEW = 12,
@@ -66,6 +68,10 @@ typedef struct {
 typedef struct {
     HcSaturnTeleporterSprite frames[HC_SATURN_TELEPORTER_MAX_FRAMES];
     HcBillboardExtent extent;
+    HcBillboardExtent receiver_extent;
+    struct { HcCollisionPoint exit, origin; } receivers[HC_RECEIVER_SITES];
+    uint8_t receiver_count;
+    uint8_t has_sites;
     HcSaturnTeleporterPad pads[HC_SATURN_TELEPORTER_MAX_PORTALS];
     const HcMapTeleporter *bound_source;
     size_t bound_count;
@@ -84,14 +90,14 @@ typedef struct {
 
 /* Query VRAM byte and sprite-ID budget for an owned-source disc pack ("TELEPORT.HCT")
    or an in-memory cooked bank before reserving map patch-cache VRAM slots. */
-HcStatus hc_saturn_teleporters_budget_disc(HcEdition edition, HcBuffer scratch,
+HcStatus hc_saturn_teleporters_budget_disc(HcEdition edition, unsigned map, HcBuffer scratch,
                                            size_t *bytes, unsigned *sprites);
 HcStatus hc_saturn_teleporters_budget_bank(const HcSaturnTeleporterSourceBank *bank,
                                            size_t *bytes, unsigned *sprites);
 
 /* Upload verified source-cooked teleporter shimmer frames to VDP1 VRAM.
    Fails closed without partial VRAM leaks on missing/corrupt source inputs. */
-HcStatus hc_saturn_teleporters_open_disc(HcSaturnTeleporterLayer *out, HcEdition edition,
+HcStatus hc_saturn_teleporters_open_disc(HcSaturnTeleporterLayer *out, HcEdition edition, unsigned map,
                                          HcBuffer scratch);
 HcStatus hc_saturn_teleporters_open_bank(HcSaturnTeleporterLayer *out,
                                          const HcSaturnTeleporterSourceBank *bank);

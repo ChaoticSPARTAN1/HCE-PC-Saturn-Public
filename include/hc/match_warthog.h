@@ -20,6 +20,7 @@ typedef struct {
     int16_t pitch_max;
     uint8_t third_person;
     uint8_t valid;
+    int16_t pitch_auto_level;
 } HcVehicleSeatCamera;
 
 typedef enum {

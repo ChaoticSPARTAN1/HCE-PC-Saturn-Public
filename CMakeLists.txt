@@ -67,5 +67,7 @@ target_sources(scene_order_contracts PRIVATE target/saturn/scene_order.c)
 target_include_directories(scene_order_contracts PRIVATE target/saturn)
 
 hc_contract_test(world_clip_contracts world_clip_contracts)
+set_property(TARGET world_clip_contracts PROPERTY C_STANDARD 11)
+target_compile_definitions(world_clip_contracts PRIVATE HC_NEAR32)
 target_sources(world_clip_contracts PRIVATE target/saturn/world_clip.c)
 target_include_directories(world_clip_contracts PRIVATE target/saturn)

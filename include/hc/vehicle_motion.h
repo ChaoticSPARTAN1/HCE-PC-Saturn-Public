@@ -33,6 +33,12 @@ typedef struct {
     int16_t max_bank_roll;
     int32_t wheel_circumference;
     int32_t suspension_step;
+    /* Rigid chassis support vertices from the verified local hybrid bank. */
+    uint8_t probe_count;
+    HcCollisionPoint probe[12];
+    /* Installed bounds in Q16. Zero radius disables the fast rejection. */
+    struct { int32_t radius, low, high; } body_extent;
+    struct { int32_t x, y, low; } support_extent;
 } HcWarthogRules;
 
 typedef struct {

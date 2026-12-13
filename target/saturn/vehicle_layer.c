@@ -476,7 +476,15 @@ HC_VEH_COLD HcStatus hc_saturn_vehicles_open(unsigned map, HcEdition source_edit
         if (site->variant >= HC_VEHICLE_COUNT) continue;
         const HcMatchWarthogSource *source = warthog_sources[map][site->variant];
         if (!source) continue;
-        status = hc_match_warthog_add(match, site->source, site->position, site->rotation[0], source);
+        /* Scenario origins may lie on the BSP surface. Resolve the source
+           mass spheres before the first frame so seats, collision and both
+           render paths share the same parked position. */
+        HcWarthogMotion parked = {.position = site->position, .yaw = site->rotation[0]};
+        status = hc_warthog_place(&parked, &source->chassis,
+                                  match->config.collision, match->config.collision_scratch);
+        if (status == HC_NOT_READY) parked.position = site->position;
+        else if (status != HC_OK) break;
+        status = hc_match_warthog_add(match, site->source, parked.position, parked.yaw, source);
         if (status == HC_CAPACITY) status = HC_OK;
     }
 #endif
@@ -1355,6 +1363,21 @@ static __attribute__((noinline)) HcStatus stage_hybrid_vehicle(const LoadedHybri
     const uint16_t atlas_base = loaded->atlas_base_adr;
     const uint16_t * const pal_adrs = loaded->palette_adrs;
     const int depth_bias = __jo_vdp1_depth_bias;
+    /* No draws can interleave within a hull. Reserve the same upper bound
+       admitted by the per-view budget and commit only the surviving faces. */
+    if (!hc_saturn_scene_is_building()) {
+        jo_3d_pop_matrix();
+        return HC_NOT_READY;
+    }
+    unsigned reserved=0, written=0;
+    uint16_t *keys;
+    jo_vdp1_command *commands=hc_saturn_scene_reserve(m->faces_count,&keys,&reserved);
+    if (reserved<m->faces_count) {
+        if (reserved) hc_saturn_scene_commit(0);
+        jo_3d_pop_matrix();
+        HcStatus fault=hc_saturn_scene_status();
+        return fault==HC_OK ? HC_CAPACITY : fault;
+    }
     for (unsigned f = 0u; f < m->faces_count; ++f) {
         const HcSaturnVehicleFace *face = &m->faces[f];
         const HybridProjVert v0 = pv[face->v[0]];
@@ -1401,23 +1424,27 @@ static __attribute__((noinline)) HcStatus stage_hybrid_vehicle(const LoadedHybri
                                          JO_VDP1_WINDOW_IN |
                                          ((sc & HC_VEHICLE_PATCH_HALF_TRANS)
                                              ? JO_VDP1_COLOR_CALC_HALF_TRANSPARENT : 0u));
-        const jo_vdp1_command cmd = {
-            .ctrl = JO_VDP1_CMD_DISTORTED_SPRITE,
-            .pmod = pmod,
-            .colr = pal_adrs[pal_id],
-            .srca = (unsigned short)(atlas_base + face->tex_off_div8),
-            .size = (unsigned short)((sc & HC_VEHICLE_PATCH_SIZE_MASK) == HC_VEHICLE_PATCH_16X8
-                                     ? VDP1_SIZE_16X8 : VDP1_SIZE_8X8),
-            .xa = x0, .ya = y0,
-            .xb = x1, .yb = y1,
-            .xc = x2, .yc = y2,
-            .xd = x3, .yd = y3
-        };
-        status = hc_saturn_scene_append(&cmd, key < 0 ? 0u : key > JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key);
-        if (status != HC_OK) {
-            jo_3d_pop_matrix();
-            return status;
-        }
+        jo_vdp1_command *cmd=commands+written;
+        cmd->ctrl=JO_VDP1_CMD_DISTORTED_SPRITE;
+        cmd->link=0;
+        cmd->pmod=pmod;
+        cmd->colr=pal_adrs[pal_id];
+        cmd->srca=(unsigned short)(atlas_base+face->tex_off_div8);
+        cmd->size=(sc & HC_VEHICLE_PATCH_SIZE_MASK)==HC_VEHICLE_PATCH_16X8
+                   ? VDP1_SIZE_16X8 : VDP1_SIZE_8X8;
+        cmd->xa=x0; cmd->ya=y0;
+        cmd->xb=x1; cmd->yb=y1;
+        cmd->xc=x2; cmd->yc=y2;
+        cmd->xd=x3; cmd->yd=y3;
+        cmd->grda=0;
+        cmd->reserved=0;
+        keys[written++]=key<0 ? 0u : key>JO_VDP1_MAX_KEY ? JO_VDP1_MAX_KEY : (uint16_t)key;
+    }
+    hc_saturn_scene_commit(written);
+    status=hc_saturn_scene_status();
+    if (status!=HC_OK) {
+        jo_3d_pop_matrix();
+        return status;
     }
 
     if (m->has_wheels && loaded->wheel_slot >= 0) {

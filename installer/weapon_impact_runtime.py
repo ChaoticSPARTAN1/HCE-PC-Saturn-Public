@@ -246,6 +246,77 @@ def _effect_decal_pair(effect, decals, sequences, decal_layout, read_chunk):
     return None
 
 
+def _combine_frames(effect, sequences, chunk, layout):
+    """Reduce the linked particulate cloud and bolt emitter to two additive tracks."""
+    if len(effect["events"]) != 1:
+        raise SourceError("UNSUPPORTED_EDITION", "Needler detonation events differ")
+    event = effect["events"][0]
+    if len(event["systems"]) != 1 or len(event["particles"]) != 1:
+        raise SourceError("UNSUPPORTED_EDITION", "Needler detonation emitters differ")
+    system = event["systems"][0]
+    if len(system["types"]) != 1:
+        raise SourceError("UNSUPPORTED_EDITION", "Needler detonation cloud differs")
+    states = system["types"][0]["particle_states"]
+    if (len(states) != 3 or any(state["blend"] != 3 or state["secondary_bitmap"] is not None
+            or state["sequences"] != states[0]["sequences"] for state in states)):
+        raise SourceError("UNSUPPORTED_EDITION", "Needler cloud state binding differs")
+    def average(bounds):
+        return sum(bounds) / len(bounds)
+    def tint(a, b):
+        return tuple((x+y)*0.5 for x, y in zip(a,b))
+    def frame(row, size, color, width, height):
+        x0,y0,x1,y1 = row["rect"]
+        u0,v0,u1,v1 = row["uv"]
+        if not (0 < size <= 1 and u1 > u0 and len(color) == 4
+                and all(0 <= c <= 1 for c in color)):
+            raise SourceError("INTEGRITY", "Invalid Needler sprite scale or tint")
+        sample = _sprite(row, chunk, size*2*(x1-x0)/(u1-u0), color[0], (0,0))
+        if not sample or not (width <= sample.width and height <= sample.height):
+            raise SourceError("INTEGRITY", "Invalid Needler sprite registration")
+        pixels = bytearray(_box_downsample_rgba(sample.rgba, sample.width, sample.height, width, height))
+        for j in range(0,len(pixels),4):
+            for c in range(3):
+                pixels[j+c] = round(pixels[j+c]*color[c+1])
+        return Frame(bytes(pixels),width,height,sample.extent,(0,0))
+    seq = sequences[states[0]["sequences"][0]]["frames"]
+    durations = [average(state["transition"]) for state in states[:2]]
+    life = sum(durations)
+    if len(seq) != 60 or not all(v > 0 for v in durations) or not 0 < life <= 3:
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected Needler cloud animation")
+    # Three simulation ticks per image. Keep the authored time and size progression.
+    count = round(30 * life / 3)
+    if not 2 <= count <= 30:
+        raise SourceError("CAPACITY", "Needler impact exceeds animation bounds")
+    cloud = []
+    for i in range(count):
+        f = i / (count-1)
+        time = f*life
+        state = int(time > durations[0])
+        u = (time - (durations[0] if state else 0)) / durations[state]
+        a,b = [row["shading"] for row in states[state:state+2]]
+        size = average(a["scale"])*(1-u) + average(b["scale"])*u
+        color = tuple(x*(1-u)+y*u for x,y in zip(tint(a["color 1"],a["color 2"]),
+                                                 tint(b["color 1"],b["color 2"])))
+        cloud.append(frame(seq[round(f*(len(seq)-1))],size,color,16,16))
+    electric = event["particles"][0]
+    if electric["blend"] != 3 or len(electric["sequences"]) != 1:
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected electric bolt blend")
+    emitter = bytes.fromhex(electric["emitter"]["raw"])
+    particle = bytes.fromhex(electric["raw"])
+    size = _field(layout["Particle"],particle,"sprite size","f")
+    radius = average(_field(layout["EffectParticle"],emitter,"radius","2f"))
+    tint_bounds = [_field(layout["EffectParticle"],emitter,k,"4f")
+                   for k in ("tint lower bound","tint upper bound")]
+    bolt = sequences[electric["sequences"][0]]["frames"]
+    length = round(average(electric["lifespan"])*30/3)
+    if len(bolt) != 1 or not 1 <= length <= 30:
+        raise SourceError("UNSUPPORTED_EDITION", "Unexpected electric bolt sequence")
+    return cloud, [frame(bolt[0],size*radius,tint(*tint_bounds),24,8)]*length
+
+
+
+
+
 def impact_header(path, expected_sha, selected_maps, definitions):
     if path.stat().st_size > MAX_WEAPON_EFFECT_PACK:
         raise SourceError("CAPACITY", "Weapon impact source pack exceeds its bound")
@@ -266,6 +337,7 @@ def impact_header(path, expected_sha, selected_maps, definitions):
 
     layout = {name: fields(definitions, name) for name in ("EffectEvent", "EffectParticle", "Particle", "Decal")}
     bindings, programs, sprites = {}, [], []
+    combine = {}
     decal_bindings, decal_specs, decal_sprites = {0: {}, 1: {}}, [], []
     map_editions = {}
 
@@ -280,6 +352,22 @@ def impact_header(path, expected_sha, selected_maps, definitions):
         droutes = decal_bindings[ed_idx]
         for weapon in source["weapons"]:
             wid = weapon["weapon"]
+            if wid == 4:
+                effect = weapon["triggers"][0].get("supercombine")
+                if effect:
+                    tracks = _combine_frames(effect,source["sequences"],chunk,layout)
+                    routes_for_map = []
+                    for track in tracks:
+                        ids = []
+                        for frame in track:
+                            if frame not in sprites:
+                                sprites.append(frame)
+                            ids.append(sprites.index(frame))
+                        program = tuple(ids), (65536,65536)
+                        if program not in programs:
+                            programs.append(program)
+                        routes_for_map.append(1 + programs.index(program))
+                    combine[selected["index"]] = routes_for_map
             if wid not in (0, 1, 5, 6, 7):
                 continue
             trigger = weapon["triggers"][0]
@@ -333,7 +421,14 @@ def impact_header(path, expected_sha, selected_maps, definitions):
     if len(decal_sprites) > 64 or len(decal_specs) > 254 or sum(len(frame.rgba) for frame in decal_sprites) > 16 << 10:
         raise SourceError("CAPACITY", "Native impact decal inventory exceeds its bound")
 
-    lines = []
+    if combine and len(combine) != len(selected_maps):
+        raise SourceError("MISSING_SOURCE", "Reprepare the incomplete Needler detonation pack")
+    lines = ["static const uint8_t combine_routes[HC_MAPS][2] = {"]
+    for index, pair in sorted(combine.items()):
+        lines.append(f"    [{index}] = {{{pair[0]},{pair[1]}}},")
+    if not combine:
+        lines.append("    {0,0},")
+    lines.append("};")
     for index, frame in enumerate(sprites):
         lines.append(f"static const uint8_t impact_pixels_{index}[] = {{")
         lines.extend("    " + ",".join(str(byte) for byte in frame.rgba[i:i+32]) + "," for i in range(0, len(frame.rgba), 32))

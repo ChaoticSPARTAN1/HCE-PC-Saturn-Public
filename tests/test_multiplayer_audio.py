@@ -14,6 +14,57 @@ from installer.multiplayer_audio import (
 from installer.source_catalog import MAPS
 
 
+class ChargeLayoutTests(unittest.TestCase):
+    def test_charge_precision_preserves_largest_fitting_layout(self):
+        from pathlib import Path
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        cc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("No host C compiler available")
+        source = (Path(__file__).resolve().parents[1]/"target/saturn/charge_audio.c").read_text()
+        code = "#include <stdint.h>\n#include <assert.h>\n"
+        code += source[source.index("static unsigned charge_precision("):source.index("static HcStatus upload_direct_clip(")]
+        code += """
+int main(void) {
+    for (unsigned clips=1;clips<=4;++clips) {
+        uint32_t wide[4]={0}, narrow[4]={0}, total=0;
+        for (unsigned i=0;i<clips;++i) {
+            wide[i] = 32u*(3u+8u*i);
+            narrow[i] = (wide[i]/2u+31u)&~31u;
+            total += wide[i];
+        }
+        for (unsigned limit=0;limit<=total+32;++limit) {
+            unsigned mask=charge_precision(wide,narrow,limit);
+            unsigned got=0;
+            if (limit>=total) assert(mask==0);
+            if (mask<16u) {
+                for (unsigned j=0;j<clips;++j)
+                    got += (mask&(1u<<j)) ? narrow[j] : wide[j];
+                assert(got<=limit);
+            }
+            for (unsigned alt=0;alt<(1u<<clips);++alt) {
+                unsigned bytes=total;
+                for (unsigned j=0;j<clips;++j)
+                    if (alt&(1u<<j)) bytes-=wide[j]-narrow[j];
+                if (bytes<=limit) assert(mask<16u && bytes<=got);
+            }
+        }
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            source_file = Path(temp)/"layout.c"
+            binary = Path(temp)/"layout.exe"
+            source_file.write_text(code, encoding="utf-8")
+            subprocess.run([cc,"-std=c11","-O2",str(source_file),"-o",str(binary)],check=True)
+            subprocess.run([str(binary)],check=True)
+
+
 def _synthetic_pack_inputs(omit=None):
     clips = {}
     chunks = {}

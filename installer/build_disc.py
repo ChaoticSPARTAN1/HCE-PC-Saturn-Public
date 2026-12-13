@@ -246,6 +246,7 @@ def build_combined_playtest(*, assets, expected, output, cancel=None, progress=N
         "map_count": len(result["combined_maps"]),
         "manifest": verified,
         "features": {
+            **{key: True for key in ("relief", "baked_only", "source_mips", "near32", "terrain_detail", "placement_priority", "filter_lightmaps") if menu.get(key)},
             "player_hud": bool(player_hud_enabled),
             "weapon_effects": bool(weapon_effects_enabled),
             "impact_effects": bool(impact_effects_enabled),

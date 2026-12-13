@@ -12,6 +12,12 @@ typedef struct {
     uint8_t *sector, *needed;
     uint16_t *patch_slot, *slot_patch;
     uint32_t slots, cursor, sector_offset, vram_offset;
+#ifdef HC_NEAR32
+    uint32_t previous_evictions;
+    uint8_t reuse_window;
+    const uint8_t *verified_high, *verified_low;
+    uint32_t high_bytes;
+#endif
     uint32_t uploads, sector_reads, evictions, validated_ram_bytes;
 #ifdef HC_RENDER_WORLD_CLIP
     uint32_t clip_vram_offset;
@@ -51,6 +57,9 @@ bool hc_saturn_patch_clip_has_slot(void);
 bool hc_saturn_patch_clip_has_slots(unsigned need);
 bool hc_saturn_patch_clip_mark(jo_vdp1_command *, const int32_t coordinates[4][2]);
 bool hc_saturn_patch_clip_mark_bc(jo_vdp1_command *, const HcSaturnPatchCoordinate corners[4]);
+#ifdef HC_NEAR32
+void hc_saturn_patch_clip_depth(int32_t, int32_t, int32_t, int32_t, int32_t);
+#endif
 bool hc_saturn_patch_clip_mark_quad(jo_vdp1_command *, const HcSaturnPatchCoordinate corners[4]);
 #endif
 

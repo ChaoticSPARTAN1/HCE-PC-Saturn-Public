@@ -318,7 +318,71 @@ HcStatus hc_collision_sweep_cache_lengths(HcSweepScratch *scratch, const HcColli
     scratch->plane_lengths = entries;
     scratch->plane_length_count = count;
     scratch->plane_length_source = view->data;
+    scratch->branches = NULL;
+    scratch->branch_count = 0;
+    scratch->prefixes = NULL;
+    scratch->ray_nodes = NULL;
+    scratch->sphere_scale_q10 = 0;
+    /* The verified view stays immutable for this cache binding. Enclose
+       every normal with a single upward-rounded scale, computed once. */
+    if (view->data[7]==3u) {
+        const HcWireFast wf=wire_fast_init(view);
+        uint64_t largest=0;
+        for (uint32_t i=0; i<view->plane_count; ++i) {
+            HcCollisionPlane p=wire_fast_plane(&wf,i);
+            const int64_t x=p.normal[0], y=p.normal[1], z=p.normal[2];
+            const uint64_t squared=(uint64_t)(x*x+y*y+z*z);
+            if (squared>largest) largest=squared;
+        }
+        scratch->sphere_scale_q10=(uint32_t)((ceil_sqrt(largest)+1048575u)>>20);
+    }
     return HC_OK;
+}
+
+HcStatus hc_collision_sweep_cache_branches(HcSweepScratch *scratch, HcSweepBranch *entries, size_t count)
+{
+    if (!scratch || !scratch->plane_length_source || !entries || !count ||
+        (count & (count-1u)) || count > SIZE_MAX / sizeof(*entries)) return HC_INVALID_ARGUMENT;
+    memset(entries,0,count*sizeof(*entries));
+    scratch->branches = entries;
+    scratch->branch_count = count;
+    return HC_OK;
+}
+
+/* hc_collision_plane_validate bounds the L1 norm by 2^31. After the
+   Q20 shift a Q16 step on every axis costs at most 2048 Q26 units.
+   Reserve a strict separation for both endpoints, body extent and the
+   bevel near threshold. All other cases still use exact classification. */
+static inline uint32_t absolute_delta(int32_t a, int32_t b)
+{
+    return a >= b ? (uint32_t)a-(uint32_t)b : (uint32_t)b-(uint32_t)a;
+}
+
+static inline uint32_t box_extent(HcCollisionPoint start, HcCollisionPoint end, uint32_t height)
+{
+    const uint32_t x=absolute_delta(start.x,end.x), y=absolute_delta(start.y,end.y);
+    const uint32_t z=absolute_delta(start.z,end.z);
+    uint32_t d=x>y ? x : y;
+    if (z>d) d=z;
+    return d>UINT32_MAX-height ? UINT32_MAX : d+height;
+}
+
+static inline int inside_branch(const HcSweepBranch *entry, uint32_t node,
+                                HcCollisionPoint point, uint32_t extent)
+{
+    if (entry->node != node || entry->reach <= extent) return 0;
+    uint32_t r=entry->reach-extent;
+    return absolute_delta(point.x,entry->origin.x) <= r &&
+           absolute_delta(point.y,entry->origin.y) <= r &&
+           absolute_delta(point.z,entry->origin.z) <= r;
+}
+
+static inline void remember_branch(HcSweepBranch *entry, uint32_t node, uint32_t child, uint32_t edge,
+                                   HcCollisionPoint point, int64_t clearance)
+{
+    uint64_t reach=(uint64_t)(clearance-1)>>11;
+    if (reach>INT32_MAX || !reach) return;
+    *entry=(HcSweepBranch){point,node,child,edge,(uint32_t)reach};
 }
 
 static inline uint32_t normal_length(const HcCollisionPlane *plane, uint32_t id,
@@ -356,7 +420,7 @@ static inline __attribute__((always_inline)) int64_t distance_q26_nd(
     const int64_t dot = (int64_t)n[0] * point.x +
         (int64_t)n[1] * point.y +
         (int64_t)n[2] * point.z;
-    return floor_div_q20(dot) - ((int64_t)d << 10);
+    return floor_div_q20(dot) - ((int64_t)d * 1024);
 }
 
 static inline int64_t distance_q26(const HcCollisionPlane *plane, HcCollisionPoint point) {
@@ -367,7 +431,7 @@ static inline __attribute__((always_inline)) void distance_q26_pair_nd(
     const int32_t n[3], int32_t d,
     HcCollisionPoint start, HcCollisionPoint end,
     int64_t *from_out, int64_t *to_out) {
-    const int64_t d10 = (int64_t)d << 10;
+    const int64_t d10 = (int64_t)d * 1024;
     const int64_t df = (int64_t)n[0] * start.x +
         (int64_t)n[1] * start.y +
         (int64_t)n[2] * start.z;
@@ -394,6 +458,41 @@ static inline int64_t plane_uncertainty_q26(const HcCollisionPlane *plane) {
     int64_t u = 1 + (int64_t)((norm_l1 >> 20) + ((norm_l1 & 1048575u) != 0u));
     if (plane->error_q46) u += ceil_distance_q26(plane->error_q46);
     return u;
+}
+
+HcStatus hc_collision_sweep_cache_prefixes(HcSweepScratch *scratch, HcSweepPrefix *prefixes)
+{
+    if (!scratch || !scratch->plane_length_source || !prefixes) return HC_INVALID_ARGUMENT;
+    memset(prefixes, 0, HC_SWEEP_PREFIX_COUNT * sizeof(*prefixes));
+    scratch->prefixes = prefixes;
+    return HC_OK;
+}
+
+/* A two-unit cube around its center contains every starting point with
+   this key. The query must fit another two units, including the larger
+   bevel cutoff. Validated plane normals have L1 <= 2^31, so a unit on
+   each axis costs <= 2^27 at Q26. The strict test excludes contact,
+   clipping, a second child and any bevel contribution at both endpoints. */
+static void find_prefix(HcSweepPrefix *slot, const HcWireFast *wf,
+                        uint32_t x, uint32_t y, uint32_t z)
+{
+    const HcCollisionPoint center = {
+        (int32_t)(x << 17) + HC_SWEEP_ONE,
+        (int32_t)(y << 17) + HC_SWEEP_ONE,
+        (int32_t)(z << 17) + HC_SWEEP_ONE
+    };
+    uint32_t child=0, steps=0;
+    while (steps < SWEEP_BEVEL_DEPTH && !(child & LEAF_FLAG)) {
+        const HcCollisionNode node = wire_fast_node(wf, child);
+        const HcCollisionPlane plane = wire_fast_plane(wf, node.plane);
+        const int64_t distance = distance_q26(&plane, center);
+        const int64_t guard = plane_uncertainty_q26(&plane) + (INT64_C(3) << 27);
+        if (distance > guard) child=node.front;
+        else if (distance < -guard) child=node.back;
+        else break;
+        ++steps;
+    }
+    *slot=(HcSweepPrefix){x,y,z,child,steps+1u};
 }
 
 static int body_fits(HcCollisionPoint point, HcSweepBody body) {
@@ -490,6 +589,7 @@ static int solid_leaf_clip_bevels(const HcWireFast *wf, HcCollisionPoint start,
     *use_bevel_normal = 0;
     for (unsigned k = 0; k < depth; ++k) {
         const uint32_t edge = path_edges[k];
+        if (edge == UINT32_MAX) continue;
         const uint32_t plane_idx = edge & ~SWEEP_FRONT_BIT;
         const int is_front = (edge & SWEEP_FRONT_BIT) != 0;
         const HcCollisionPlane pl = wire_fast_plane(wf, plane_idx);
@@ -581,13 +681,134 @@ static int solid_leaf_clip_bevels(const HcWireFast *wf, HcCollisionPoint start,
     return interval->lower <= interval->upper;
 }
 
+HcStatus hc_collision_sweep_cache_rays(HcSweepScratch *scratch, HcSweepRayNode *nodes)
+{
+    if (!scratch || !scratch->plane_length_source || !nodes) return HC_INVALID_ARGUMENT;
+    memset(nodes, 0, HC_SWEEP_RAY_COUNT * sizeof(*nodes));
+    scratch->ray_nodes=nodes;
+    return HC_OK;
+}
+
+/* Keep the hit path free of packed reads. The complete node key prevents
+   a hash collision from reusing a different plane or pair of children. */
+static __attribute__((noinline)) void fill_ray_node(const HcWireFast *wf,
+                                                   uint32_t index, HcSweepRayNode *dst)
+{
+    const HcCollisionNode n=wire_fast_node(wf,index);
+    const HcCollisionPlane p=wire_fast_plane(wf,n.plane);
+    *dst=(HcSweepRayNode){index+1u,{p.normal[0],p.normal[1],p.normal[2]},
+                          p.distance,n.back,n.front,(uint16_t)n.plane,
+                          (uint16_t)plane_uncertainty_q26(&p)};
+}
+
+int hc_collision_box_empty(const HcCollisionWireView *view, HcSweepScratch *scratch,
+                           HcCollisionPoint low, HcCollisionPoint high)
+{
+    if (!view || !scratch || !view->data || !view->node_count || !scratch->intervals ||
+        !scratch->interval_capacity || low.x>high.x || low.y>high.y || low.z>high.z) return 0;
+    const HcWireFast wf=wire_fast_init(view);
+    HcSweepRayNode *nodes=wf.version==3u && scratch->plane_length_source==view->data
+                          ? scratch->ray_nodes : NULL;
+    uint32_t stack[12], top=0, index=0;
+    uint32_t remaining=scratch->visit_limit<48 ? scratch->visit_limit : 48;
+    for (;;) {
+        if (index==SOLID_NODE) return 0;
+        if (index & LEAF_FLAG) {
+            if (!top) return 1;
+            index=stack[--top];
+            continue;
+        }
+        if (!remaining--) return 0;
+        HcSweepRayNode temp, *n;
+        if (nodes) {
+            n=&nodes[index & (HC_SWEEP_RAY_COUNT-1u)];
+            if (n->key!=index+1u) fill_ray_node(&wf,index,n);
+        } else {
+            if (wf.version!=3u) return 0;
+            fill_ray_node(&wf,index,&temp);
+            n=&temp;
+        }
+        HcCollisionPoint a=low, b=high;
+        if (n->normal[0]<0) { a.x=high.x; b.x=low.x; }
+        if (n->normal[1]<0) { a.y=high.y; b.y=low.y; }
+        if (n->normal[2]<0) { a.z=high.z; b.z=low.z; }
+        int64_t minimum,maximum;
+        distance_q26_pair_nd(n->normal,n->distance,a,b,&minimum,&maximum);
+        /* A box encloses every sphere and segment. Keep both sides in the
+           uncertainty band, including two Q26 units for rounded support. */
+        const int32_t guard=(int32_t)n->margin+2;
+        if (minimum>guard) index=n->front;
+        else if (maximum < -guard) index=n->back;
+        else {
+            if (n->back==SOLID_NODE || n->front==SOLID_NODE) return 0;
+            if (n->front & LEAF_FLAG) index=n->back;
+            else if (n->back & LEAF_FLAG) index=n->front;
+            else {
+                if (top>=12 || top>=scratch->interval_capacity) return 0;
+                stack[top++]=n->front;
+                index=n->back;
+            }
+        }
+    }
+}
+
+/* A chassis only needs to know whether any solid is reachable. The
+   center moves linearly. Enclose both endpoints and take both branches
+   whenever the interval could touch a splitter. Leave precise contacts,
+   bevels and exceptional conditions to hc_collision_sweep. */
+int hc_collision_sphere_empty(const HcCollisionWireView *view, HcSweepScratch *scratch,
+                              HcCollisionPoint a, HcCollisionPoint b, int32_t radius)
+{
+    if (!view || !view->data || view->data[7]!=3u || !view->node_count || !scratch ||
+        !scratch->intervals || !scratch->interval_capacity || scratch->visit_limit<128u ||
+        !scratch->ray_nodes || scratch->plane_length_source!=view->data ||
+        radius<=0 || radius>HC_SWEEP_ONE) return 0;
+    const HcSweepBody sphere={radius,2*radius};
+    if (!body_fits(a,sphere) || !body_fits(b,sphere)) return 0;
+    a.z+=radius;
+    b.z+=radius;
+    const HcWireFast wire=wire_fast_init(view);
+    HcSweepRayNode *nodes=scratch->ray_nodes;
+    uint32_t stack[8], top=0, index=0, remaining=48;
+    /* The product bounds the radius in Q26. Allow two more units for
+       the floor and ceiling operations in the detailed sweep. */
+    const uint32_t scale=scratch->sphere_scale_q10;
+    if (!scale || scale>2048u) return 0;
+    const int32_t outer=radius*(int32_t)scale+2;
+    for (;;) {
+        if (index==SOLID_NODE || !remaining--) return 0;
+        if (index & LEAF_FLAG) {
+            if (!top) return 1;
+            index=stack[--top];
+            continue;
+        }
+        HcSweepRayNode *n=&nodes[index & (HC_SWEEP_RAY_COUNT-1u)];
+        if (n->key!=index+1u) fill_ray_node(&wire,index,n);
+        int64_t start, end;
+        distance_q26_pair_nd(n->normal,n->distance,a,b,&start,&end);
+        int32_t bound=outer+n->margin;
+        if (start>bound && end>bound) index=n->front;
+        else if (start < -bound && end < -bound) index=n->back;
+        else {
+            if (n->back==SOLID_NODE || n->front==SOLID_NODE) return 0;
+            if (n->front & LEAF_FLAG) index=n->back;
+            else if (n->back & LEAF_FLAG) index=n->front;
+            else {
+                if (top>=8u || top>=scratch->interval_capacity) return 0;
+                stack[top++]=n->front;
+                index=n->back;
+            }
+        }
+    }
+}
+
 /* Ultra-fast zero-radius point-ray / stationary-point BSP sweep.
    Eliminates 1 KB bevel stack, normal_length, capsule margins, empty-leaf
    pushes, and stack traffic on single-child descent. */
 #ifdef __sh__
 __attribute__((noinline))
 #endif
-static HcStatus sweep_point_ray(const HcWireFast *wf, HcCollisionPoint start,
+static HcStatus sweep_point_ray(const HcWireFast *wf, HcSweepRayNode *nodes, HcCollisionPoint start,
                                 HcCollisionPoint end,
                                 HcSweepScratch *scratch, HcSweepHit *out) {
     HcSweepHit result = {HC_SWEEP_ONE, 0, UINT32_MAX, {0, 0, 0}, 0, 0};
@@ -625,12 +846,20 @@ static HcStatus sweep_point_ray(const HcWireFast *wf, HcCollisionPoint start,
             }
             if (interval.child & LEAF_FLAG) break;
 
-            const HcCollisionNode node = wire_fast_node(wf, interval.child);
-            const HcCollisionPlane plane = wire_fast_plane(wf, node.plane);
-            const int64_t margin = plane_uncertainty_q26(&plane);
-
-            int64_t from, to;
-            distance_q26_pair(&plane, start, end, &from, &to);
+            HcCollisionNode node;
+            int64_t margin, from, to;
+            if (nodes) {
+                HcSweepRayNode *cached=&nodes[interval.child & (HC_SWEEP_RAY_COUNT-1u)];
+                if (cached->key!=interval.child+1u) fill_ray_node(wf,interval.child,cached);
+                node=(HcCollisionNode){cached->plane,cached->back,cached->front};
+                margin=cached->margin;
+                distance_q26_pair_nd(cached->normal,cached->distance,start,end,&from,&to);
+            } else {
+                node=wire_fast_node(wf,interval.child);
+                const HcCollisionPlane plane=wire_fast_plane(wf,node.plane);
+                margin=plane_uncertainty_q26(&plane);
+                distance_q26_pair(&plane,start,end,&from,&to);
+            }
 
             /* Fast one-sided classification (skips clip_positive on ~85-95% of nodes). */
             if (from > margin && to > margin) {
@@ -696,7 +925,8 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
     const int stationary = (start.x == end.x && start.y == end.y && start.z == end.z);
 
     if (body.radius == 0 && body.height == 0 && !stationary)
-        return sweep_point_ray(&wf, start, end, scratch, out);
+        return sweep_point_ray(&wf, wf.version==3u && scratch->plane_length_source==view->data
+                               ? scratch->ray_nodes : NULL, start, end, scratch, out);
 
     HcSweepHit result = {HC_SWEEP_ONE, 0, UINT32_MAX, {0, 0, 0}, 0, 0};
     HcSweepInterval interval = {0, 0, HC_SWEEP_ONE, UINT32_MAX, 0};
@@ -709,8 +939,28 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
     HcSweepPlaneLength *const entries =
         view->data == scratch->plane_length_source ? scratch->plane_lengths : NULL;
     const size_t mask = entries ? scratch->plane_length_count - 1u : 0u;
+    HcSweepRayNode *decoded=entries && wf.version==3u ? scratch->ray_nodes : NULL;
+    HcSweepBranch *branches=entries ? scratch->branches : NULL;
+    const size_t branch_mask=branches ? scratch->branch_count-1u : 0;
+    const uint32_t extent=branches ? box_extent(start,end,(uint32_t)body.height+(uint32_t)body.radius) : 0;
     size_t count = 0;
     uint8_t depth = 0;
+    if (branches && scratch->prefixes && extent <= 2u*HC_SWEEP_ONE) {
+        const uint32_t x=(uint32_t)start.x>>17, y=(uint32_t)start.y>>17, z=(uint32_t)start.z>>17;
+        HcSweepPrefix *slot=&scratch->prefixes[(x ^ y*17u ^ z*41u) & (HC_SWEEP_PREFIX_COUNT-1)];
+        if (!slot->steps || slot->x!=x || slot->y!=y || slot->z!=z)
+            find_prefix(slot,&wf,x,y,z);
+        const uint32_t steps=slot->steps-1u;
+        if (steps>visit_limit) return HC_CAPACITY;
+        result.visits=steps;
+        interval.child=slot->child;
+        if (interval.child!=SOLID_NODE && (interval.child & LEAF_FLAG)) {
+            *out=result;
+            return HC_OK;
+        }
+        depth=(uint8_t)steps;
+    }
+    const uint8_t skipped=depth;
 
     for (;;) {
         for (;;) {
@@ -722,7 +972,7 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
                 int use_bevel = 0;
                 if (body.radius != 0 && depth > 1u && depth <= SWEEP_BEVEL_DEPTH) {
                     if (!solid_leaf_clip_bevels(&wf, start, end, stationary, body, &interval,
-                                                path_edges, depth, bevel_normal, &use_bevel))
+                                                path_edges+skipped, depth-skipped, bevel_normal, &use_bevel))
                         break;
                     if (interval_pruned(&result, &interval)) break;
                 }
@@ -753,15 +1003,39 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
             }
             if (interval.child & LEAF_FLAG) break;
 
-            const HcCollisionNode node = wire_fast_node(&wf, interval.child);
-            const uint32_t plane_index = node.plane;
-            const HcCollisionPlane plane = wire_fast_plane(&wf, plane_index);
-            const uint32_t ax = abs32_u(plane.normal[0]);
-            const uint32_t ay = abs32_u(plane.normal[1]);
-            const uint32_t az = abs32_u(plane.normal[2]);
-            const uint32_t norm_l1 = ax + ay + az;
-            int64_t uncertainty = 1 + (int64_t)((norm_l1 >> 20) + ((norm_l1 & 1048575u) != 0u));
-            if (plane.error_q46) uncertainty += ceil_distance_q26(plane.error_q46);
+            HcSweepBranch *entry=branches ? &branches[interval.child & branch_mask] : NULL;
+            if (entry && inside_branch(entry,interval.child,start,extent)) {
+                const uint32_t child=entry->child;
+                if ((child & LEAF_FLAG) && child != SOLID_NODE) break;
+                interval.child=child;
+                /* The branch proof leaves more than (height + radius) * 2048
+                   at both endpoints. The bevel cutoff is at most
+                   (height + radius) * 2048, so no such plane can enter
+                   the near list. Preserve depth and all stack indices. */
+                if (depth < SWEEP_BEVEL_DEPTH) path_edges[depth++]=UINT32_MAX;
+                else depth=255u;
+                continue;
+            }
+            HcCollisionNode node;
+            HcCollisionPlane plane;
+            int64_t uncertainty;
+            if (decoded) {
+                HcSweepRayNode *cached=&decoded[interval.child & (HC_SWEEP_RAY_COUNT-1u)];
+                if (cached->key!=interval.child+1u) fill_ray_node(&wf,interval.child,cached);
+                node=(HcCollisionNode){cached->plane,cached->back,cached->front};
+                /* The cached uncertainty already includes the plane error.
+                   Only direction and distance enter the support calculation. */
+                plane=(HcCollisionPlane){{cached->normal[0],cached->normal[1],cached->normal[2]},
+                                          cached->distance,0};
+                uncertainty=cached->margin;
+            } else {
+                node=wire_fast_node(&wf,interval.child);
+                plane=wire_fast_plane(&wf,node.plane);
+                uncertainty=plane_uncertainty_q26(&plane);
+            }
+            const uint32_t plane_index=node.plane;
+            const uint32_t az=abs32_u(plane.normal[2]);
+            const uint32_t norm_l1=abs32_u(plane.normal[0])+abs32_u(plane.normal[1])+az;
             const uint8_t next_depth = depth < SWEEP_BEVEL_DEPTH ? (uint8_t)(depth + 1u) : 255u;
             const uint32_t back_edge = plane_index;
             const uint32_t front_edge = plane_index | SWEEP_FRONT_BIT;
@@ -773,6 +1047,7 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
             if (stationary) {
                 const int64_t from = distance_q26(&plane, start);
                 if (from > fast_margin) {
+                    if (entry) remember_branch(entry,interval.child,node.front,front_edge,start,from-uncertainty);
                     if ((node.front & LEAF_FLAG) && node.front != SOLID_NODE) break;
                     interval.child = node.front;
                     if (next_depth <= SWEEP_BEVEL_DEPTH) path_edges[next_depth - 1u] = front_edge;
@@ -780,6 +1055,7 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
                     continue;
                 }
                 if (from < -fast_margin) {
+                    if (entry) remember_branch(entry,interval.child,node.back,back_edge,start,-from-uncertainty);
                     if ((node.back & LEAF_FLAG) && node.back != SOLID_NODE) break;
                     interval.child = node.back;
                     if (next_depth <= SWEEP_BEVEL_DEPTH) path_edges[next_depth - 1u] = back_edge;
@@ -835,6 +1111,7 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
             /* Fast one-sided classification via triangle-inequality upper bound:
                skips normal_length(), ceil_sqrt(), and clip_positive() on ~95% of nodes. */
             if (from > fast_margin && to > fast_margin) {
+                if (entry) remember_branch(entry,interval.child,node.front,front_edge,start,from-uncertainty);
                 if ((node.front & LEAF_FLAG) && node.front != SOLID_NODE) break;
                 interval.child = node.front;
                 if (next_depth <= SWEEP_BEVEL_DEPTH) path_edges[next_depth - 1u] = front_edge;
@@ -842,6 +1119,7 @@ HcStatus hc_collision_sweep(const HcCollisionWireView *view, HcCollisionPoint st
                 continue;
             }
             if (from < -fast_margin && to < -fast_margin) {
+                if (entry) remember_branch(entry,interval.child,node.back,back_edge,start,-from-uncertainty);
                 if ((node.back & LEAF_FLAG) && node.back != SOLID_NODE) break;
                 interval.child = node.back;
                 if (next_depth <= SWEEP_BEVEL_DEPTH) path_edges[next_depth - 1u] = back_edge;

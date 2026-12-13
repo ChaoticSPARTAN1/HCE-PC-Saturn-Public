@@ -52,7 +52,7 @@ LIVE_POSES = (
 DEATH_CLIP = "stand landing-dead"
 
 # ACTORCOL.HCC v4: shared-geometry 4-bit CLUT with 5 baked yaw angles (mirrored at runtime
-# for full 8-direction coverage), 14 animation poses (11 live + 3 animated death fall),
+# for full 8-direction coverage), 14 infantry poses plus six mounted poses,
 # and silhouette-edge Fresnel noise buckets in CLUT indices 12..15.
 V4_VERSION = 4
 V4_FLAG_SHARED_CLUT4 = 3
@@ -79,6 +79,12 @@ V4_POSES = (
     ("death-0", "h-kill front gut", 10, 46, False, 32, 40),
     ("death-1", "h-kill front gut", 22, 46, False, 32, 32),
     ("death-2", "h-kill front gut", 1, 1, True, 48, 24),
+    ("hog-driver", "W-driver unarmed idle", 0, 1, False, 16, 16),
+    ("hog-gunner", "W-gunner fixed idle", 0, 1, False, 16, 20),
+    ("hog-passenger", "W-passenger rifle idle", 0, 1, False, 16, 16),
+    ("ghost-driver", "G-driver unarmed idle", 0, 1, False, 16, 16),
+    ("shade-gunner", "GT-gunner fixed idle", 0, 1, False, 16, 16),
+    ("tank-passenger", "scorpionLF rifle idle", 0, 1, False, 16, 16),
 )
 
 # Shared 4-bit CLUT layout (index 0 = transparent, 1..15 opaque with ECD=1):
@@ -475,7 +481,7 @@ def _raster_pose(polygons, evidence):
     return (right - left, bottom - top), pixels, {"masked_pixels": masked, "opaque_pixels": len(covered), **evidence}
 
 
-def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height):
+def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height, seat_width=None):
     """Rasterize one pose+angle with exact 3D normals into a (tile_w, tile_h) rich-pixel grid."""
     rotated = _rotate_polygons(polygons, angle_deg)
     vertices = [v for triangle, _ in rotated for v in triangle]
@@ -494,6 +500,13 @@ def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height):
     raster = _Raster(V4_SUPERSAMPLE_HEIGHT)
     raster.pixels = array("Q", [0]) * len(raster.pixels)
     distance = max(max_x - center_x + max(ref_world_height, pose_h, 0.8), 1.2)
+    if seat_width:
+        # Keep the animation origin at the seat marker in all five directions.
+        # Fit the original mesh to a fixed world rectangle with a long lens.
+        center_x = center_y = center_z = 0.0
+        distance = 128.0
+        raster.focal_x = distance * 128 / seat_width
+        raster.focal_y = distance * 128 / (11 / 16)
     for triangle, texture in rotated:
         cam_tri = []
         for v in triangle:
@@ -526,6 +539,13 @@ def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height):
     x_pad = (tile_w - dst_w_f) * 0.5
     y_pad = tile_h - dst_h_f
 
+    if seat_width:
+        if min_px < 96 or max_px >= 224 or min_py <= 0 or max_py >= 127:
+            raise SourceError("CAPACITY", "Vehicle pose exceeds marker-relative projection")
+        min_px, min_py = 96, 0
+        max_px, max_py = 223, 127
+        x_pad = y_pad = 0
+        scale = tile_h / 128
     out = [0] * (tile_w * tile_h)
     for ty in range(tile_h):
         sy0 = min_py + (ty - y_pad) / scale
@@ -534,9 +554,10 @@ def _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height):
         iy1 = min(max_py, int(math.ceil(sy1)) - 1)
         if iy0 > iy1:
             continue
+        x_scale = tile_w / 128 if seat_width else scale
         for tx in range(tile_w):
-            sx0 = min_px + (tx - x_pad) / scale
-            sx1 = min_px + (tx + 1.0 - x_pad) / scale
+            sx0 = min_px + (tx - x_pad) / x_scale
+            sx1 = min_px + (tx + 1.0 - x_pad) / x_scale
             ix0 = max(min_px, int(math.floor(sx0)))
             ix1 = min(max_px, int(math.ceil(sx1)) - 1)
             if ix0 > ix1:
@@ -616,7 +637,9 @@ def _quantize_shared_edition_v4(edition_tiles, profile_colors, team_colors=TEAM_
     fresnel_samples = []
 
     classified_tiles = []
-    for (tile_w, tile_h), grid in edition_tiles:
+    for tile_num, ((tile_w, tile_h), grid) in enumerate(edition_tiles):
+        # Keep all original infantry tiles and their shared palette byte-stable.
+        sample = tile_num < 14 * len(V4_ANGLES)
         tags = [None] * (tile_w * tile_h)
         for y in range(tile_h):
             row = y * tile_w
@@ -643,13 +666,13 @@ def _quantize_shared_edition_v4(edition_tiles, profile_colors, team_colors=TEAM_
                 )
                 if is_fresnel:
                     tags[row + x] = ("fresnel", r, g, b, mask, noise, sort_lum, sr, sg, sb)
-                    fresnel_samples.append((noise, r, g, b, mask, sort_lum))
+                    if sample: fresnel_samples.append((noise, r, g, b, mask, sort_lum))
                 elif mask < 32:
                     tags[row + x] = ("unmasked", r, g, b, mask, noise, sort_lum, sr, sg, sb)
-                    unmasked_samples.append((sort_lum, r, g, b, mask))
+                    if sample: unmasked_samples.append((sort_lum, r, g, b, mask))
                 else:
                     tags[row + x] = ("armor", r, g, b, mask, noise, sort_lum, sr, sg, sb)
-                    armor_samples.append((sort_lum, r, g, b, mask))
+                    if sample: armor_samples.append((sort_lum, r, g, b, mask))
         classified_tiles.append((tile_w, tile_h, tags))
 
     if not armor_samples or not fresnel_samples or not unmasked_samples:
@@ -692,6 +715,8 @@ def _quantize_shared_edition_v4(edition_tiles, profile_colors, team_colors=TEAM_
             else:
                 c_idx = _CLUT_ARMOR[bucket_of(sort_lum, armor_cuts)]
             indices[i] = c_idx
+            if len(packed_tiles) >= 14 * len(V4_ANGLES):
+                continue
             slot = acc[c_idx]
             slot[0] += r
             slot[1] += g
@@ -788,9 +813,12 @@ def _bake_v4_edition(reader, definitions, name, edition, resources, palette, che
         frame = max(0, min(row["frame count"] - 1, frame))
         polygons, source = _actor_polygons(graph, binding, models, actor_materials, clip_idx, frame, idle_clip_idx, check)
         pose_dims.append((tile_w, tile_h))
+        seat_width = None
+        if len(pose_dims) > 14:
+            seat_width = (9 if pose_name == "hog-gunner" else 14) / 16
         angle_rows = []
         for angle_deg in V4_ANGLES:
-            grid, tile_info = _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height)
+            grid, tile_info = _raster_v4_tile(polygons, angle_deg, tile_w, tile_h, ref_world_height, seat_width)
             edition_tiles.append(((tile_w, tile_h), grid))
             angle_rows.append({"angle": angle_deg, **tile_info})
         pose_evidence.append({
@@ -1088,7 +1116,7 @@ def build_actor_color_bundle(*, catalogue, definitions, xbe_path, output, palett
         "team_colors": TEAM_COLORS,
         "team_color_authority": "Original team change-color path uses global red and blue RGB endpoints.",
         "limits": [
-            "Shared-geometry 4-bit CLUT bank: 14 source-derived third-person poses (idle, 4-frame run, crouch, airborne, fire, melee, grenade, flinch, 3-frame death) x 5 baked yaw angles mirrored at runtime for 8-direction coverage.",
+            "Shared-geometry 4-bit CLUT bank: 20 source-derived third-person poses (idle, 4-frame run, crouch, airborne, fire, melee, grenade, flinch, 3-frame death, six mounted idle poses) x 5 baked yaw angles mirrored at runtime for 8-direction coverage.",
             "CLUT indices 12..15 encode silhouette-edge Fresnel pixels modulated by owned plasma shield noise for per-actor dynamic shield hit, depletion, recharge wipe, overshield, and active camo swaps.",
         ],
     }

@@ -1,6 +1,7 @@
 """Local source selection and cancellable identification window."""
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import queue
@@ -9,7 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from .identify import check_game_files
-from .cache_reader import Cancelled, SourceError
+from .cache_reader import Cancelled, SourceError, checked_path
 from .dependencies import SETUP_PATHS, decoder_tools, find_blender, save_dependencies, world_dependencies
 from .space_theme import COLORS, INSTALLER_NAME, SpaceHeader, apply_theme
 
@@ -26,6 +27,7 @@ SETUP_FIELDS = (
 STAGE_MESSAGES = {
     "verify-executable": "Verifying original Xbox executable…",
     "cook-maps": "Building Saturn map banks…",
+    "cook-render-data": "Preparing map textures and lighting…",
     "cook-render": "Preparing world textures…",
     "cook-gameplay": "Reading original gameplay data…",
     "gameplay-vehicles": "Reading original vehicle physics and driving data…",
@@ -39,6 +41,7 @@ STAGE_MESSAGES = {
     "cook-proj-fx": "Preparing original projectile and tracer effects…",
     "cook-shield-fx": "Preparing original energy shield effects…",
     "cook-teleporter-fx": "Preparing original teleporter portal effects…",
+    "cook-teleporter-receivers": "Checking one-way teleporter receiver positions…",
     "vehicle-blender-extract": "Extracting original 3D vehicle models…",
     "vehicle-blender-cook": "Cooking 3D hybrid vehicle hulls in Blender…",
     "vehicle-blender-blend": "Cooking 3D hybrid vehicle hulls in Blender…",
@@ -46,7 +49,7 @@ STAGE_MESSAGES = {
     "gameplay-plasma-vent": "Preparing original plasma vent effects…",
     "actor-color-sprites": "Preparing character sprites for profile colors…",
     "cook-ctf-flags": "Preparing original Capture the Flag banners…",
-    "gameplay-reticles": "Preparing original weapon reticles…",
+    "gameplay-reticles": "Preparing weapon and vehicle seat reticles…",
     "gameplay-ammo-hud": "Preparing original ammo counters…",
     "gameplay-weapon-icons": "Preparing original weapon HUD icons…",
     "gameplay-rifle-display": "Preparing the original rifle display…",
@@ -70,6 +73,31 @@ BUILD_STAGE_DETAILS = {
 }
 
 
+def _prepared_receipt(output, result, relief, source_mips=False, near32=False, terrain=False, priority=False,
+                      filter_lightmaps=False):
+    """Bind the build to the completed cook and the option selected before it started."""
+    with checked_path(output / "GAME_DATA.json").open("rb") as stream:
+        data = stream.read((1 << 20) + 1)
+    if len(data) > 1 << 20:
+        raise SourceError("CAPACITY", "The game asset receipt exceeds its size limit.")
+    try:
+        saved = json.loads(data)
+    except ValueError as error:
+        raise SourceError("INTEGRITY", "The game asset receipt is unreadable.") from error
+    if not isinstance(saved, dict) or saved != result or not isinstance(saved.get("reports"), dict):
+        raise SourceError("INTEGRITY", "The game asset receipt changed after preparation.")
+    if (("relief/MANIFEST.json" in saved["reports"]) != bool(relief)
+            or saved.get("baked_only", False) is not (relief == "baked")
+            or saved.get("source_mips", False) is not source_mips
+            or saved.get("near32", False) is not near32
+            or saved.get("terrain_detail", False) is not terrain
+            or saved.get("placement_priority", False) is not priority
+            or saved.get("filter_lightmaps", False) is not filter_lightmaps
+            or ((terrain or priority or filter_lightmaps) and not near32)):
+        raise SourceError("INTEGRITY", "The prepared lighting differs from the selected option.")
+    return hashlib.sha256(data).hexdigest()
+
+
 class InstallerWindow(ttk.Frame):
     def __init__(self, master, project_root):
         self.theme = apply_theme(master)
@@ -91,8 +119,8 @@ class InstallerWindow(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(5, weight=1)
         self.header = SpaceHeader(self)
-        self.header.grid(row=0, column=0, sticky="ew", pady=(0, 20))
-        sources = ttk.LabelFrame(self, text="Game files", padding=16)
+        self.header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        sources = ttk.LabelFrame(self, text="Game files", padding=(14,6))
         sources.grid(row=2, column=0, sticky="ew")
         sources.columnconfigure(1, weight=1)
         self.source_controls = []
@@ -107,9 +135,39 @@ class InstallerWindow(ttk.Frame):
                 image_button = ttk.Button(sources, text="Image…", command=self.browse_image)
                 image_button.grid(row=row, column=3, padx=(6, 0), pady=6)
                 self.source_controls.append(image_button)
-        ttk.Label(sources, text="Build locally from your own Xbox backup image and PC maps folder.", style="Panel.TLabel").grid(row=2, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        self.relief = tk.StringVar(value="standard")
+        self.source_mips = tk.BooleanVar(value=False)
+        choices = ttk.Frame(sources)
+        choices.grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        for label, mode in (("Standard", "standard"), ("Baked relief", "baked"),
+                            ("Baked + live (4 MB)", "live"), ("Live + adaptive (4 MB)", "near32")):
+            option = ttk.Radiobutton(choices, text=label, value=mode,
+                                     variable=self.relief, command=self.texture_mode_changed)
+            option.pack(side="left", padx=(0, 12))
+            self.source_controls.append(option)
+        textures = ttk.Frame(sources)
+        textures.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        mip = ttk.Checkbutton(textures, text="Use source mipmaps", variable=self.source_mips,
+                              command=self.texture_mode_changed)
+        mip.pack(side="left")
+        self.source_controls.append(mip)
+        self.terrain = tk.BooleanVar(value=False)
+        blend = ttk.Checkbutton(textures, text="Blend source terrain detail (experimental, 4 MB)",
+                                variable=self.terrain, command=self.terrain_changed)
+        blend.pack(side="left", padx=(16, 0))
+        self.source_controls.append(blend)
+        self.priority = tk.BooleanVar(value=False)
+        priority = ttk.Checkbutton(textures, text="Prioritize playable areas",
+                                   variable=self.priority, command=self.priority_changed)
+        priority.pack(side="left", padx=(12, 0))
+        self.source_controls.append(priority)
+        self.filter_lightmaps = tk.BooleanVar(value=False)
+        light_filter = ttk.Checkbutton(textures, text="Filter lighting + color", variable=self.filter_lightmaps,
+                                       command=self.lightmap_filter_changed)
+        light_filter.pack(side="left", padx=(12, 0))
+        self.source_controls.append(light_filter)
         actions = ttk.Frame(self)
-        actions.grid(row=3, column=0, sticky="ew", pady=16)
+        actions.grid(row=3, column=0, sticky="ew", pady=10)
         self.check_button = ttk.Button(actions, text="Check game files", command=self.start_check, style="Primary.TButton")
         self.check_button.pack(side="left")
         self.cancel_button = ttk.Button(actions, text="Cancel", command=self.cancel, state="disabled")
@@ -121,11 +179,11 @@ class InstallerWindow(ttk.Frame):
         self.convert_button = ttk.Button(actions, text="Prepare Saturn maps", command=self.start_conversion, state="disabled")
         self.convert_button.pack(side="right", padx=8)
         status = ttk.Frame(self)
-        status.grid(row=4, column=0, sticky="ew", pady=(0, 12))
+        status.grid(row=4, column=0, sticky="ew", pady=(0, 8))
         status.columnconfigure(0, weight=1)
         ttk.Label(status, textvariable=self.message, wraplength=820, style="Status.TLabel").grid(row=0, column=0, sticky="w")
         self.progress = ttk.Progressbar(status, mode="determinate", maximum=24)
-        self.progress.grid(row=1, column=0, sticky="ew", pady=8)
+        self.progress.grid(row=1, column=0, sticky="ew", pady=5)
         ttk.Label(status, textvariable=self.detail, wraplength=820, style="Muted.TLabel").grid(row=2, column=0, sticky="w")
         table = ttk.Frame(self)
         table.grid(row=5, column=0, sticky="nsew")
@@ -139,7 +197,7 @@ class InstallerWindow(ttk.Frame):
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.rows.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.rows.configure(yscrollcommand=scroll.set)
-        ttk.Label(self, text="An Xbox backup image lets you prepare the maps, original menu assets and gameplay data. Choose a maps folder to prepare the maps alone.", wraplength=820, style="Muted.TLabel").grid(row=6, column=0, sticky="w", pady=(16, 6))
+        ttk.Label(self, text="Use your Xbox image and PC maps for a full build. A maps folder alone prepares maps only.", wraplength=820, style="Muted.TLabel").grid(row=6, column=0, sticky="w", pady=(8, 4))
         ttk.Label(self, text="Unofficial homebrew project · Files and reports stay local", style="Quiet.TLabel").grid(row=7, column=0, sticky="w")
         master.protocol("WM_DELETE_WINDOW", self.close)
         self.after(50, self.drain)
@@ -262,6 +320,37 @@ class InstallerWindow(ttk.Frame):
         self.worker = threading.Thread(target=self.check_worker, args=selected, daemon=False)
         self.worker.start()
 
+    def lightmap_filter_changed(self):
+        if self.filter_lightmaps.get():
+            self.relief.set("near32")
+        self.texture_mode_changed()
+
+    def priority_changed(self):
+        if self.priority.get():
+            self.relief.set("near32")
+        self.texture_mode_changed()
+
+    def terrain_changed(self):
+        if self.terrain.get():
+            self.relief.set("near32")
+        self.texture_mode_changed()
+
+    def texture_mode_changed(self):
+        if self.relief.get() == "near32":
+            self.source_mips.set(True)
+        else:
+            self.terrain.set(False)
+            self.priority.set(False)
+            self.filter_lightmaps.set(False)
+        self.relief_changed()
+
+    def relief_changed(self):
+        if self.prepared:
+            self.prepared = None
+            self.build_button.configure(state="disabled")
+            self.message.set("Rendering option changed. Prepare game assets again to use this setting.")
+            self.detail.set("Previously prepared files are unchanged.")
+
     def start_conversion(self):
         if self.worker and self.worker.is_alive():
             return
@@ -282,10 +371,15 @@ class InstallerWindow(ttk.Frame):
         for widget in self.source_controls + [self.check_button, self.setup_button, self.convert_button, self.build_button]:
             widget.configure(state="disabled")
         self.cancel_button.configure(state="normal")
-        self.worker = threading.Thread(target=self.convert_worker, args=(self.result, xbox_image), daemon=False)
+        lighting = {"standard": False, "live": True, "baked": "baked", "near32": True}[self.relief.get()]
+        self.worker = threading.Thread(target=self.convert_worker,
+                                       args=(self.result, xbox_image, lighting, self.source_mips.get(),
+                                             self.relief.get() == "near32", self.terrain.get(), self.priority.get(),
+                                             self.filter_lightmaps.get()), daemon=False)
         self.worker.start()
 
-    def convert_worker(self, catalogue, xbox_image=None):
+    def convert_worker(self, catalogue, xbox_image=None, relief=False, source_mips=False, near32=False, terrain=False, priority=False,
+                       filter_lightmaps=False):
         def progress(event):
             try:
                 self.events.put_nowait(("progress", event))
@@ -304,8 +398,11 @@ class InstallerWindow(ttk.Frame):
             if xbox_image:
                 tools = decoder_tools(self.project_root, dependencies)
                 output = self.project_root / ".private/installer/game-builds" / stamp
-                result = prepare_game_data(**options, output=output, xbox_image=xbox_image, decoder_tools=tools)
-                receipt = hashlib.sha256((output / "GAME_DATA.json").read_bytes()).hexdigest()
+                result = prepare_game_data(**options, output=output, xbox_image=xbox_image, decoder_tools=tools,
+                                           relief=relief, source_mips=source_mips, near32=near32, terrain=terrain,
+                                           priority=priority, filter_lightmaps=filter_lightmaps)
+                receipt = _prepared_receipt(output, result, relief, source_mips, near32, terrain, priority,
+                                            filter_lightmaps)
                 self.events.put(("assets-prepared", (result, output, receipt)))
             else:
                 output = self.project_root / ".private/installer/source-builds" / stamp
@@ -431,7 +528,20 @@ class InstallerWindow(ttk.Frame):
                 value, output, receipt = value
                 self.prepared = (output, receipt)
                 self.progress["maximum"] = self.progress["value"] = value["map_count"]
-                self.message.set("Game assets prepared from the checked backups.")
+                lighting = "experimental lighting" if "relief/MANIFEST.json" in value["reports"] else "standard lighting"
+                if value.get("baked_only"):
+                    lighting = "baked relief"
+                if value.get("source_mips"):
+                    lighting += " and source mipmaps"
+                if value.get("near32"):
+                    lighting += " with 32×32 near textures and 64×64 source crops"
+                if value.get("terrain_detail"):
+                    lighting += " and source terrain detail"
+                if value.get("placement_priority"):
+                    lighting += " with playable areas prioritized"
+                if value.get("filter_lightmaps"):
+                    lighting += " and filtered lighting with base surface color"
+                self.message.set(f"Game assets prepared from the checked backups with {lighting}.")
                 self.detail.set(f"All 19 map banks are prepared, with original ladder surfaces on {value['ladder_map_count']} maps. Weapons, effects, vehicles, HUD and audio are ready to build.")
                 self.finish()
             elif kind == "disc-built":
@@ -439,6 +549,13 @@ class InstallerWindow(ttk.Frame):
                 self.message.set(f"Combined Saturn playtest built with {value['map_count']} maps.")
                 features = value.get("features") or {}
                 enabled = [label for key, label in (
+                    ("relief", "experimental lighting"),
+                    ("baked_only", "baked relief"),
+                    ("source_mips", "source mipmaps"),
+                    ("near32", "adaptive near textures"),
+                    ("terrain_detail", "source terrain detail"),
+                    ("placement_priority", "priority near placements"),
+                    ("filter_lightmaps", "filtered lighting"),
                     ("all_weapons", "all 10 weapons"),
                     ("plasma", "plasma weapons"),
                     ("weapon_effects", "weapon effects"),

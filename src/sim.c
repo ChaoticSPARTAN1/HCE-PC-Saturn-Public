@@ -1,4 +1,7 @@
 #include "hc/sim.h"
+#ifdef HC_RELIEF
+#include "../target/saturn/relief.h"
+#endif
 #include <string.h>
 
 #if defined(__GNUC__) && defined(__sh__)
@@ -4207,6 +4210,21 @@ static HcStatus update_projectiles(HcMatch *match, HcMatchEvents *events) {
             if (best <= MATCH_ONE &&
                 !point_add(projectile->position, step_fraction(delta, best), &trace_end)) return HC_CAPACITY;
         }
+#ifdef HC_RELIEF
+        /* Observe existing contact positions without consuming a gameplay event slot. */
+        if (projectile->vehicle_weapon >= HC_VEH_WEP_GHOST_PLASMA ||
+            (!projectile->vehicle_weapon && (bolt || weapon->plasma_rifle_ready ||
+                                             weapon->burn_ready || weapon->fuel_rod_ready))) {
+            const bool terminal = world.hit || target != HC_MATCH_NO_SLOT || expired ||
+                                  !distance || distance >= (uint32_t)projectile->range_left;
+            if (projectile->vehicle_weapon || !weapon->burn_ready || terminal) {
+                HcCollisionPoint at = end;
+                if (best <= MATCH_ONE)
+                    (void)point_add(projectile->position, step_fraction(delta, best), &at);
+                hc_relief_projectile(projectile, at, match->tick, terminal);
+            }
+        }
+#endif
         if (projectile->tracer) {
             projectile->trace_start = projectile->position;
             projectile->trace_segment = trace_end.x != projectile->trace_start.x ||

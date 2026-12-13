@@ -20,6 +20,7 @@ EXACT_FILES = (
     ".gitignore",
     "CMakeLists.txt",
     "IMPLEMENTATION-STATUS.md",
+    "OPEN-CE-QUALITY-GOAL.md",
     "INSTALLER.cmd",
     "INSTALLER-README.md",
     "INSTALLER-SETUP.md",

@@ -92,10 +92,66 @@ static int sphere_foot(const HcWarthogMotion *motion, const HcVehicleMassSphere 
                  ((int64_t)s*p.x+(int64_t)c*p.y)/ONE,(int64_t)p.z-sphere->radius,out);
 }
 
+/* Transform the exposed vertices in the same roll, pitch and yaw order
+   as the rigid chassis. Collision coordinates use forward, left, up. */
+typedef struct { int32_t sp, cp, sr, cr; } HcSupportAngles;
+static HcSupportAngles support_angles(const HcWarthogMotion *p)
+{
+    return (HcSupportAngles){sine((uint16_t)p->pitch), sine((uint16_t)(p->pitch + 16384)),
+        sine((uint16_t)p->roll), sine((uint16_t)(p->roll + 16384))};
+}
+
+static int support_world(const HcWarthogMotion *pose, HcCollisionPoint p,
+                         int32_t sy, int32_t cy, const HcSupportAngles *a,
+                         HcCollisionPoint *result)
+{
+    int32_t x = p.x, y = p.y, z = p.z;
+    if (pose->roll) {
+        y = (int32_t)(((int64_t)a->cr*p.y - (int64_t)a->sr*p.z)/ONE);
+        z = (int32_t)(((int64_t)a->sr*p.y + (int64_t)a->cr*p.z)/ONE);
+    }
+    if (pose->pitch) {
+        x = (int32_t)(((int64_t)a->cp*p.x - (int64_t)a->sp*z)/ONE);
+        z = (int32_t)(((int64_t)a->sp*p.x + (int64_t)a->cp*z)/ONE);
+    }
+    return point(pose->position,((int64_t)cy*x-(int64_t)sy*y)/ONE,
+                 ((int64_t)sy*x+(int64_t)cy*y)/ONE,z,result);
+}
+
+static int32_t min_axis(int32_t a, int32_t b) { return a<b ? a : b; }
+static int32_t max_axis(int32_t a, int32_t b) { return a>b ? a : b; }
+
+static int path_empty(const HcWarthogMotion *a, const HcWarthogMotion *b,
+                      const HcWarthogRules *r, const HcCollisionWireView *v, HcSweepScratch *s)
+{
+    const int32_t radius=r->body_extent.radius;
+    if (radius<=0 || r->probe_count>12) return 0;
+    int32_t floor=r->body_extent.low;
+    if (r->probe_count) {
+        const int32_t p=max_axis(a->pitch<0 ? -a->pitch : a->pitch,b->pitch<0 ? -b->pitch : b->pitch);
+        const int32_t t=max_axis(a->roll<0 ? -a->roll : a->roll,b->roll<0 ? -b->roll : b->roll);
+        if (p>16384 || t>16384) return 0;
+        const int64_t drop=(int64_t)r->support_extent.x*sine((uint16_t)p) +
+                           (int64_t)r->support_extent.y*sine((uint16_t)t);
+        floor=min_axis(floor,r->support_extent.low-(int32_t)((drop+ONE-1)/ONE));
+    }
+    HcCollisionPoint low={min_axis(a->position.x,b->position.x),min_axis(a->position.y,b->position.y),
+                          min_axis(a->position.z,b->position.z)};
+    HcCollisionPoint high={max_axis(a->position.x,b->position.x),max_axis(a->position.y,b->position.y),
+                           max_axis(a->position.z,b->position.z)};
+    if (!point(low,-radius,-radius,floor,&low) ||
+        !point(high,radius,radius,r->body_extent.high,&high)) return 0;
+    return hc_collision_box_empty(v,s,low,high);
+}
+
 static HcStatus chassis_blocked(const HcWarthogMotion *prior, const HcWarthogMotion *next,
                                   const HcWarthogRules *rules, const HcCollisionWireView *collision,
                                   HcSweepScratch *scratch, int *blocked)
 {
+    if (path_empty(prior,next,rules,collision,scratch)) {
+        *blocked=0;
+        return HC_OK;
+    }
     const int32_t s0 = sine(prior->yaw), c0 = sine((uint16_t)(prior->yaw+16384u));
     const int32_t s1 = sine(next->yaw), c1 = sine((uint16_t)(next->yaw+16384u));
     const unsigned count = active_points(rules);
@@ -105,9 +161,31 @@ static HcStatus chassis_blocked(const HcWarthogMotion *prior, const HcWarthogMot
         HcCollisionPoint from, to;
         if (!sphere_foot(prior,sphere,s0,c0,&from) || !sphere_foot(next,sphere,s1,c1,&to))
             return HC_CAPACITY;
+        if (hc_collision_sphere_empty(collision,scratch,from,to,sphere->radius)) continue;
         HcSweepHit hit;
         HcStatus status = hc_collision_sweep(collision,from,to,
             (HcSweepBody){sphere->radius,2*sphere->radius},scratch,&hit);
+        if (status != HC_OK) return status;
+        if (hit.hit) {
+            *blocked = 1;
+            break;
+        }
+    }
+    if (*blocked || !rules->probe_count) return HC_OK;
+    if (rules->probe_count > sizeof rules->probe/sizeof rules->probe[0]) return HC_INTEGRITY;
+    const int same_tilt = prior->pitch == next->pitch && prior->roll == next->roll;
+    const HcSupportAngles a = support_angles(prior);
+    const HcSupportAngles b = same_tilt ? a : support_angles(next);
+    for (unsigned i = 0; i < rules->probe_count; ++i) {
+        HcCollisionPoint from, to;
+        if (!support_world(prior,rules->probe[i],s0,c0,&a,&from)) return HC_CAPACITY;
+        if (same_tilt && prior->yaw == next->yaw) {
+            if (!point(from,(int64_t)next->position.x-prior->position.x,
+                       (int64_t)next->position.y-prior->position.y,
+                       (int64_t)next->position.z-prior->position.z,&to)) return HC_CAPACITY;
+        } else if (!support_world(next,rules->probe[i],s1,c1,&b,&to)) return HC_CAPACITY;
+        HcSweepHit hit;
+        HcStatus status = hc_collision_sweep(collision,from,to,(HcSweepBody){0,0},scratch,&hit);
         if (status != HC_OK) return status;
         if (hit.hit) {
             *blocked = 1;
@@ -131,25 +209,28 @@ HcStatus hc_warthog_place(HcWarthogMotion *motion, const HcWarthogRules *rules,
         if (radius <= 0 || radius > ONE) return HC_INTEGRITY;
         if (radius > lift) lift = radius;
     }
-    if (rules->vehicle_class == HC_VCLASS_BANSHEE && lift <= ONE) lift *= 2;
     int blocked;
     HcStatus status = chassis_blocked(motion,motion,rules,collision,scratch,&blocked);
     if (status != HC_OK) return status;
-    if (!blocked) {
-        if (rules->vehicle_class == HC_VCLASS_BANSHEE && rules->ground_depth > 0) {
-            HcWarthogMotion cushion = *motion;
-            if (point(motion->position,0,0,rules->ground_depth / 2,&cushion.position)) {
-                status = chassis_blocked(motion,&cushion,rules,collision,scratch,&blocked);
-                if (status != HC_OK) return status;
-                if (!blocked) motion->position = cushion.position;
-            }
-        }
-        return HC_OK;
-    }
+    /* Boarding rechecks parked vehicles. A clear craft already has its
+       placement clearance and must not gain height on each recheck. */
+    if (!blocked) return HC_OK;
 
     HcWarthogMotion lifted = *motion;
     if (!point(motion->position,0,0,lift,&lifted.position)) return HC_CAPACITY;
     status = chassis_blocked(&lifted,&lifted,rules,collision,scratch,&blocked);
+    /* Check the ordinary hull lift first: a full flight lift can hit
+       a hangar ceiling even when a lower pose is clear. Only retry with
+       the flight allowance or the Ghost's source hover clearance. */
+    if (status == HC_OK && blocked) {
+        if (rules->vehicle_class == HC_VCLASS_BANSHEE) lift *= 2;
+        else if (rules->vehicle_class == HC_VCLASS_GHOST &&
+                 rules->hover_height > 0 && rules->hover_height <= ONE)
+            lift += rules->hover_height;
+        else return HC_NOT_READY;
+        if (!point(motion->position,0,0,lift,&lifted.position)) return HC_CAPACITY;
+        status = chassis_blocked(&lifted,&lifted,rules,collision,scratch,&blocked);
+    }
     if (status != HC_OK || blocked) return status == HC_OK ? HC_NOT_READY : status;
     /* Search downward from the known-clear pose. The sweep also prevents taking
        a lower pose across an intervening solid. */
@@ -218,31 +299,39 @@ static HcStatus settle_ground(HcWarthogMotion *next, const HcWarthogRules *rules
         const int32_t target_z = ground_z - bottom + target_clearance + slope_lift + 16;
         const int32_t settled_z = approach(next->position.z, target_z, step);
         next->grounded = 1;
-        if (settled_z != next->position.z) {
-            HcWarthogMotion probe = *next;
-            int blocked = 0;
-            probe.position.z = settled_z;
+        HcWarthogMotion probe = *next;
+        const int32_t target_pitch = clamp_i32(-(int32_t)(fwd_n * RAD_TO_BAM16 / NORMAL_ONE), -max_tilt, max_tilt);
+        const int32_t target_roll = clamp_i32((int32_t)(side_n * RAD_TO_BAM16 / NORMAL_ONE) + extra_roll, -max_tilt, max_tilt);
+        probe.position.z = settled_z;
+        probe.pitch = (int16_t)approach(next->pitch, target_pitch, tilt_step);
+        probe.roll = (int16_t)approach(next->roll, target_roll, tilt_step);
+        int blocked = 0;
+        if (settled_z != next->position.z ||
+            (rules->probe_count && (probe.pitch != next->pitch || probe.roll != next->roll))) {
             status = chassis_blocked(next, &probe, rules, collision, scratch, &blocked);
             if (status != HC_OK) return status;
-            if (!blocked) next->position.z = settled_z;
         }
-        {
-            const int32_t target_pitch = clamp_i32(-(int32_t)(fwd_n * RAD_TO_BAM16 / NORMAL_ONE), -max_tilt, max_tilt);
-            const int32_t target_roll = clamp_i32((int32_t)(side_n * RAD_TO_BAM16 / NORMAL_ONE) + extra_roll, -max_tilt, max_tilt);
-            next->pitch = (int16_t)approach(next->pitch, target_pitch, tilt_step);
-            next->roll = (int16_t)approach(next->roll, target_roll, tilt_step);
+        if (!blocked) *next = probe;
+        else if (!rules->probe_count) {
+            next->pitch = probe.pitch;
+            next->roll = probe.roll;
         }
     } else {
         HcWarthogMotion probe = *next;
         int blocked = 0;
         next->grounded = 0;
+        probe.grounded = 0;
+        probe.pitch = (int16_t)approach(next->pitch, 0, tilt_step);
+        probe.roll = (int16_t)approach(next->roll, extra_roll, tilt_step);
         if (point(next->position, 0, 0, -step, &probe.position)) {
             status = chassis_blocked(next, &probe, rules, collision, scratch, &blocked);
             if (status != HC_OK) return status;
-            if (!blocked) next->position.z = probe.position.z;
+            if (!blocked) *next = probe;
         }
-        next->pitch = (int16_t)approach(next->pitch, 0, tilt_step);
-        next->roll = (int16_t)approach(next->roll, extra_roll, tilt_step);
+        if (!rules->probe_count) {
+            next->pitch = probe.pitch;
+            next->roll = probe.roll;
+        }
     }
     return HC_OK;
 }
@@ -408,6 +497,11 @@ HcStatus hc_vehicle_move(HcWarthogMotion *motion, const HcWarthogRules *rules,
             const int32_t dy = (int32_t)(((int64_t)s * next.speed - (int64_t)c * next.strafe_vel) / ONE);
             HcStatus status = try_ground_move(motion, &next, rules, dx, dy, collision, scratch);
             if (status != HC_OK) return status;
+        } else if (rules->probe_count && next.yaw != motion->yaw) {
+            int blocked = 0;
+            HcStatus status = chassis_blocked(motion,&next,rules,collision,scratch,&blocked);
+            if (status != HC_OK) return status;
+            if (blocked) next.yaw = motion->yaw;
         }
         if (rules->ground_depth > 0 || rules->hover_height > 0) {
             int32_t hover = rules->hover_height > 0 ? rules->hover_height : rules->ground_depth;
@@ -418,9 +512,17 @@ HcStatus hc_vehicle_move(HcWarthogMotion *motion, const HcWarthogRules *rules,
             if (status != HC_OK) return status;
             if (controls->handbrake && next.speed > 0) {
                 const int32_t lift_pitch = (2730 * next.speed) / rules->forward_speed;
-                next.pitch = (int16_t)approach(next.pitch, lift_pitch, 364);
+                HcWarthogMotion probe = next;
+                probe.pitch = (int16_t)approach(next.pitch, lift_pitch, 364);
+                int blocked = 0;
+                if (rules->probe_count && probe.pitch != next.pitch) {
+                    status = chassis_blocked(&next,&probe,rules,collision,scratch,&blocked);
+                    if (status != HC_OK) return status;
+                }
+                if (!blocked) next.pitch = probe.pitch;
             }
         }
+        if (rules->probe_count) next.turret_yaw = next.yaw;
         *motion = next;
         return HC_OK;
     }
@@ -440,6 +542,11 @@ HcStatus hc_vehicle_move(HcWarthogMotion *motion, const HcWarthogRules *rules,
             HcStatus status = try_ground_move(motion, &next, rules, dx, dy, collision, scratch);
             if (status != HC_OK) return status;
             advance_wheels(&next, rules);
+        } else if (rules->probe_count && next.yaw != motion->yaw) {
+            int blocked = 0;
+            HcStatus status = chassis_blocked(motion,&next,rules,collision,scratch,&blocked);
+            if (status != HC_OK) return status;
+            if (blocked) next.yaw = motion->yaw;
         }
         if (rules->ground_depth > 0) {
             HcStatus status = settle_ground(&next, rules, 0, 0, collision, scratch);
@@ -575,7 +682,13 @@ HcStatus hc_vehicle_move(HcWarthogMotion *motion, const HcWarthogRules *rules,
                     status = chassis_blocked(motion, &cand, rules, collision, scratch, &blocked);
                     if (status != HC_OK) return status;
                     next.position = motion->position;
-                    if (blocked) next.yaw = motion->yaw;
+                    if (blocked) {
+                        next.yaw = motion->yaw;
+                        if (rules->probe_count) {
+                            next.pitch = motion->pitch;
+                            next.roll = motion->roll;
+                        }
+                    }
                     next.speed = 0;
                     next.vertical_vel = 0;
                     if (dz <= 0) next.grounded = 1;
@@ -598,13 +711,23 @@ HcStatus hc_vehicle_move(HcWarthogMotion *motion, const HcWarthogRules *rules,
                     cand.position = motion->position;
                     status = chassis_blocked(motion, &cand, rules, collision, scratch, &blocked);
                     if (status != HC_OK) return status;
-                    if (blocked) next.yaw = motion->yaw;
+                    if (blocked) {
+                        next.yaw = motion->yaw;
+                        if (rules->probe_count) {
+                            next.pitch = motion->pitch;
+                            next.roll = motion->roll;
+                        }
+                    }
                     next.vertical_vel = 0;
                     next.grounded = 1;
                 }
             } else {
                 next.vertical_vel = 0;
             }
+        }
+        if (rules->probe_count) {
+            next.turret_yaw = next.yaw;
+            next.turret_pitch = next.pitch;
         }
         *motion = next;
         return HC_OK;

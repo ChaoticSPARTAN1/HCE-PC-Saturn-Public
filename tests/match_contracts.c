@@ -79,10 +79,84 @@ static void sweep_contract(const HcCollisionWireView *view, HcSweepScratch *scra
     }
 }
 
+static void decoded_node_contract(void) {
+    uint8_t data[66]={0};
+    const uint32_t header[]={3,1,1,1,40,62,66,1,0};
+    HcCollisionWireView view;
+    const HcCollisionWireLimits limits={sizeof(data),1,1,1};
+    HcSweepInterval stack[4];
+    HcSweepScratch base={.intervals=stack,.interval_capacity=4,.visit_limit=8};
+    HcSweepScratch cached=base;
+    HcSweepRayNode nodes[HC_SWEEP_RAY_COUNT];
+    HcSweepPlaneLength lengths[2];
+    const HcCollisionPoint from={12*ONE,0,0}, to={-12*ONE,0,0};
+    memcpy(data,"HCCL",4);
+    for (unsigned j=0;j<9;++j) put_u32(data+4+j*4,header[j]);
+    put_u32(data+40,UINT32_C(0x40000000));
+    put_u32(data+44,UINT32_C(0x40000000));
+    put_u32(data+58,UINT32_MAX);
+    put_u32(data+62,UINT32_C(0x80000001)); /* solid back and open front */
+    assert(hc_collision_sweep_cache_rays(&cached,nodes)==HC_INVALID_ARGUMENT);
+    for (int k=-1;k<=1;++k) {
+        /* New map in the same allocation. Rebinding must invalidate all keys. */
+        put_u32(data+52,(uint32_t)(k*ONE));
+        assert(hc_collision_wire_open(data,sizeof(data),&limits,&view)==HC_OK);
+        assert(hc_collision_sweep_cache_lengths(&cached,&view,lengths,2)==HC_OK);
+        assert(!cached.ray_nodes);
+        assert(hc_collision_sweep_cache_rays(&cached,NULL)==HC_INVALID_ARGUMENT);
+        assert(hc_collision_sweep_cache_rays(&cached,nodes)==HC_OK);
+        for (unsigned j=0;j<HC_SWEEP_RAY_COUNT;++j) assert(!nodes[j].key);
+        nodes[0].key=HC_SWEEP_RAY_COUNT+1u;
+        nodes[0].distance=10*ONE;
+        for (unsigned j=0;j<4;++j) {
+            const HcSweepBody body=j==2 ? (HcSweepBody){ONE/4,ONE/2} : (HcSweepBody){0,0};
+            HcSweepHit ref,hit;
+            assert(hc_collision_sweep(&view,from,to,body,&base,&ref)==HC_OK);
+            assert(hc_collision_sweep(&view,from,to,body,&cached,&hit)==HC_OK);
+            assert(ref.hit && ref.hit==hit.hit && ref.fraction==hit.fraction &&
+                   ref.visits==hit.visits && ref.plane==hit.plane &&
+                   ref.normal_valid==hit.normal_valid && !memcmp(ref.normal,hit.normal,sizeof(hit.normal)));
+            assert(nodes[0].key==1 && nodes[0].distance==k*ONE && nodes[0].margin==6145);
+        }
+        const HcCollisionPoint edge={k*ONE,0,0};
+        const HcCollisionPoint clear={k*ONE+8,0,0};
+        assert(hc_collision_box_empty(&view,&cached,clear,from));
+        assert(hc_collision_box_empty(&view,&base,clear,from));
+        assert(!hc_collision_box_empty(&view,&cached,edge,from));
+        assert(!hc_collision_box_empty(&view,&cached,to,edge));
+        assert(!hc_collision_box_empty(&view,&cached,to,from));
+        assert(!hc_collision_box_empty(&view,&cached,from,to));
+        assert(cached.sphere_scale_q10==1449u);
+        assert(!hc_collision_sphere_empty(&view,&cached,from,from,ONE));
+        cached.visit_limit=32768;
+        assert(hc_collision_sphere_empty(&view,&cached,from,from,ONE));
+        assert(!hc_collision_sphere_empty(&view,&cached,from,to,ONE));
+        assert(!hc_collision_sphere_empty(&view,&cached,from,edge,ONE));
+        assert(!hc_collision_sphere_empty(&view,&cached,clear,from,ONE));
+        assert(!hc_collision_sphere_empty(&view,&cached,from,from,0));
+        assert(!hc_collision_sphere_empty(&view,&cached,from,from,ONE+1));
+        for (int x=-128;x<=128;++x) {
+            HcCollisionPoint last={edge.x+x*(ONE/32),0,0};
+            HcSweepHit ref;
+            assert(hc_collision_sweep(&view,from,last,(HcSweepBody){ONE,2*ONE},&base,&ref)==HC_OK);
+            if (hc_collision_sphere_empty(&view,&cached,from,last,ONE)) assert(!ref.hit);
+        }
+        cached.visit_limit=0;
+        assert(!hc_collision_box_empty(&view,&cached,clear,from));
+        cached.visit_limit=8;
+    }
+}
+
 static void sweep_cache_contract(const HcCollisionWireView *view, HcSweepScratch scratch) {
     HcSweepPlaneLength entries[2];
     HcSweepScratch cached = scratch;
+    HcSweepBranch cache[8];
+    HcSweepPrefix prefixes[HC_SWEEP_PREFIX_COUNT];
     assert(hc_collision_sweep_cache_lengths(&cached,view,entries,2)==HC_OK);
+    assert(hc_collision_sweep_cache_branches(&cached,cache,0)==HC_INVALID_ARGUMENT);
+    assert(hc_collision_sweep_cache_branches(&cached,cache,3)==HC_INVALID_ARGUMENT);
+    assert(hc_collision_sweep_cache_branches(&cached,cache,8)==HC_OK);
+    for (unsigned i=0; i<8; ++i) assert(cache[i].reach==0);
     const HcSweepBody body = {ONE/5,ONE/2};
     for (unsigned i = 0; i < 5; ++i) {
         const HcCollisionPoint from = {ONE,0,ONE};
@@ -95,8 +169,75 @@ static void sweep_cache_contract(const HcCollisionWireView *view, HcSweepScratch
             !memcmp(actual.normal,expected.normal,sizeof(actual.normal)));
     }
     assert(entries[0].ceiling || entries[1].ceiling);
+    /* Cross a split in each direction, then revisit it from close to
+       both sides. Include endpoints far enough apart to wrap a signed
+       subtraction, and a visit budget too small for a full traversal. */
+    const int32_t positions[] = {8*ONE,8*ONE+1,-8*ONE,-8*ONE+1,0,ONE,-ONE,
+                                 INT32_MAX-ONE,INT32_MIN+ONE,0};
+    for (unsigned j=0;j<sizeof(positions)/sizeof(*positions);++j) {
+        HcCollisionPoint a = {positions[j],0,2*ONE};
+        HcCollisionPoint b = {positions[j],0,2*ONE+7};
+        for (unsigned k=0;k<3;++k) {
+            HcSweepHit actual, expected;
+            scratch.visit_limit=cached.visit_limit=k==2 ? 1u : 1000u;
+            HcStatus ref=hc_collision_sweep(view,a,k ? b : a,body,&scratch,&expected);
+            assert(hc_collision_sweep(view,a,k ? b : a,body,&cached,&actual)==ref);
+            if (ref==HC_OK) {
+                assert(actual.fraction==expected.fraction && actual.visits==expected.visits &&
+                    actual.plane==expected.plane && actual.hit==expected.hit &&
+                    actual.normal_valid==expected.normal_valid &&
+                    !memcmp(actual.normal,expected.normal,sizeof(actual.normal)));
+            }
+        }
+    }
     assert(hc_collision_sweep_cache_lengths(&cached,view,entries,2)==HC_OK);
     assert(!entries[0].ceiling && !entries[1].ceiling);
+    assert(!cached.branches && !cached.branch_count);
+
+    assert(hc_collision_sweep_cache_prefixes(NULL,prefixes)==HC_INVALID_ARGUMENT);
+    assert(hc_collision_sweep_cache_prefixes(&cached,NULL)==HC_INVALID_ARGUMENT);
+    assert(hc_collision_sweep_cache_branches(&cached,cache,8)==HC_OK);
+    assert(hc_collision_sweep_cache_prefixes(&cached,prefixes)==HC_OK);
+    /* Cross cell edges, revisit the same cell after a hash collision,
+       and exercise both the solid and open ends of a cached path. */
+    const HcCollisionPoint probes[] = {
+        {0,0,10*ONE},{1,0,10*ONE},{0,0,-10*ONE},{10*ONE,0,10*ONE},
+        {11*ONE,0,10*ONE},{10*ONE,0,266*ONE},{10*ONE,0,10*ONE},
+        {5*ONE,0,10*ONE},{6*ONE-1,0,10*ONE},{6*ONE,0,10*ONE},
+        {INT32_MIN+ONE,0,10*ONE},{INT32_MAX-ONE,0,10*ONE}
+    };
+    for (unsigned j=0;j<sizeof(probes)/sizeof(*probes);++j) {
+        const HcCollisionPoint start=probes[j];
+        for (unsigned k=0;k<4;++k) {
+            HcCollisionPoint end=start;
+            if (k==1) end.z-=ONE;
+            if (k==2) end.z-=20*ONE;
+            if (k==3) end.x=(start.x<0 ? INT32_MAX-ONE : INT32_MIN+ONE);
+            for (unsigned cap=1;cap<=5;++cap) {
+                scratch.visit_limit=cached.visit_limit=cap;
+                HcSweepHit actual, expected, untouched;
+                memset(&untouched,0x6a,sizeof(untouched));
+                memcpy(&actual,&untouched,sizeof(actual));
+                HcStatus ref=hc_collision_sweep(view,start,end,body,&scratch,&expected);
+                assert(hc_collision_sweep(view,start,end,body,&cached,&actual)==ref);
+                if (ref!=HC_OK) {
+                    assert(!memcmp(&actual,&untouched,sizeof(actual)));
+                } else {
+                    assert(actual.fraction==expected.fraction && actual.visits==expected.visits &&
+                        actual.plane==expected.plane && actual.hit==expected.hit &&
+                        actual.normal_valid==expected.normal_valid &&
+                        !memcmp(actual.normal,expected.normal,sizeof(actual.normal)));
+                }
+            }
+        }
+    }
+    unsigned used=0;
+    for (unsigned j=0;j<HC_SWEEP_PREFIX_COUNT;++j) used+=prefixes[j].steps>1;
+    assert(used!=0);
+    assert(hc_collision_sweep_cache_lengths(&cached,view,entries,2)==HC_OK);
+    assert(!cached.prefixes);
+    assert(hc_collision_sweep_cache_prefixes(&cached,prefixes)==HC_OK);
+    for (unsigned j=0;j<HC_SWEEP_PREFIX_COUNT;++j) assert(!prefixes[j].steps);
 }
 
 static void shallow_floor_contract(HcMatchConfig config) {
@@ -1673,6 +1814,30 @@ static void vehicle_multiclass_contract(HcMatchConfig config) {
         assert(g_eye.z > d_eye.z); /* Gunner camera is distinctly elevated above driver chase cam. */
         assert(p_eye.x > d_eye.x + ONE); /* Passenger is seated 1P inside side seat, not 3P chase cam. */
         match.warthogs[0].source = orig_src;
+    }
+    {
+        const HcMatch saved = match;
+        HcMatchWarthogSource with_camera = hog_src;
+        with_camera.driver_cam = (HcVehicleSeatCamera){
+            .valid=1, .third_person=1, .pitch_min=-5461, .pitch_max=2731, .pitch_auto_level=-3277
+        };
+        with_camera.chassis.pitch_step=182;
+        match.warthogs[0].source=&with_camera;
+        match.actors[0].pitch=-3277;
+        HcActions tilt={.look_y=HC_AXIS_ONE};
+        HcCollisionPoint eye,dir;
+        assert(hc_match_vehicle_step(&match,0,&tilt,&step_res,&consumed)==HC_OK && consumed);
+        assert(match.actors[0].pitch==-3095);
+        assert(hc_match_warthog_camera_ex(&match,0,true,&eye,&dir)==HC_OK && dir.z<0);
+        assert(match.actors[1].pitch==saved.actors[1].pitch);
+        match.actors[0].pitch=2730;
+        assert(hc_match_vehicle_step(&match,0,&tilt,&step_res,&consumed)==HC_OK);
+        assert(match.actors[0].pitch==2731);
+        match.actors[0].pitch=-3300;
+        const HcActions drive={.move_y=HC_AXIS_ONE};
+        assert(hc_match_vehicle_step(&match,0,&drive,&step_res,&consumed)==HC_OK);
+        assert(match.actors[0].pitch==-3277);
+        match=saved;
     }
     HcActions gunner_fire = {.look_x = HC_AXIS_ONE / 4, .pressed = HC_ACTION_BIT(HC_FIRE)};
     assert(hc_match_vehicle_step(&match, 1, &gunner_fire, &step_res, &consumed) == HC_OK && consumed);
@@ -3795,6 +3960,7 @@ int main(void) {
     mp_parity_contract(config);
     sweep_contract(&view, &scratch);
     sweep_cache_contract(&view,scratch);
+    decoded_node_contract();
     shallow_floor_contract(config);
     impact_contract(config);
     pistol_fire_mode_contract(config);

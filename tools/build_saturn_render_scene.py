@@ -16,6 +16,7 @@ from installer.cache_reader import Budget, Cancelled, SourceError, checked_path
 from installer.dependencies import PIN, saturn_toolchain, world_dependencies
 from installer.disc_image import DiscFile, _normalize_and_verify
 from installer.gameplay_effects import MAX_WEAPON_EFFECT_PACK
+from installer.gameplay_teleporter_fx import verify_teleporter_pack
 from installer.render_runtime import death_island_water_trim
 from installer.menu_runtime import bind_menu_runtime
 from installer.plasma_meter_runtime import meter_header
@@ -467,13 +468,96 @@ def installed_report(path, expected, schema, *, limit=16 << 20):
     return report
 
 
+def _verify_render_receipts(root, reports):
+    """Verify shared render inputs once per disc, including older indirect receipts."""
+    map_name = "worlds/saturn-maps/MAP_BUILD.json"
+    render_name = "render/RENDER_BUILD.json"
+    maps = installed_report(root / map_name, reports.get(map_name), "saturn-map-runtime-v1")
+    render = installed_report(root / render_name, reports.get(render_name), "saturn-render-runtime-v1")
+    if render.get("map_build_sha256", reports[map_name]) != reports[map_name]:
+        raise SourceError("INTEGRITY", "The render and map receipts disagree.")
+
+    # Older cooks bind SOURCE_BUILD only through the map and render receipts.
+    # Every declared link must agree, even when the outer inventory omits it.
+    for name, schema, key, parents in (
+        ("worlds/SOURCE_BUILD.json", "world-source-build-v1", "source_build_sha256", (maps, render)),
+        ("render/MATERIAL_INPUTS.json", "saturn-environment-material-inputs-v1", "material_inputs_sha256", (render,)),
+    ):
+        hashes = [parent[key] for parent in parents if key in parent]
+        if name in reports:
+            hashes.append(reports[name])
+        if not hashes:
+            continue
+        if any(digest != hashes[0] for digest in hashes):
+            raise SourceError("INTEGRITY", f"Conflicting render input receipts for {name}.")
+        installed_report(root / name, hashes[0], schema)
+
+
 def installed_frontend(root, expected, indices):
     report = installed_report(root / "GAME_DATA.json", expected, "saturn-game-data-v1")
     reports = report["reports"]
+    _verify_render_receipts(root, reports)
     combined = bind_menu_runtime(root / "menu", expected_manifest_sha256=reports["menu/MENU-RUNTIME.json"])
     if "MENURING.BIN" not in combined["paths"]:
         raise SourceError("MISSING_SOURCE", "The combined menu requires the source title scene")
     combined["maps"] = [installed_map(root, expected, i) for i in indices]
+    render = installed_report(root / "render/RENDER_BUILD.json", reports["render/RENDER_BUILD.json"],
+                              "saturn-render-runtime-v1")
+    for key in ("source_mips", "baked_only", "near32", "terrain_detail", "placement_priority", "filter_lightmaps"):
+        if type(report.get(key, False)) is not bool:
+            raise SourceError("INTEGRITY", "Invalid map rendering options")
+        combined[key] = report.get(key, False)
+    if (combined["source_mips"] != render.get("source_mips", False)
+            or (combined["baked_only"] and "relief/MANIFEST.json" not in reports)):
+        raise SourceError("INTEGRITY", "Rendering options differ from the prepared assets")
+    if combined["filter_lightmaps"] and not combined["near32"]:
+        raise SourceError("INTEGRITY", "Lightmap filtering requires adaptive textures.")
+    if combined["placement_priority"] and not combined["near32"]:
+        raise SourceError("INTEGRITY", "Placement priority requires adaptive textures.")
+    if combined["terrain_detail"] and not combined["near32"]:
+        raise SourceError("INTEGRITY", "Terrain detail requires adaptive textures.")
+    if combined["near32"] and (not combined["source_mips"] or combined["baked_only"] or "relief/MANIFEST.json" not in reports):
+        raise SourceError("INTEGRITY", "Missing live lighting or mipmaps for 32x32 materials")
+    if "relief/MANIFEST.json" in reports:
+        extra = installed_report(root / "relief/MANIFEST.json", reports["relief/MANIFEST.json"], "saturn-relief-v1")
+        if (extra.get("filter_lightmaps", False) is not combined["filter_lightmaps"] or
+                (combined["filter_lightmaps"] and (type(extra.get("lightmap_filter_version")) is not int or
+                                                  extra["lightmap_filter_version"] not in (1, 2, 3, 4, 5, 6, 7)))):
+            raise SourceError("INTEGRITY", "Lightmap filtering changed. Prepare game assets again.")
+        if (extra.get("placement_priority", False) is not combined["placement_priority"] or
+                (combined["placement_priority"] and (type(extra.get("priority_version")) is not int or
+                                                     extra["priority_version"] != 1))):
+            raise SourceError("INTEGRITY", "Placement priority changed. Prepare game assets again.")
+        if combined["terrain_detail"] and extra.get("terrain_version") != 1:
+            raise SourceError("INTEGRITY", "Unsupported terrain data. Prepare game assets again.")
+        if extra.get("lightmap_filter_version") in (6, 7) and extra.get("albedo_filter_version") != 1:
+            raise SourceError("INTEGRITY", "Missing texture filter data. Prepare game assets again.")
+        if extra.get("lightmap_filter_version") in (5, 6, 7) and extra.get("attachment_version") != 1:
+            raise SourceError("INTEGRITY", "Missing effect lighting data. Prepare game assets again.")
+        if extra.get("lightmap_filter_version") == 7 and (
+                type(extra.get("fallback_light_version")) is not int or extra["fallback_light_version"] != 1):
+            raise SourceError("INTEGRITY", "Missing fallback light data. Prepare game assets again.")
+        if extra.get("terrain_detail", False) is not combined["terrain_detail"]:
+            raise SourceError("INTEGRITY", "Terrain layers changed. Prepare game assets again.")
+        if extra.get("near32", False) is not combined["near32"]:
+            raise SourceError("INTEGRITY", "Incompatible near texture bank. Prepare game assets again.")
+        if combined["near32"] and (extra.get("close_source") != 64 or extra.get("light_corners") != 24
+                                   or extra.get("light_scale") is not True):
+            raise SourceError("INTEGRITY", "Close texture data changed. Prepare game assets again.")
+        if not combined["baked_only"] and extra.get("light_version") != 2:
+            raise SourceError("INTEGRITY", "Live lighting changed. Prepare game assets again.")
+        if extra["render"] != reports["render/RENDER_BUILD.json"] or len(extra["maps"]) != len(MAPS):
+            raise SourceError("INTEGRITY", "Unbound lighting inventory")
+        for item in combined["maps"]:
+            index = item["index"]
+            r = extra["maps"][index]
+            if (r["map"] != item["map"] or r["edition"] != item["edition"] or
+                r["source"] != item["source_sha256"] or r["base"] != item["inputs"]["WORLD.HCR"][1]):
+                raise SourceError("INTEGRITY", "Lighting differs from installed map")
+            item["inputs"]["WORLD.HCR"] = (root / "relief" / f"MAP{index:02d}.HCR", r["render"])
+            if not combined["baked_only"]:
+                item["inputs"]["WORLD.HBL"] = (root / "relief" / f"MAP{index:02d}.HBL", r["bank"])
+        combined["relief"] = not combined["baked_only"]
     cards_dir = root / "menu-cards"
     card_report = installed_report(cards_dir / "MENU-CARDS.json", reports["menu-cards/MENU-CARDS.json"],
                                    "saturn-menu-map-cards-v2")
@@ -997,6 +1081,11 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         sources.extend(src / (name + ".c") for name in ("session", "menu", "timing"))
     if combined_menu:
         flags.append("-DHC_RENDER_PROBE_COMBINED")
+        if combined_menu.get("relief"):
+            flags.append("-DHC_RELIEF")
+            if combined_menu.get("near32"):
+                flags.append("-DHC_NEAR32")
+            sources.append(target / "relief.c")
         sources.extend(target / name for name in ("menu_frontend.c", "menu_runtime.c", "menu_mapcards.c"))
         for name in ("MENUDATA.BIN", "MENURING.BIN"):
             stage_disc_file(name, read_menu_payload(combined_menu, name))
@@ -1032,8 +1121,16 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         flags.append("-DHC_RENDER_PROBE_VEHICLES")
         sources.append(target / "vehicle_layer.c")
         if vehicle_drive_report:
-            from installer.vehicle_runtime import warthog_drive_header
-            (out / "vehicle_drive_source.h").write_bytes(warthog_drive_header(vehicle_drive_report[0],combined_menu["maps"]))
+            from installer.vehicle_runtime import chassis_supports, warthog_drive_header
+            supports = {}
+            if vehicle_hybrid_disc:
+                if not vehicle_hybrid_sha or vehicle_hybrid_disc.stat().st_size > 2 << 20:
+                    raise SourceError("INTEGRITY", "Hybrid vehicle source exceeds its limit")
+                bank = vehicle_hybrid_disc.read_bytes()
+                if hashlib.sha256(bank).hexdigest() != vehicle_hybrid_sha:
+                    raise SourceError("INTEGRITY", "Hybrid vehicle source changed")
+                supports = chassis_supports(bank)
+            (out / "vehicle_drive_source.h").write_bytes(warthog_drive_header(vehicle_drive_report[0],combined_menu["maps"],supports))
             flags.append("-DHC_MATCH_WARTHOGS")
             sources.extend(src / (name + ".c") for name in ("match_warthog", "vehicle_motion"))
     elif vehicle_drive_report:
@@ -1211,6 +1308,7 @@ def build(views, *, stream=False, resident=False, map_geometry=False, dual_turn=
         data = teleporter_pack.read_bytes()
         if hashlib.sha256(data).hexdigest() != teleporter_sha:
             raise SourceError("INTEGRITY", "Teleporter shader pack differs from the verified cook")
+        verify_teleporter_pack(data)
         stage_disc_file("TELEPORT.HCT", data)
         flags.append("-DHC_RENDER_PROBE_TELEPORTERS")
         sources.append(target / "teleporter_layer.c")

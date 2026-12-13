@@ -19,6 +19,9 @@ typedef struct {
     uint8_t first_channel, channels;
 } HcSaturnSfxPlayer;
 
+HcStatus hc_saturn_upload_charge8(const HcSaturnSfxPlayer *, const HcGameSfxBinding *,
+                                  uint32_t destination, uint32_t capacity, jo_sound *);
+
 typedef struct {
     unsigned subject;
     HcGameSfxEvent event;
@@ -115,7 +118,7 @@ typedef struct {
     uint8_t flamethrower_wait[HC_ACTORS];
     uint8_t veh_loop_active, veh_loop_slot, veh_rumble_wait, upload_tier;
     uint16_t veh_prev_turret_yaw, veh_last_rate;
-    uint8_t ready, clip_count, next_channel, protected_channels, half_rate_clips;
+    uint8_t ready, clip_count, next_channel, protected_channels, half_rate_clips, blast_mask;
     uint32_t pcm_begin, resident_bytes, fired[HC_ACTORS][HC_WEAPONS], plasma_charged[HC_ACTORS], replaced, missing;
 } HcSaturnWeaponAudio;
 

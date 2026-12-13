@@ -5,6 +5,8 @@
 #include "hc/fp_sprite.h"
 #include "hc/sim.h"
 
+enum { HC_MUZZLE_LATCH_TICKS = 7u };
+
 /* Query exact VDP1 VRAM bytes (~24 KiB) and Jo sprite ID count (1) for WEAPFX.HCS. */
 HcStatus hc_saturn_muzzle_budget_disc(HcEdition edition, HcBuffer scratch,
                                       size_t *bytes, unsigned *sprites);

@@ -529,6 +529,11 @@ def _cook_edition_frames(reader, definitions, edition, resources, palette, frame
     if shader_tag.name != TELEPORTER_SHADER_PATH:
         raise SourceError("INTEGRITY", f"Unexpected teleporter shield shader path: {shader_tag.name}")
 
+    eval_pixel, shader_meta = _shader_sampler(reader, definitions, shader_tag, resources, palette, frame_count, check)
+    return _entrance_frames(eval_pixel, shader_meta, extent, model_tag, model_sha, scen_tag, width, height, frame_count, edition, check)
+
+
+def _shader_sampler(reader, definitions, shader_tag, resources, palette, frame_count, check):
     shader_struct = definitions.fourcc_struct(shader_tag.group)
     bitmap_evidence = []
 
@@ -639,6 +644,12 @@ def _cook_edition_frames(reader, definitions, edition, resources, palette, frame
                 raise SourceError("MISSING_SOURCE", "PC teleporter shader bitmap dependency is missing")
             image, record = _decode_bitmap(reader, definitions, btag, resources, palette, check)
             desc = _read_map_common(reader, addr, mlayout)
+            if shader_tag.name == RECEIVER_CONE:
+                # Negative authored periods scroll in reverse. Keep the shield cook unchanged.
+                for axis in ("u", "v"):
+                    if desc[axis+"_anim_period"] < 0:
+                        desc[axis+"_anim_period"] *= -1
+                        desc[axis+"_anim_scale"] *= -1
             desc["color_function"] = struct.unpack_from("<H", reader.read(addr + mlayout["color function"][0], 2))[0]
             desc["alpha_function"] = struct.unpack_from("<H", reader.read(addr + mlayout["alpha function"][0], 2))[0]
             desc["image"] = image
@@ -675,6 +686,10 @@ def _cook_edition_frames(reader, definitions, edition, resources, palette, frame
     else:
         raise SourceError("UNSUPPORTED_FORMAT", f"Unsupported teleporter shield shader struct {shader_struct}")
 
+    return eval_pixel, shader_meta
+
+
+def _entrance_frames(eval_pixel, shader_meta, extent, model_tag, model_sha, scen_tag, width, height, frame_count, edition, check):
     frames = []
     for frame_idx in range(frame_count):
         check()
@@ -732,17 +747,176 @@ def _cook_edition_frames(reader, definitions, edition, resources, palette, frame
     return frames, edition_meta
 
 
+
+RECEIVER_SCENERY = r"scenery\teleporter_base\teleporter_base"
+RECEIVER_CONE = r"scenery\teleporter_base\shaders\teleporter_cone"
+RECEIVER_SOURCES = {"xbox": "chillout", "pc": "dangercanyon"}
+RECEIVER_PHASES = 4
+RECEIVER_ROWS = RECEIVER_PHASES * 2
+FLAG_RECEIVER_BASE = 4
+FLAG_RECEIVER_CONE = 8
+
+
+def _receiver_layers(reader, definitions, resources, palette, check):
+    """Bake the supplied model and shader UVs into aligned solid and translucent passes."""
+    scen = next((t for t in reader.tags if t.group_name == "scen" and t.name == RECEIVER_SCENERY), None)
+    if not scen:
+        raise SourceError("MISSING_SOURCE", "Teleporter receiver scenery is absent")
+    model = reader.tag(_dependency(reader, scen.address + fields(definitions, "Scenery")["model"][0]))
+    if model is None or model.name != RECEIVER_SCENERY or model.group_name not in ("mode", "mod2"):
+        raise SourceError("MISSING_SOURCE", "Teleporter receiver model is absent")
+    row, = extract_models(reader, definitions, model_datums={model.datum}, cancel=check)["models"]
+    data = row["data"]["values"]
+    if len(data["geometries"]) != 1 or len(data["shaders"]) != 5:
+        raise SourceError("UNSUPPORTED_FORMAT", "Unexpected teleporter receiver layout")
+    materials, evidence = [], []
+    for entry in data["shaders"]:
+        tag = reader.tag(entry["values"]["shader"]["datum"])
+        if tag is None:
+            raise SourceError("MISSING_SOURCE", "Unresolved receiver shader")
+        layout = fields(definitions, definitions.fourcc_struct(tag.group))
+        if tag.group_name == "senv":
+            bitmap = reader.tag(_dependency(reader, tag.address + layout["base map"][0]))
+            if not bitmap or bitmap.group_name != "bitm":
+                raise SourceError("MISSING_SOURCE", "Unresolved receiver base texture")
+            image, _ = _decode_bitmap(reader, definitions, bitmap, resources, palette, check)
+            materials.append(lambda u, v, phase, img=image: _sample_rgba(img, u, v))
+            evidence.append(dict(path=tag.name, bitmap=bitmap.name, rgba_sha256=_sha(image.rgba)))
+        elif tag.name in (TELEPORTER_SHADER_PATH, RECEIVER_CONE):
+            sample, meta = _shader_sampler(reader, definitions, tag, resources, palette, RECEIVER_PHASES, check)
+            rgb = struct.unpack("<3f", reader.read(tag.address + layout["color of emitted light"][0], 12))
+            power, = struct.unpack("<f", reader.read(tag.address + layout["power"][0], 4))
+            if not all(math.isfinite(v) and 0 <= v <= 65535 for v in (*rgb, power)):
+                raise SourceError("INTEGRITY", "Invalid receiver light")
+            meta.update(emitted_light_rgb=rgb, power=power)
+            materials.append(sample)
+            evidence.append(meta)
+        else:
+            raise SourceError("UNSUPPORTED_FORMAT", "Unknown receiver material")
+    if evidence[0]["path"] != TELEPORTER_SHADER_PATH or evidence[4]["path"] != RECEIVER_CONE:
+        raise SourceError("INTEGRITY", "Receiver surface bindings changed")
+
+    # A slightly elevated, fixed orthographic view keeps the horizontal emitter visible
+    # at Saturn resolution. Bounds and pivot come from the projected model origin.
+    tilt = math.radians(25)
+    sn, cs = math.sin(tilt), math.cos(tilt)
+    triangles = []
+    for part in data["geometries"][0]["values"]["parts"]:
+        slot = part["values"]["shader index"]
+        if not 0 <= slot < len(materials):
+            raise SourceError("INTEGRITY", "Invalid receiver material index")
+        points = []
+        for vertex in part["payload"]["vertices"]:
+            x, y, z = vertex["position"]
+            u, v = vertex["uv"]
+            points.append((x, z*cs + y*sn, z*sn - y*cs,
+                           u*data["base map u scale"], v*data["base map v scale"]))
+        strip = part["payload"]["indices"]
+        for ids in zip(strip, strip[1:], strip[2:]):
+            if len(set(ids)) == 3:
+                triangles.append((slot, [points[j] for j in ids]))
+    if {slot for slot, _ in triangles} != set(range(5)) or len(triangles) > 512:
+        raise SourceError("INTEGRITY", "Incomplete or excessive receiver triangle set")
+    xs, ys = zip(*[p[:2] for _, tri in triangles for p in tri])
+    left, right, bottom, top = min(xs), max(xs), min(ys), max(ys)
+    extent = tuple(fixed(v) for v in (right-left, top-bottom, -left, top))
+    w, h = 32, 40
+    sw, sh = 2*w, 2*h
+    step_x, step_y = (right-left)/sw, (top-bottom)/sh
+    solid, dust = {}, {}
+    for slot, tri in triangles:
+        check()
+        a, b, c = tri
+        det = (b[1]-c[1])*(a[0]-c[0]) + (c[0]-b[0])*(a[1]-c[1])
+        if abs(det) < 1e-10:
+            continue
+        for j in range(sh):
+            y = top - (j+.5)*step_y
+            if y < min(t[1] for t in tri) or y > max(t[1] for t in tri):
+                continue
+            for i in range(sw):
+                x = left + (i+.5)*step_x
+                s = ((b[1]-c[1])*(x-c[0]) + (c[0]-b[0])*(y-c[1]))/det
+                t = ((c[1]-a[1])*(x-c[0]) + (a[0]-c[0])*(y-c[1]))/det
+                if min(s, t, 1-s-t) < -1e-7:
+                    continue
+                z, u, v = (s*a[k] + t*b[k] + (1-s-t)*c[k] for k in (2, 3, 4))
+                target = dust if slot == 4 else solid
+                at = j*sw+i
+                if at not in target or z > target[at][0]:
+                    target[at] = (z, slot, u, v)
+
+    layers = []
+    for phase in range(RECEIVER_PHASES):
+        check()
+        for surface, flag, blend in ((solid, FLAG_RECEIVER_BASE, BLEND_OPAQUE),
+                                     (dust, FLAG_RECEIVER_CONE, BLEND_HALF)):
+            colors = {}
+            for at, (z, slot, u, v) in surface.items():
+                if slot == 4 and at in solid and z < solid[at][0]:
+                    continue
+                r, g, b, alpha = materials[slot](u, v, phase)
+                if slot in (0, 4):
+                    # The shield and dust use additive source blending. Retain their
+                    # RGB without multiplying by alpha again before VDP1 blending.
+                    light = evidence[slot]
+                    emission = light["emitted_light_rgb"]
+                    rgb = (r, g, b)
+                    emitted = tuple(_clamp01(c + max(rgb)*light["power"]*e)
+                                    for c, e in zip(rgb, emission))
+                    # A dark additive texel leaves the scene intact. HALF darkens it
+                    # instead, so key out faint dust and compensate the 1/2 gain.
+                    if slot == 4:
+                        if max(emitted) < 0.06:
+                            continue
+                        emitted = tuple(_clamp01(2*c) for c in emitted)
+                    colors[at] = emitted
+                else:
+                    colors[at] = (r, g, b)
+            pixels = []
+            for y in range(h):
+                for x in range(w):
+                    at = 2*y*sw + 2*x
+                    taps = [colors[k] for k in (at, at+1, at+sw, at+sw+1) if k in colors]
+                    color = _rgb555(*(sum(channel)/len(taps) for channel in zip(*taps))) if taps else 0
+                    pixels.append(0 if color == 0x8000 else color)
+            lut, payload, count = _quantize_clut4(pixels, w, h)
+            layers.append(dict(width=w, height=h, format=FORMAT_CLUT4, blend=blend,
+                               frame_ticks=DEFAULT_FRAME_TICKS, flags=flag, extent=extent,
+                               payload=payload, palette=lut, opaque_pixels=count,
+                               crc32=zlib.crc32(payload) & 0xffffffff, payload_sha256=_sha(payload)))
+    return layers, dict(scenery=scen.name, model=model.name, model_retained_sha256=row["retained_sha256"],
+                        shaders=evidence, extent_q16=extent, triangles=len(triangles), elevation_deg=25)
+
+
+
+SITE = struct.Struct(">I6i")
+
+
 def verify_teleporter_pack(data):
-    """Validate an HCTP v1 binary bank using the exact checks in target/saturn/teleporter_layer.c."""
+    """Validate legacy and receiver HCTP banks using the exact checks in target/saturn/teleporter_layer.c."""
     if len(data) < SECTOR_BYTES or len(data) % SECTOR_BYTES != 0:
         raise SourceError("INTEGRITY", "TELEPORT.HCT is not sector-aligned")
     magic, version, total_rows, declared_bytes = HEADER.unpack_from(data, 0)
-    if magic != b"HCTP" or version != 1 or declared_bytes != len(data):
-        raise SourceError("INTEGRITY", "TELEPORT.HCT header differs from HCTP v1 contract")
-    if not 1 <= total_rows <= 2 * MAX_FRAMES or HEADER.size + total_rows * ROW.size > SECTOR_BYTES:
+    if magic != b"HCTP" or version not in (1, 2) or declared_bytes != len(data):
+        raise SourceError("INTEGRITY", "TELEPORT.HCT header differs from HCTP contract")
+    limit = MAX_FRAMES + (RECEIVER_ROWS if version == 2 else 0)
+    if not 1 <= total_rows <= 2 * limit or HEADER.size + total_rows * ROW.size > SECTOR_BYTES:
         raise SourceError("INTEGRITY", "TELEPORT.HCT row count exceeds sector index")
 
-    expected_offset = SECTOR_BYTES
+    expected_offset = SECTOR_BYTES * version
+    sites = []
+    if version == 2:
+        if len(data) < expected_offset:
+            raise SourceError("INTEGRITY", "Missing receiver table")
+        count, crc = struct.unpack_from(">II", data, SECTOR_BYTES)
+        table = data[SECTOR_BYTES+8:expected_offset]
+        if count != 14 or zlib.crc32(table) != crc:
+            raise SourceError("INTEGRITY", "Receiver table mismatch")
+        sites = [SITE.unpack_from(table, n * SITE.size) for n in range(count)]
+        if (any(row[0] >= 19 for row in sites) or len({r[:4] for r in sites}) != count or
+                max(Counter(row[0] for row in sites).values()) > 4):
+            raise SourceError("INTEGRITY", "Invalid receiver map or placement")
     counts = {0: 0, 1: 0}
     parsed = []
     for idx in range(total_rows):
@@ -751,7 +925,7 @@ def verify_teleporter_pack(data):
             edition, frame_idx, width, height, fmt, blend, frame_ticks, flags,
             ext_w, ext_h, anc_x, anc_y, offset, nbytes, crc,
         ) = row
-        if edition not in (0, 1) or frame_idx != counts[edition] or frame_idx >= MAX_FRAMES:
+        if edition not in (0, 1) or frame_idx != counts[edition] or frame_idx >= limit:
             raise SourceError("INTEGRITY", "TELEPORT.HCT edition/frame sequence is invalid")
         if not (8 <= width <= 64 and width % 8 == 0 and 8 <= height <= 64):
             raise SourceError("INTEGRITY", "TELEPORT.HCT frame dimensions are invalid")
@@ -779,15 +953,32 @@ def verify_teleporter_pack(data):
         raise SourceError("INTEGRITY", "TELEPORT.HCT trailing sector bytes mismatch")
     if counts[0] == 0 or counts[1] == 0:
         raise SourceError("MISSING_SOURCE", "TELEPORT.HCT must include both Xbox and PC editions")
-    return {"version": version, "total_rows": total_rows, "bytes": len(data), "counts": counts, "rows": parsed}
+    if version == 2:
+        for edition in counts:
+            group = [item for item in parsed if item["edition"] == edition]
+            if len(group) <= RECEIVER_ROWS or any(r["flags"] & 12 for r in group[:-RECEIVER_ROWS]):
+                raise SourceError("INTEGRITY", "Invalid receiver frame range")
+            for j, item in enumerate(group[-RECEIVER_ROWS:]):
+                if (item["flags"] != (FLAG_RECEIVER_CONE if j%2 else FLAG_RECEIVER_BASE)
+                        or item["blend"] != (BLEND_HALF if j%2 else BLEND_OPAQUE)
+                        or item["extent"] != group[-1]["extent"] or item["format"] != FORMAT_CLUT4):
+                    raise SourceError("INTEGRITY", "Receiver frame pair mismatch")
+    return {"version": version, "sites": sites, "total_rows": total_rows, "bytes": len(data), "counts": counts, "rows": parsed}
 
 
-def encode_teleporter_pack(edition_frames):
-    """Pack per-edition frame lists into a sector-aligned big-endian HCTP v1 binary buffer."""
+def encode_teleporter_pack(edition_frames, sites=None):
+    """Pack per-edition frame lists into a sector-aligned big-endian HCTP binary buffer."""
     total_rows = sum(len(frames) for _, frames in edition_frames)
-    if not 1 <= total_rows <= 2 * MAX_FRAMES:
+    version = 2 if sites is not None else 1
+    if not 1 <= total_rows <= 2 * (MAX_FRAMES + RECEIVER_ROWS):
         raise SourceError("INTEGRITY", "Invalid teleporter frame count")
-    bank = bytearray(SECTOR_BYTES)
+    bank = bytearray(SECTOR_BYTES * version)
+    if version == 2:
+        if len(sites) != 14:
+            raise SourceError("MISSING_SOURCE", "Incomplete receiver scenery")
+        for j, site in enumerate(sites):
+            SITE.pack_into(bank, SECTOR_BYTES + 8 + j*SITE.size, site["map"], *site["exit"], *site["position"])
+        struct.pack_into(">II", bank, SECTOR_BYTES, len(sites), zlib.crc32(bank[SECTOR_BYTES+8:]))
     row_index = 0
     for edition_id, frames in edition_frames:
         for frame in frames:
@@ -816,7 +1007,7 @@ def encode_teleporter_pack(edition_frames):
             bank.extend(payload)
             bank.extend(bytes(-len(bank) % SECTOR_BYTES))
             row_index += 1
-    HEADER.pack_into(bank, 0, b"HCTP", 1, total_rows, len(bank))
+    HEADER.pack_into(bank, 0, b"HCTP", version, total_rows, len(bank))
     data = bytes(bank)
     verify_teleporter_pack(data)
     return data
@@ -862,9 +1053,20 @@ def build_teleporter_fx_pack(*, catalogue, definitions, output, palette,
             frames, ed_meta = _cook_edition_frames(
                 reader, definitions, edition, resources, colors, frame_count, width, height, check
             )
+            receiver_src = selected[f"{edition}:{RECEIVER_SOURCES[edition]}"]
+            receiver = (CacheReader if edition == "xbox" else PcCacheReader)(
+                receiver_src["path"], limits=ReadLimits(), cancel=check)
+            if (receiver.sha256 != receiver_src["sha256"] or receiver.header["kind"] != 1 or
+                    receiver.header["name"] != RECEIVER_SOURCES[edition]):
+                raise SourceError("INTEGRITY", "Unexpected receiver cache")
+            layers, receiver_meta = _receiver_layers(receiver, definitions, resources, colors, check)
+            receiver_meta.update(source_sha256=receiver.sha256, map=receiver.header["name"])
+            for layer in layers:
+                layer["frame"] = len(frames)
+                frames.append(layer)
             edition_frames.append((edition_id, frames))
             edition_reports.append({
-                **ed_meta,
+                **ed_meta, "receiver": receiver_meta,
                 "map": map_name,
                 "source_sha256": reader.sha256,
                 "pc_bitmaps_sha256": resources.sha256 if resources else None,
@@ -888,19 +1090,26 @@ def build_teleporter_fx_pack(*, catalogue, definitions, output, palette,
                 ],
             })
 
-    pack_bytes = encode_teleporter_pack(edition_frames)
+    from .receiver_sites import receiver_sites
+    sites = receiver_sites(selected, definitions, budget)
+    pack_bytes = encode_teleporter_pack(edition_frames, sites)
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "file": FILENAME,
         "sha256": _sha(pack_bytes),
         "bytes": len(pack_bytes),
         "format": "CLUT4",
-        "blend": "HALF",
+        "blend": "HALF", "receiver_base_blend": "OPAQUE",
         "frame_ticks": DEFAULT_FRAME_TICKS,
         "flags": DEFAULT_FLAGS,
         "width": width,
         "height": height,
-        "frames_per_edition": frame_count,
+        "frames_per_edition": frame_count + RECEIVER_ROWS,
+        "entrance_frames": frame_count,
+        "receiver_phases": RECEIVER_PHASES,
+        "receiver_sites": sites,
+        "bank_version": 2,
+        "receiver_sites_cooker_sha256": _sha(Path(__file__).with_name("receiver_sites.py").read_bytes()),
         "total_frames": sum(len(fs) for _, fs in edition_frames),
         "layout_manifest_sha256": definitions.source_manifest_sha256,
         "layout_reader_sha256": definitions.reader_sha256,

@@ -51,7 +51,18 @@ def prepare_saturn_maps(*, catalogue, output, dependencies, extraction_manifest=
 
 
 def prepare_game_data(*, catalogue, xbox_image, output, dependencies, decoder_tools,
-                      extraction_manifest, cancel=None, progress=None):
+                      extraction_manifest, cancel=None, progress=None, relief=False, source_mips=False, near32=False,
+                      terrain=False, priority=False, filter_lightmaps=False):
+    if type(filter_lightmaps) is not bool or (filter_lightmaps and near32 is not True):
+        raise SourceError("INVALID_ARGUMENT", "Lightmap filtering requires adaptive textures")
+    if type(priority) is not bool or (priority and near32 is not True):
+        raise SourceError("INVALID_ARGUMENT", "Placement priority requires adaptive textures")
+    if type(terrain) is not bool or (terrain and near32 is not True):
+        raise SourceError("INVALID_ARGUMENT", "Terrain detail requires adaptive textures")
+    if type(near32) is not bool or (near32 and (relief is not True or source_mips is not True)):
+        raise SourceError("INVALID_ARGUMENT", "32x32 textures require live lighting and source mipmaps")
+    if (type(relief) is not bool and relief != "baked") or type(source_mips) is not bool:
+        raise SourceError("INVALID_ARGUMENT", "Invalid map rendering options")
     selected = _catalogue(catalogue)
     xbox_sources = [row for key, row in selected.items() if key.startswith("xbox:")]
     hashes = {row.get("lineage", {}).get("image_sha256") for row in xbox_sources
@@ -76,7 +87,8 @@ def prepare_game_data(*, catalogue, xbox_image, output, dependencies, decoder_to
         progress({"stage": "cook-render", "maps_done": 0, "maps_total": 19})
     renderer = cook_render_data(catalogue=catalogue, source_build=staging / "worlds",
                                 map_build=staging / "worlds/saturn-maps", definitions=definitions,
-                                output=staging / "render", xbox_executable=authority, cancel=cancel, progress=progress)
+                                output=staging / "render", xbox_executable=authority, cancel=cancel, progress=progress,
+                                source_mips=source_mips)
     if progress:
         progress({"stage": "cook-gameplay", "maps_done": 0, "maps_total": 19})
     rules = build_gameplay_bundle(catalogue=catalogue, definitions=definitions, xbe_path=authority,
@@ -175,10 +187,19 @@ def prepare_game_data(*, catalogue, xbox_image, output, dependencies, decoder_to
                "vehicles/WARTHOG-SOURCES.json", "vehicles/VEHICLE-SITES.json", "vehicle-sprites/MANIFEST.json",
                "proj-fx/MANIFEST.json", "shield-fx/MANIFEST.json", "teleporter-fx/MANIFEST.json",
                "skyboxes/MANIFEST.json"]
+    if relief:
+        from .relief import cook
+        digest = hashlib.sha256((staging / "render/RENDER_BUILD.json").read_bytes()).hexdigest()
+        cook(staging, catalogue, definitions, staging / "relief", digest, cancel, progress, near=near32, terrain=terrain,
+             priority=priority, filter_lightmaps=filter_lightmaps)
+        reports.append("relief/MANIFEST.json")
     if vehicle_hybrid is not None:
         reports.append("vehicle-hybrid/MANIFEST.json")
     result = {"schema": "saturn-game-data-v1", "status": "RUNTIME_INPUTS_PREPARED", "game_ready": False,
               "map_count": maps["map_count"], "menu_status": menu["status"],
+              "source_mips": source_mips, "near32": near32, "terrain_detail": terrain,
+              **({"filter_lightmaps": True} if filter_lightmaps else {}),
+              **({"placement_priority": True} if priority else {}), "baked_only": relief == "baked",
               "ladder_face_count": maps["ladder_face_count"], "ladder_map_count": maps["ladder_map_count"],
               "unresolved_render_surfaces": sum(sum(row["unresolved_surfaces"].values()) for row in renderer["maps"]),
               "fixed_emission_lane_surfaces": sum(row["emission"]["fixed_lane_surfaces"] for row in renderer["maps"]),

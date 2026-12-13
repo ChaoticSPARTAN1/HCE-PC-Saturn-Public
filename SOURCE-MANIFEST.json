@@ -4,20 +4,20 @@
     "sha256": "e21956aefcb49fa068d003f7bc234359fad683dd5b9370ba551cfbf1bcbd0960"
   },
   "CMakeLists.txt": {
-    "bytes": 3945,
-    "sha256": "9f13bd03a04f0a38c919d35520dfdce636a9355b50c9daeadbcc777752627228"
+    "bytes": 4009,
+    "sha256": "feb562f512d17326fd48ed7a40f0c89ebf5052cd42e597cee61e8c98e36c21c3"
   },
   "IMPLEMENTATION-STATUS.md": {
-    "bytes": 195207,
-    "sha256": "5e5f98308952acc516ea45dd8a888ea8cd54e81768aa104664d427a13d2528ef"
+    "bytes": 217947,
+    "sha256": "77b529e914e2c0f2eac9dbdb8521a7c7b6378099dbfaf3531a30a05978cd1f2f"
   },
   "INSTALLER-README.md": {
-    "bytes": 3516,
-    "sha256": "80d26d7fa7819ddbcec13824f97d7ae46d723d18435f85421ac880959bcfca46"
+    "bytes": 4266,
+    "sha256": "f48a82234b7f6973941e1daa0acad248572a708d869ddd165f77e2c06083d02a"
   },
   "INSTALLER-SETUP.md": {
-    "bytes": 4240,
-    "sha256": "6872c853861a65afa93a24462a95cf8d1196fc66737f577b4f3b5c79611e4259"
+    "bytes": 11846,
+    "sha256": "2ad20097d643533963529d6169f8859e4a1cd568613d2e90fed7e35e704b7edd"
   },
   "INSTALLER.cmd": {
     "bytes": 189,
@@ -27,17 +27,21 @@
     "bytes": 3227,
     "sha256": "cdd399aa41aa1d8ca1deb7e3174d73bcfcc61b3b5428582779be4c255429f835"
   },
+  "OPEN-CE-QUALITY-GOAL.md": {
+    "bytes": 65415,
+    "sha256": "5394545833775578340757ec5b4290b30fed627b434c816cd93ed178c01c586e"
+  },
   "README.md": {
-    "bytes": 3516,
-    "sha256": "80d26d7fa7819ddbcec13824f97d7ae46d723d18435f85421ac880959bcfca46"
+    "bytes": 4266,
+    "sha256": "f48a82234b7f6973941e1daa0acad248572a708d869ddd165f77e2c06083d02a"
   },
   "STUB-COVERAGE.md": {
-    "bytes": 8715,
-    "sha256": "727b4ad4eb94d0ba8856ca0153b559c5c969f096621d948368a5510798158c3d"
+    "bytes": 8681,
+    "sha256": "c71d7b82a8afd9ec0911b1de892e5fcc86ce7a4695e7814afe415a4d63b17723"
   },
   "WINDOWS-TESTING.md": {
-    "bytes": 9772,
-    "sha256": "4fd3d57ee8996a550106b236b034e835b58f1078e17357c93cc4d2bfb8fd3f8b"
+    "bytes": 9704,
+    "sha256": "fdc3ae0b9b861546ae66555bbaea7826f1e63bb5d6a6c30155d8fd9adee7ea1a"
   },
   "assets/ui/controller-mk80116-standard-pad.png": {
     "bytes": 419967,
@@ -52,8 +56,8 @@
     "sha256": "4a1cf7d048a7724bbb909b68bcda5bec5263a1064d67808fb49bd27260db62a0"
   },
   "include/hc/actor_color_sprite.h": {
-    "bytes": 2952,
-    "sha256": "5a539bc8c68717dee45ca5be7195b38eaf892c75e83bd2016751883aecc0dc2a"
+    "bytes": 3182,
+    "sha256": "9f04ce70f41b67b78984a88a45f803a8bdeefa5a7b1da47bd3d827bdeab64f53"
   },
   "include/hc/assets.h": {
     "bytes": 923,
@@ -80,8 +84,8 @@
     "sha256": "8019c54cde52aefafce10438c629f7366d3c23ed04b869af373fc1622589dcdc"
   },
   "include/hc/collision_sweep.h": {
-    "bytes": 2853,
-    "sha256": "4f351c408917eb6fe90b17fc5f17eced42769ca59e06e639a78ba09610e907be"
+    "bytes": 4717,
+    "sha256": "6a0cab8c77b10031bd75cae012a4812cf40ff89521a58612bc9b70ece9133f5c"
   },
   "include/hc/core.h": {
     "bytes": 3275,
@@ -124,8 +128,8 @@
     "sha256": "d1d7e2dc6ebfed4d7e07590da489669c67f21716f32bdb80c872d641529c72a6"
   },
   "include/hc/match_warthog.h": {
-    "bytes": 4215,
-    "sha256": "9eadacd70ec3eb87173e4bad5b211f53131d0151e304b110fe7d3e3012a9fa99"
+    "bytes": 4245,
+    "sha256": "c647684d13751e3c2a82ca7cb7cff8ca3bde74b9f7259b13ad0bc619a0ea684e"
   },
   "include/hc/menu.h": {
     "bytes": 3311,
@@ -176,8 +180,8 @@
     "sha256": "dae471d968a8799e40de3ccf319062d06566dae7e6937a0ebf585c0b6da579b5"
   },
   "include/hc/vehicle_motion.h": {
-    "bytes": 2899,
-    "sha256": "738d3b78f2c082042f3f8d2488a328d37d9a5be0375cd278977c6154002184d2"
+    "bytes": 3215,
+    "sha256": "194f676280380c17c87bba2bff710e39901c8e0cbfa589f007510cf24b429156"
   },
   "include/hc/visibility.h": {
     "bytes": 2352,
@@ -203,9 +207,13 @@
     "bytes": 11117,
     "sha256": "9372f69f179c73e032de56c54f14476167370dc017e276e42688490b6bc5e173"
   },
+  "installer/base_materials.py": {
+    "bytes": 10692,
+    "sha256": "3f6fe2c63f7c2507a1f49ec5a12d95381025d432b93c8d85e7f55289e71911d6"
+  },
   "installer/build_disc.py": {
-    "bytes": 16075,
-    "sha256": "ccf7cc1b3d5982aab0cc2c91a5b91518d01999bb656e5406f15b8de1ac6da0b7"
+    "bytes": 15976,
+    "sha256": "4759f35b24c7d35a219e9cad4b6b1f2137388e16c7b55d7541b6b1360e975b92"
   },
   "installer/build_sources.py": {
     "bytes": 9718,
@@ -240,12 +248,12 @@
     "sha256": "3ddff7d0a0e5fd80bc2b7843c9dc971e3c88ff5b4fa59f4f9a2b79a5786c36cb"
   },
   "installer/game_data.py": {
-    "bytes": 15594,
-    "sha256": "5778db4efa2f263120c9c3d82bb45eaa68bffc8a784be5bdf692e1d6e8e368bc"
+    "bytes": 17321,
+    "sha256": "6de8211b02d6430d4b6d2d7171a933b0cfc06e056a6cacd6fed5d0de0ce97902"
   },
   "installer/gameplay_actor_colors.py": {
-    "bytes": 49380,
-    "sha256": "e0ce9a7d2463009b75dff4d8a43cf143aa27f61cc96306229e5d75dca15a92c2"
+    "bytes": 50937,
+    "sha256": "c53b5c5e657302c897e90d37018bc141d7131aa8a0f111af13e624fc168c1d2a"
   },
   "installer/gameplay_ammo_hud.py": {
     "bytes": 7485,
@@ -256,8 +264,8 @@
     "sha256": "6f8c5e6ea9a0ea43875858f0e2cfe9c4a96a8aa0af51d3de6b3fbc148bfad0a8"
   },
   "installer/gameplay_effects.py": {
-    "bytes": 35103,
-    "sha256": "bf94cc35ca4e63cbf1d21920a9427df48597341177bb1aa6c3484462f56096a8"
+    "bytes": 36189,
+    "sha256": "74a22cea29c1e566cc26db51e73c934f956171db7c7a260ee4297d6c4e6c5880"
   },
   "installer/gameplay_muzzle.py": {
     "bytes": 57388,
@@ -280,8 +288,8 @@
     "sha256": "b70ebe9e512df5169b3b4fd848e7138b72322dd2c921912810b4088386977154"
   },
   "installer/gameplay_reticles.py": {
-    "bytes": 22469,
-    "sha256": "1e7ea76dcfe93e1c126810820b24ad495f0421e016512507713ba8f250e82d04"
+    "bytes": 28043,
+    "sha256": "36112aa1a99c2573989154e10139ec791ba85fbb50da5e94f2341ee4c261aaa2"
   },
   "installer/gameplay_rifle_display.py": {
     "bytes": 10771,
@@ -304,12 +312,12 @@
     "sha256": "e2960d4ab07a8506d152cc7312d246978b83754a4c9561f51863388e55697598"
   },
   "installer/gameplay_teleporter_fx.py": {
-    "bytes": 39053,
-    "sha256": "a045f8ce907888f4acd277c486866d13eaff748982dd2dd078d29c1bbf5b7448"
+    "bytes": 50998,
+    "sha256": "3177391a083b550a95d06008778c8fa12b4ca79a40155570b078fa4c8a03f48c"
   },
   "installer/gameplay_vehicle_sources.py": {
-    "bytes": 32205,
-    "sha256": "bcb077c32be28339a15e6b05e37c6d0c43ced87885201ce619745558ccf0fa1d"
+    "bytes": 32344,
+    "sha256": "eea2f4bd548729c56ed208a936b5f1eb42e7501b80325b1bee710926fcf957b1"
   },
   "installer/gameplay_vehicle_sprites.py": {
     "bytes": 10334,
@@ -320,8 +328,8 @@
     "sha256": "f4f514dfca641c82105324042f0699e5ad4cefd86308720b689054ef9f81d35e"
   },
   "installer/gui.py": {
-    "bytes": 27825,
-    "sha256": "c1924b62916210a8afd10677064a2bc5d771fc4a82de054af93a39faf8d91aa7"
+    "bytes": 34363,
+    "sha256": "93cc1ac44475fa35746bd3d66a7f53532087777557179722d17bfec2d1abbe24"
   },
   "installer/identify.py": {
     "bytes": 4582,
@@ -380,8 +388,8 @@
     "sha256": "5a4c6177a548bb0b0ed63df2b03ae9db18cfdbfca8c265ee5b7ab69e7cbb93aa"
   },
   "installer/plasma_meter_runtime.py": {
-    "bytes": 9223,
-    "sha256": "3c40b2ddd4d266f759a8a3d0ba2c4b9fd6fa361d146d8d7b2b16085dc12cb66e"
+    "bytes": 9065,
+    "sha256": "cc6f495c42e21aa13e48791175df151108287ea0b5a0cccfeab50c68aa3f2d27"
   },
   "installer/provenance.py": {
     "bytes": 4216,
@@ -391,17 +399,25 @@
     "bytes": 18430,
     "sha256": "22d2af467b139eb13bffa7ade16ffe7da66fa359cdaf7f2e8741923f0084f7f0"
   },
+  "installer/receiver_sites.py": {
+    "bytes": 4362,
+    "sha256": "f9a623b9b501790656ed6c4e8cd06d6971bee6eab356534f5199a810b6842f00"
+  },
+  "installer/relief.py": {
+    "bytes": 69327,
+    "sha256": "d503a30813f24134ee9568b871aff538a8d21dff7c2bd8005dd459565972af40"
+  },
   "installer/render_runtime.py": {
-    "bytes": 62256,
-    "sha256": "44c03267b09206bb5a832284eb1bcb2347daa3cacec71f2c255713f66a5c90ca"
+    "bytes": 65337,
+    "sha256": "60f074b75528c103bf648f2a6f65cb55cbdd3282cd2ed9502a9ea99c472651a1"
   },
   "installer/saturn_winding.py": {
     "bytes": 10654,
     "sha256": "d7fc78b18bd6d17b9d9d93e8b0f570c3f801c353c03949a7953bcee0e2848dc8"
   },
   "installer/scsp_pcm.py": {
-    "bytes": 1162,
-    "sha256": "c918e0b0aa23984eb0033bd3e4b1dd6a9338334ca728e289aa60b1b76f47e3fd"
+    "bytes": 1140,
+    "sha256": "e0aadf8bea2186d2db0fe51b574651178cf6ffbb16ef6aebf9adbdab7c0be932"
   },
   "installer/shield_blood_fx_cook.py": {
     "bytes": 25466,
@@ -516,16 +532,20 @@
     "sha256": "f3dc23a7b42d1eef597463359c3a2c7d31f5fa617353f4c982ae9a68b137833f"
   },
   "installer/vehicle_runtime.py": {
-    "bytes": 18673,
-    "sha256": "d511cad71df1c0ecabce3306e0a9796e03c9b0cc898362c2c10eeba959238bca"
+    "bytes": 22612,
+    "sha256": "183fa4117a1acd0c93353ce368ef06dd6c8aed7ce36d78d1e6ec95c4353192a3"
   },
   "installer/viewmodel_reservation.py": {
     "bytes": 6920,
     "sha256": "b5786402ff914cf08e391ccff7d60a896ed5501f23a2b220e7812801443f70f1"
   },
+  "installer/vista_mask.py": {
+    "bytes": 4668,
+    "sha256": "8f54058d7b76cfa550ac73a755c4c7b3870d359e58899b4cf0f012d14fc1f2ba"
+  },
   "installer/weapon_impact_runtime.py": {
-    "bytes": 18427,
-    "sha256": "27c1a241f6f7d9659b1f7d17c864fc28eeaca4107a76a6cd56879d17b3e65d53"
+    "bytes": 23605,
+    "sha256": "c2366a4b767471e52326ff8bd7634e6fbe97a574cf2c72340fedc617977d0e45"
   },
   "installer/xiso.py": {
     "bytes": 13908,
@@ -564,8 +584,8 @@
     "sha256": "18933bd6149e8faf07f634a3460239a88e5805a2328b75a3321b46eba4a984ce"
   },
   "src/collision_sweep.c": {
-    "bytes": 46353,
-    "sha256": "495c582f858e03558592038d3628c38f6b79d17bee2165c29dbd543fceb6ecc7"
+    "bytes": 59541,
+    "sha256": "ab7d54445b069fd16c2f801bc05eb0ef4535f86b981de711f73176248c95e319"
   },
   "src/collision_wire_impl.h": {
     "bytes": 3454,
@@ -612,8 +632,8 @@
     "sha256": "b4eb6770a39176fe6755c018993b9a458d6f6bc5a2b287cb0abf98b5922799c6"
   },
   "src/match_warthog.c": {
-    "bytes": 41613,
-    "sha256": "394b6d318dc0880987cb10879a437cc88c75da7bba14429b2995eff23d11fb91"
+    "bytes": 42835,
+    "sha256": "aad825c2e1600dc3a81200afab77f10934b96e717852fa26c6b0cd701a6b3b55"
   },
   "src/menu.c": {
     "bytes": 29137,
@@ -652,8 +672,8 @@
     "sha256": "7f5be7e20931aa8b29dc90c93dda42b33117cc0d2b841b3fbfcd32211097a343"
   },
   "src/sim.c": {
-    "bytes": 293640,
-    "sha256": "749a1de51b0de1da83f7d38448e0d6818c3f5d41b1f754359490c6e19bff0579"
+    "bytes": 294617,
+    "sha256": "a3e9a48cf33c12e8108e3722a56d77d20e600d5f8716fabf407c88beccb064fe"
   },
   "src/storage.c": {
     "bytes": 1597,
@@ -668,8 +688,8 @@
     "sha256": "c265429dc60770b53fbf607c4e72eb0c99478cba767b3e019e53872ae60ca4d1"
   },
   "src/vehicle_motion.c": {
-    "bytes": 31585,
-    "sha256": "2fa778e8236016b5d656338cc4f5f1d239c23c35a332abb178cf6fc9c1a96793"
+    "bytes": 37729,
+    "sha256": "1466bbd9b385ca3ec960fa0bf5a4a04047cb054af234e92723b4e2a660e149bb"
   },
   "src/visibility.c": {
     "bytes": 14515,
@@ -688,8 +708,8 @@
     "sha256": "c4186713c9bfae5c85f5d2a26aa4893097aab06f6a7b0c97e223cd1e30c78ee7"
   },
   "target/saturn/actor_layer.c": {
-    "bytes": 69283,
-    "sha256": "d4e09ef9c5d8c15a7ee8de0121f7208280506b98bbf2c17e457ee80a7c0969e4"
+    "bytes": 71444,
+    "sha256": "1eb168d0cd71ab260f165fa48ea681df32c5d0a62ffa1aeddb178989dc461fef"
   },
   "target/saturn/actor_layer.h": {
     "bytes": 3400,
@@ -712,12 +732,12 @@
     "sha256": "0e2b5564cd978af98a1f71b9bf4692becfe64fac7d19b476a6756aeb05ade085"
   },
   "target/saturn/charge_audio.c": {
-    "bytes": 29203,
-    "sha256": "07aa2f9d221622bba4e05757ab05f8b9061f41a1917862057d45339a55ff2a0c"
+    "bytes": 30823,
+    "sha256": "55e2eff64eb744022a8737dff754c8833eba8339842cbb157aef2564bc22beb6"
   },
   "target/saturn/charge_audio.h": {
-    "bytes": 2421,
-    "sha256": "8caf442ce068e8d77ece64d064c9e5c5911df2f0f168d01c216fa42cd03a1d60"
+    "bytes": 2603,
+    "sha256": "d7759e262982f8397eda849f81ab281141ff2c78a81e2d9f10e2678296ac144d"
   },
   "target/saturn/ctf_flag_layer.c": {
     "bytes": 7252,
@@ -752,12 +772,12 @@
     "sha256": "4463f32c5aa7116c45721f23f21a1f2fec5a72ae3ebe61d96d105e0b687ead79"
   },
   "target/saturn/game_sfx_player.c": {
-    "bytes": 94840,
-    "sha256": "207102c5d6915784897d278fe903a37fa56394d4d8daf0e438516237317e4b89"
+    "bytes": 95996,
+    "sha256": "8856642de2725abbbc53b0b7537dd2802be62ec30c38812b832dc93205f9b212"
   },
   "target/saturn/game_sfx_player.h": {
-    "bytes": 9441,
-    "sha256": "8010e1fca9c65910a3734105962ff1f5e233355b3265e3ec02f71ba2643725d9"
+    "bytes": 9632,
+    "sha256": "b86b6cc76a907ac4b89a4561072e2a821505393686da2f290281e828fa54326e"
   },
   "target/saturn/input_action_bridge.c": {
     "bytes": 5763,
@@ -776,16 +796,16 @@
     "sha256": "93f89241e6573eeece6144ee742e80d3850bb448d0677924a8d1b667187e49aa"
   },
   "target/saturn/map_render.c": {
-    "bytes": 171224,
-    "sha256": "536acade387fa1620de7c84a590e6542073459eff6cd8a5ebc80b8b611004d58"
+    "bytes": 172983,
+    "sha256": "b240ecbe0c06bb0f0e9c74cd4f62b763536b5525b6a9d9662f17a44e7575af82"
   },
   "target/saturn/map_render.h": {
     "bytes": 3870,
     "sha256": "c527cbf1eed4605f4626fbb21ecd46073167df6ea556859532a353896dff3650"
   },
   "target/saturn/match_driver.c": {
-    "bytes": 8219,
-    "sha256": "864b48d0a08a16c79d39c0de9fb4b7602e25c8c5fd4d610f78ada34919fa489b"
+    "bytes": 7577,
+    "sha256": "6dd87374a8f7d0e7b1901c1bcb5745731b67ba98722e331ddc2075ab12b6b888"
   },
   "target/saturn/match_driver.h": {
     "bytes": 1583,
@@ -832,12 +852,12 @@
     "sha256": "719bcb3305240e09cdb7374216d12ee61ead4db758e84c04c4d754ea2c326f7e"
   },
   "target/saturn/muzzle_layer.c": {
-    "bytes": 30466,
-    "sha256": "a5f190416c1e4628af5503c3a3538d5ce632b042b636bc2ca83d9ffd22220993"
+    "bytes": 31407,
+    "sha256": "359958853da726083704eb14093d6e8886cc80701975d3ff7a170629000882b2"
   },
   "target/saturn/muzzle_layer.h": {
-    "bytes": 2064,
-    "sha256": "b21c049dd43139dc343c614d0627bcb3aec023cf6541ee15eab9f5666f43b662"
+    "bytes": 2102,
+    "sha256": "7dd19deca21ae57714a1dc8f91aba7a92f2ffdfdf636973142d2b0af03b6b4c9"
   },
   "target/saturn/pad_capture.c": {
     "bytes": 3952,
@@ -872,8 +892,8 @@
     "sha256": "7547cb41c9787fa221f5fe5cd5b429ea72303aba3f521de9b4cdfd3397603341"
   },
   "target/saturn/player_hud.c": {
-    "bytes": 98381,
-    "sha256": "82feda4ee150ebf18bfb91f12004c3867fd0449d6e683d302ce62cd44b24bf6d"
+    "bytes": 99861,
+    "sha256": "9c93c56ed9eceae90eb575744cc96c8a110b701b7f24f6fcc302a42205f3608a"
   },
   "target/saturn/player_hud.h": {
     "bytes": 3600,
@@ -907,13 +927,21 @@
     "bytes": 2926,
     "sha256": "1715a0cbd0a092a40a4530bd602f0db6373a234d6840b25ed399e7f4c278e7ff"
   },
+  "target/saturn/relief.c": {
+    "bytes": 24827,
+    "sha256": "16434dfee91558a362976be0a3812d81d3556723dff5fe9befad9b332c9801e0"
+  },
+  "target/saturn/relief.h": {
+    "bytes": 1088,
+    "sha256": "8c644ac7c2950c1d2c0df133188c74d0413e4a80782393af9f8edf79857e1a54"
+  },
   "target/saturn/render_patch_cache.c": {
-    "bytes": 23441,
-    "sha256": "d98749a11cc8589df11b3c6a62e4e848603b49666679a6c77ad24dae962e848f"
+    "bytes": 37172,
+    "sha256": "57dfaa974e57d49d305624a00408b08a00e1d40dd9b89c75fd1ac162e20d1df6"
   },
   "target/saturn/render_patch_cache.h": {
-    "bytes": 2889,
-    "sha256": "b692cb2de42a0bc184d78aa7e5a6da392477bde87b903266b84bada345c07fb1"
+    "bytes": 3148,
+    "sha256": "d1cf7d3570d87b5ebfa5f1b487d19162a43c730cbda0d8e1622dfff49ba6bfd8"
   },
   "target/saturn/render_profile.c": {
     "bytes": 2235,
@@ -924,16 +952,16 @@
     "sha256": "0955a34a1d47e69ac84977ab9008747e08d0ed97c3ae0554bc403936bab1aeab"
   },
   "target/saturn/render_scene_probe.c": {
-    "bytes": 230455,
-    "sha256": "c42ef62f43862e813a49096439976cfbf03dbfe5b26e81cf6e52a2d32447167e"
+    "bytes": 236901,
+    "sha256": "d78b6cfc5bfc01c97f9f73bab93080b0b0ca256162742a36b75f66a74f57c965"
   },
   "target/saturn/reticle_layer.c": {
-    "bytes": 12182,
-    "sha256": "0781b3a511827ba69a057c89b4a94edf4edf94c43654a0ff152ea3278e546a9a"
+    "bytes": 13388,
+    "sha256": "af3554f4b013e40c1ed1524fadb4e4c0eba78718b72df30fa8522bb95d287e32"
   },
   "target/saturn/reticle_layer.h": {
-    "bytes": 992,
-    "sha256": "1817df7d6ce634d866f54d558238820b5fc4eec1106fade09c409087595fdcdf"
+    "bytes": 1190,
+    "sha256": "f34a86ea13de3e3c1406a8c5a3c8ddf6b6a7f8d82c98f95b51b9297ec3ee60a3"
   },
   "target/saturn/rifle_display.c": {
     "bytes": 8354,
@@ -960,12 +988,12 @@
     "sha256": "6a5b8ff077cef09bf37a19bc9a812d6dd1813a16c4c2aacb4e1a788d86a0b14d"
   },
   "target/saturn/scene_transaction.c": {
-    "bytes": 36550,
-    "sha256": "259c35821a910e9e4174752d2e7dd7bf6cb8f9e9579cb3cdf40984b30048d2f9"
+    "bytes": 39231,
+    "sha256": "dedb293d5d433a6095e893182faecab092974a86766358814248f0663721c2eb"
   },
   "target/saturn/scene_transaction.h": {
-    "bytes": 3673,
-    "sha256": "ef266123b05085b6f3d732c2ce7d0257b8a28bff99c3d6dc040e2058141aab1f"
+    "bytes": 3752,
+    "sha256": "8c18ed7abc472806d4749892d7d0241cf621069bbfbb31b19517266ff7a19199"
   },
   "target/saturn/shield_fx_layer.c": {
     "bytes": 50148,
@@ -976,12 +1004,12 @@
     "sha256": "ef68247f280225cd09325673c5f66334ae22816f52f61da937f9a1234036d5e8"
   },
   "target/saturn/skybox_layer.c": {
-    "bytes": 13842,
-    "sha256": "9673898188e62ae6c24659b326b3120543bc44e3580dfecbb0849041d8d8e856"
+    "bytes": 17933,
+    "sha256": "0643fa8df0b36430c2d2ab85cf67531297f996182cc549019d19524ba82c465a"
   },
   "target/saturn/skybox_layer.h": {
-    "bytes": 1651,
-    "sha256": "bc6677c3dbd2318b37ab0256eabacf329e854cbb4174ced8b54f760430b2ca6b"
+    "bytes": 2164,
+    "sha256": "284bf0b7f84f4d6371b703e9c7a08cc55d5654ce641bbebf3e563b595513d355"
   },
   "target/saturn/sound_layout.h": {
     "bytes": 1491,
@@ -995,25 +1023,29 @@
     "bytes": 1798,
     "sha256": "3e77446f2f2e08455c25bbbcae9594d3c5bb1dee779654f047932e8615184319"
   },
+  "target/saturn/surface_light.h": {
+    "bytes": 1354,
+    "sha256": "781ebac527833bfaa2dcfea539d53cf5b58476fb66237cc937fa33f818fa20b6"
+  },
   "target/saturn/teleporter_layer.c": {
-    "bytes": 20869,
-    "sha256": "8ed79b2dddcad499f89125d0b3e07c0f686de41a439011259050c413ccee52e4"
+    "bytes": 24504,
+    "sha256": "19ed8fd0f8e2cd62ecc1cbf1cfb6ce7ccb01769b53f422be242e4e2072dbab00"
   },
   "target/saturn/teleporter_layer.h": {
-    "bytes": 4854,
-    "sha256": "d15f892d1b30a1a460299bf304855c9665dcfcb5ebadf0310d75dce83250f347"
+    "bytes": 5101,
+    "sha256": "a7a9a9f9f666f30781da6d3cac3cff0ac9245edd1108a4f8a0626c007a3eabf6"
   },
   "target/saturn/tracer_layer.c": {
-    "bytes": 83629,
-    "sha256": "c74bc2aa559209dd6bc59f6974510592aca4bcb2f39f95dc660986dc98e6fb42"
+    "bytes": 85315,
+    "sha256": "2b52d1e1a5adb4e82a4041b48dc1735eb9635091e90237eb3d47f89a0122e922"
   },
   "target/saturn/tracer_layer.h": {
     "bytes": 5483,
     "sha256": "ed3d37c1f5f9c16f3d3478ae82514d36d41eebdd5d1194df1e3715352d00c3d0"
   },
   "target/saturn/vehicle_layer.c": {
-    "bytes": 75069,
-    "sha256": "2bf1535942c51e56ed927e83e84ff69f4f2e04e6b4d26614a9fa1a8e2e4f230b"
+    "bytes": 76292,
+    "sha256": "6e16f76292295c1e9e1ec45a46baee7099eef742c474efe4731fa2f03c7cffa1"
   },
   "target/saturn/vehicle_layer.h": {
     "bytes": 6261,
@@ -1036,20 +1068,20 @@
     "sha256": "8f840c9e65ab1a472461078bdd4af19e07873f0be560dff0a533f58abd0f18e2"
   },
   "target/saturn/weapon_impact_layer.c": {
-    "bytes": 25880,
-    "sha256": "bd9ea3e3df0aea5ae9161b532dec401da8b6da19a1516bb3a9265e9e540d8fcc"
+    "bytes": 26409,
+    "sha256": "b6dcdb48a0d756988f189914019166fa2c7889687006a78a02717b5e8aa7c073"
   },
   "target/saturn/weapon_impact_layer.h": {
     "bytes": 314,
     "sha256": "082a87c2ca9275621a7f26e7c3ea0293711354c67c95e445921c2e6586b35660"
   },
   "target/saturn/world_clip.c": {
-    "bytes": 10507,
-    "sha256": "7076c8bdf94ca3a524b2d33f5ceda515172ad70987b4ef2dd50a7045557be239"
+    "bytes": 19092,
+    "sha256": "e222d39037f0d9b9a47f399977a33c0855dc0e7bff1a37b6f2dab23d7aa6d4f2"
   },
   "target/saturn/world_clip.h": {
-    "bytes": 1647,
-    "sha256": "f9421d735bb34f915a58c0d7afcc4f4df50019f55c06b85507b568bb3e41c1ee"
+    "bytes": 2064,
+    "sha256": "3f586e1b36416ba33d7548656978de773ed36aaf380c3918d8de726e716c79ca"
   },
   "target/saturn/world_clut.c": {
     "bytes": 3981,
@@ -1116,28 +1148,28 @@
     "sha256": "e17713c851dcbca476331d3074413bc9a7859eff683886480260a4852d3dcef8"
   },
   "tests/input_calibration_contracts.c": {
-    "bytes": 14850,
-    "sha256": "c5166b47dc6555726e56d88b026e9da37c009094083cd4f33f6f2eb328b01f9e"
+    "bytes": 14849,
+    "sha256": "dc899ae0b9eca52e74d1f42b05d84e27d223e3c46841c8a21d278cb8144d445d"
   },
   "tests/input_capture_contracts.c": {
     "bytes": 8018,
     "sha256": "6afa2d3946a952b2ce246348cd58c61ec115a07002f09dcbf6d0321fd2249e02"
   },
   "tests/input_contracts.c": {
-    "bytes": 37551,
-    "sha256": "2c7a15af21b2d9afcea1892183a0447beccbffe288d9369865a77a47ccdb92a7"
+    "bytes": 37550,
+    "sha256": "aea5aa5fd56fed8820c0aeee1bc5459d6996bdfb8499411f07d6f43ee6383804"
   },
   "tests/match_contracts.c": {
-    "bytes": 212887,
-    "sha256": "62fe934b08f840d17288bf9c18ee036276ce5086b4cca9153c7928506be791ca"
+    "bytes": 217925,
+    "sha256": "dbc6463838eb6c3b40a9ce22fc74ca238caadcf4346dcb7c576cae558a3cc148"
   },
   "tests/match_voice_contracts.c": {
-    "bytes": 11732,
-    "sha256": "5fc10017e825464414b70c94e22b4ecae541e54b5ee6e8fa22d7392544cc3fda"
+    "bytes": 11731,
+    "sha256": "aa7d64b83ebe5a896ab1c1999769a25f15f41a706789971ab2269eae9c7f94cd"
   },
   "tests/menu_contracts.c": {
-    "bytes": 12070,
-    "sha256": "9ce592d23fd1d9d91a246f2f2cd76cc42dc0572c2682162a0eb0b5093fb8c238"
+    "bytes": 11867,
+    "sha256": "a7d9340be8ff276b9d4f78784d237a65dfc91fdee9579cb718732b4ed469f28e"
   },
   "tests/menu_frontend_contracts.c": {
     "bytes": 17491,
@@ -1156,36 +1188,40 @@
     "sha256": "9f987924b692599a4c36fb56056f7c0863efaa0c9917ac3ec2d32df50a6420fe"
   },
   "tests/reticle_scope_contracts.c": {
-    "bytes": 16662,
-    "sha256": "965a2b69a953be32900705d58cf37be0723ecfa540d48a586d3794a9ad329d6e"
+    "bytes": 19589,
+    "sha256": "4d27cbaa1434e5e09b237e9b02ef15b1e674972b80ecd534be012d35153f3bf0"
   },
   "tests/saturn_input_feedback_contracts.c": {
     "bytes": 28237,
     "sha256": "a42f26ccc24ab8bdcfeeed75d2f0db36214752d342903c56aa8ec2a22377e188"
   },
   "tests/scene_order_contracts.c": {
-    "bytes": 1987,
-    "sha256": "2274b9d8d0347e2ccb12916a9ff989f1dcbd512e543276d86c2b88259bf6e520"
+    "bytes": 1986,
+    "sha256": "5f426eca459ab3d2ef03e63558d92862c6732e71c0da0a97b61741bab7d4c14f"
   },
   "tests/session_contracts.c": {
-    "bytes": 8125,
-    "sha256": "1a1b95f8e3c25b4f18b576c930f17139d028ce7ad6f61aeebf712990722329d0"
+    "bytes": 7983,
+    "sha256": "782cb6b5cd4dac254981f76ae1f29cb127cf98e2f3729b50d996089dfcfe234f"
   },
   "tests/source_camera_guard_contracts.c": {
-    "bytes": 3722,
-    "sha256": "58fce47720b031264aafa82c364770a89aaea698751bfe7bfbdb38473ade9b58"
+    "bytes": 3658,
+    "sha256": "8c8abd602f573414c9040e4e1021eb353f7f7ce92d99fa0607bc12bfc524a49d"
   },
   "tests/test_actor_color_sprite.c": {
     "bytes": 9313,
     "sha256": "2ba54b5b725b3d40b2a4e1f7da304d32580e48381f149ee2d41a97ad5de01d4d"
   },
   "tests/test_actor_color_sprite.py": {
-    "bytes": 8377,
-    "sha256": "36823a4101ec35c06989367bfa00b8482666486c35cafe534a707eff74c0e05d"
+    "bytes": 8937,
+    "sha256": "2600de6f5b2107872edc743ca9d5e6255387ac36c8646bf922872f47c98bf258"
   },
   "tests/test_audio_decode.py": {
     "bytes": 3584,
     "sha256": "599bd5e52a944fa3b0f6858133b95437c9e9c8dc92ba2237d1de4b8ced642e5f"
+  },
+  "tests/test_base_materials.py": {
+    "bytes": 4469,
+    "sha256": "f1617b040897201780ed91c6ec9e442ad528fa2d7ee8d8c728af7125c2d52aea"
   },
   "tests/test_build_disc.py": {
     "bytes": 16300,
@@ -1215,33 +1251,37 @@
     "bytes": 9091,
     "sha256": "aa824d078f372e6ffd275b784862598d58386ac9138db1e58761f75c88a876e8"
   },
+  "tests/test_fallback_light.py": {
+    "bytes": 1914,
+    "sha256": "309401390718276c8d89fd3b4232fadcfcb7201d4d68cca8aebbb224510954f7"
+  },
   "tests/test_gameplay_effects.py": {
-    "bytes": 4530,
-    "sha256": "48331174a6313c45d16caca92c6173223151e20559a22d715838c9cbb38353aa"
+    "bytes": 4441,
+    "sha256": "afdc7daf56d8fb3a5bde29ab4ea9433824f4cebfb5511770e3bc00198f05674b"
   },
   "tests/test_gameplay_pickups.py": {
     "bytes": 18642,
     "sha256": "91eaff80b0230a1d2c4fdde293725173ceed58bbf837db7f1292243e2b66c6ca"
   },
   "tests/test_gameplay_reticles.py": {
-    "bytes": 6899,
-    "sha256": "b3c78137742b605955a9efdf6e20048eda8b4b7e5d9cfb2aad1fbf5ca2a9f6c1"
+    "bytes": 10337,
+    "sha256": "78d1ab241870d0f9e31c648a0ad130a6b250ce33a4bf143d24641c55e8317f34"
   },
   "tests/test_gameplay_runtime.py": {
     "bytes": 19652,
     "sha256": "53472c05118b53ed7c5366fee9a41f92a9081dcebd52f384453310e3647e6cd0"
   },
   "tests/test_gui.py": {
-    "bytes": 4223,
-    "sha256": "7b96633e58806e1057d7b0923450ada40374d0a881f5b32d5f04e3294ea1280a"
+    "bytes": 6824,
+    "sha256": "0d8dcbd7988d38a5aa4af8f758aa198e1bd6b7709512f8ea771a3532e7ce2428"
   },
   "tests/test_identify.py": {
     "bytes": 4362,
     "sha256": "af327f1e33308829a25c20618f6638ceb3bac50131ac7d701ef4f2bb64043c11"
   },
   "tests/test_multiplayer_audio.py": {
-    "bytes": 4903,
-    "sha256": "5a17676f40fb6fada8182b2f4529b22f09876fa3696a1c79a74163e1e4671bc4"
+    "bytes": 6946,
+    "sha256": "e24efec0d0ee9fac82c34cd530ff5d0b7749bb7bd1ce5049d1a9b166920d2da6"
   },
   "tests/test_ogg_frames.py": {
     "bytes": 1416,
@@ -1263,9 +1303,17 @@
     "bytes": 22601,
     "sha256": "279ffb3e686d5b32da300f14baedc1c08fafe6862349df499d590dbd9fcabbb3"
   },
+  "tests/test_receiver_sites.py": {
+    "bytes": 3630,
+    "sha256": "1a930fd16bb211a502d99a6c4ce817ee27bcf73d3bebbadd9e3829f45d9320fb"
+  },
+  "tests/test_render_receipts.py": {
+    "bytes": 3120,
+    "sha256": "0b24c98be8cbf645facbcd8b42fab6a81ca70aefc0ff645d4c6663d91b3f9de4"
+  },
   "tests/test_render_runtime.py": {
-    "bytes": 39146,
-    "sha256": "4fd83ddcb2aaf2439f2441e865f570fb7c80a06e4b2857c6a9c16ad79cdbb1dd"
+    "bytes": 44935,
+    "sha256": "3f53fd114b9480904370906b73a455a830a5b4df2b7ec701112385baad34778f"
   },
   "tests/test_saturn_winding.py": {
     "bytes": 2536,
@@ -1310,6 +1358,10 @@
   "tests/test_source_frustum.py": {
     "bytes": 6795,
     "sha256": "ed4e5db953fd7e0379e10308b41cd16f09418d4369e7f0378f4ab0e55905974c"
+  },
+  "tests/test_source_mips.py": {
+    "bytes": 6637,
+    "sha256": "3c40e0c3fa69a0dbcb4a1c22997d5001443bb6722fb23f53a1aa9fe937ebbcf3"
   },
   "tests/test_source_models.py": {
     "bytes": 10008,
@@ -1360,24 +1412,32 @@
     "sha256": "91566d28c684d312793fb6c64a5efc25334d2b65afdd68484b2061c52e30fffb"
   },
   "tests/test_teleporter_fx.py": {
-    "bytes": 9080,
-    "sha256": "d60f11bc01d5c95869754cefe524a8547c8ddd137d578327443f2aa7b643038f"
+    "bytes": 10626,
+    "sha256": "3ecae1acd52650472635427ced44a808dde49c07f4de34ad90b1761dc8e919c9"
+  },
+  "tests/test_terrain_detail.py": {
+    "bytes": 24213,
+    "sha256": "d6c4280f79fd878c9fb61364b93e8fe5eba4e3d82340e3198c70c0b49205e74f"
   },
   "tests/test_vehicle_blender.py": {
-    "bytes": 23506,
-    "sha256": "41c42d135d12312cef55dc441948757c767cbde96efdd050d6d97e5a2da3f40c"
+    "bytes": 24785,
+    "sha256": "530a71848b17465a2523bb557f648da943641319f247d3291a5816b71908782a"
   },
   "tests/test_vehicle_sources.py": {
-    "bytes": 20300,
-    "sha256": "87552d51ca8d1c3be28e11960939f009a09f0d2abd4d24fdd0d088ab038bc5db"
+    "bytes": 20633,
+    "sha256": "8df8e8d080f343da560382b38f64e326e25f590c3a4c1bbc681e1bd693f13836"
   },
   "tests/test_viewmodel_rifle_cook.py": {
     "bytes": 10058,
     "sha256": "f5001f53659fee9668a4a83986b80423524ad6ebc3df1f6266ab4dd80e9ec2d2"
   },
+  "tests/test_vista_mask.py": {
+    "bytes": 4099,
+    "sha256": "f0f42b01bf830a90ab7e5bb590506ca3ba743c8bf017e4869cb8dabbc15d0475"
+  },
   "tests/test_weapon_fx_contracts.py": {
-    "bytes": 11696,
-    "sha256": "c1cc05b206ab73c664a1306bceedad7ffcf1456de93f83253a4611c64b952f0b"
+    "bytes": 17270,
+    "sha256": "324495cf1c32863d4049da4d1da12c242dcc774e7b7720873090eddd3d5dfde7"
   },
   "tests/test_xiso.py": {
     "bytes": 5129,
@@ -1400,24 +1460,24 @@
     "sha256": "3ae1b23aa1b542c63b0463f39f53848150f140bcf03a11218bcbdf599a0e6b27"
   },
   "tests/weapon_vent_contracts.c": {
-    "bytes": 2069,
-    "sha256": "955ccfc53453fa9338a30346e3269f384c91210b4aab1c0ec9a580a07ed3fdcb"
+    "bytes": 2023,
+    "sha256": "277fe0d125d6cae4471bdf9e0b156318fd34e4eec7504b9708252c2c6beaa144"
   },
   "tests/world_clip_contracts.c": {
-    "bytes": 8208,
-    "sha256": "078b5ab064298675bdd329e0a355fa299bda91083a0c9dbb05fead5c1877fd72"
+    "bytes": 13738,
+    "sha256": "b49720d5c42aa2f8a4acca735c580943359376a19372df3948d8f97f99b37dcb"
   },
   "tools/audit_owned_inputs.py": {
     "bytes": 2826,
     "sha256": "ce2b384cc108dc51c365eccc8c3967116a4aa1090c6fb929c4e074f07c2bd249"
   },
   "tools/build_saturn_proof.py": {
-    "bytes": 10454,
-    "sha256": "949d0d0429556483d22853eb2cfbce484a090ffde6e910cbf0afc4560bb044c3"
+    "bytes": 10276,
+    "sha256": "9064fc2a47b76a43b90537308570b08e84073beea88dd17ca3bdc32257cd184e"
   },
   "tools/build_saturn_render_scene.py": {
-    "bytes": 94553,
-    "sha256": "98d493c6c71e28a75b7ddf111557294e9ef7e43cae0f7317fe984479ffcfe191"
+    "bytes": 101790,
+    "sha256": "807480e70fa84d95f49c2f7d421b2f47d3f739b53ee33383dde1c8a36812dcfc"
   },
   "tools/build_saturn_retail_menu.py": {
     "bytes": 10280,
@@ -1432,8 +1492,8 @@
     "sha256": "c0734f0651033b00e34b0162f60e9ae9027c7adc6a9b296c391b8d5635badb00"
   },
   "tools/package_installer_source.py": {
-    "bytes": 6197,
-    "sha256": "11ace17364d27636cd14883966caa50a3a7314801d593e959dad4735a10ffb1d"
+    "bytes": 6228,
+    "sha256": "bd01220bc4b9c406ae29c20ae856e2740cd5a30998a322bcbb09681b73967a8f"
   },
   "tools/render_controller_diagrams.py": {
     "bytes": 36782,

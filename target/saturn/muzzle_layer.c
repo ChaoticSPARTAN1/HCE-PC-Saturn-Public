@@ -3,6 +3,9 @@
 
 #include "disc_io.h"
 #include "muzzle_layer.h"
+#ifdef HC_RENDER_PROBE_SKYBOX
+#include "skybox_layer.h"
+#endif
 #include "scene_transaction.h"
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -25,7 +28,7 @@ enum {
     MUZZLE_DEPTH_OVER_VM = 0u,
     MUZZLE_DEPTH_BEHIND_VM = 1u,
     RECENT_SHOTS = 8u,
-    LATCH_MAX_AGE = 7u,
+    LATCH_MAX_AGE = HC_MUZZLE_LATCH_TICKS,
     FOLLOW_MAX_AGE_LIGHT = 3u,
     FOLLOW_MAX_AGE_HEAVY = 4u,
     FX_COMMAND_BUDGET = 3072u,
@@ -66,6 +69,10 @@ static WeapFxSpriteSlot fx_sprites[WEAPFX_MAX_SPRITES];
 static WeapFxAnchor fx_anchors[2][HC_WEAPONS]; /* [layout 0=solo, 1=split][weapon] */
 static uint8_t flash_first[HC_WEAPONS];
 static uint8_t flash_count[HC_WEAPONS];
+#ifdef HC_RENDER_PROBE_SKYBOX
+/* Full flash and core have opposite horizontal flips. The third slot is charge. */
+static HcSkyGlow glow_passes[HC_VIEWS][3];
+#endif
 static uint8_t charge_first, charge_count;
 static uint8_t vent_pp_first, vent_pp_count;
 static uint8_t vent_pr_first, vent_pr_count;
@@ -518,6 +525,19 @@ static HC_MUZZLE_OS HcStatus stage_clut4_sprite(
     if (xa < -1024 || xc > 1023 || ya < -1024 || yc > 1023)
         return HC_OK;
     const WeapFxSpriteSlot *spr = &fx_sprites[sprite_idx];
+#ifdef HC_RENDER_PROBE_SKYBOX
+    if (sort_key == MUZZLE_DEPTH_BEHIND_VM && half_transparent &&
+        draw_w == draw_h && draw_w <= 255 && hc_saturn_skybox_active()) {
+        const unsigned v = (unsigned)__jo_vdp1_current_window;
+        if (v >= HC_VIEWS) return HC_INVALID_ARGUMENT;
+        const bool charge = sprite_idx >= charge_first && sprite_idx < (unsigned)charge_first + charge_count;
+        HcSkyGlow *g = &glow_passes[v][charge ? 2u : (unsigned)h_flip];
+        *g = (HcSkyGlow){(int16_t)x0,(int16_t)y0,spr->srca,spr->lut,
+                          (uint8_t)draw_w,(uint8_t)draw_h,spr->width,spr->height,h_flip,v_flip};
+        return hc_saturn_scene_paint(hc_sky_paint_glow, g, sort_key);
+    }
+#endif
+
     uint16_t ctrl = JO_VDP1_CMD_SCALED_SPRITE;
     if (h_flip) ctrl |= JO_VDP1_H_FLIP;
     if (v_flip) ctrl |= 0x0020u; /* VDP1 V-flip bit */
@@ -589,7 +609,7 @@ HC_MUZZLE_OS HcStatus hc_saturn_muzzle_stage(unsigned view, unsigned weapon, HcF
             const bool vf = oriented ? false : (((s->tick + s->frames_shown) & 2u) != 0u);
             /* Sort key = MUZZLE_DEPTH_BEHIND_VM (1u): draws after 3D world/actors/tracers
                and strictly BEHIND the 1P viewmodel (key 0u) so the barrel/prongs naturally
-               occlude the rear edge of the flash. Always HALF_TRANSPARENT with luminous
+               occlude the rear edge of the flash. Use luminous
                CLUT4 palette; frame 0 adds a smaller inner core pass for incandescent 75% core. */
             HcStatus st = stage_clut4_sprite(w, spr_idx, cx, cy, sz, sz, hf, vf, true,
                                              MUZZLE_DEPTH_BEHIND_VM);

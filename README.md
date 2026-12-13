@@ -1,6 +1,6 @@
 # HCE+PC-Saturn Homebrew
 
-> **Independent Non-Profit Homebrew Prototype — Community Contributions Welcome.**
+> **Proof of concept · Independent nonprofit homebrew · Community contributions welcome.**
 >
 > This is an independent, non-commercial, non-profit Sega Saturn homebrew prototype. Community contributions—including bug reports, real-hardware test results, optimizations, and pull requests—are welcome.
 >
@@ -30,6 +30,12 @@ HCE+PC-Saturn is a clean-room Sega Saturn runtime and local asset-conversion ins
 3. Select your own legally obtained Xbox NTSC-U backup `.iso` and PC retail `maps/` folder.
 4. Click **Check game files** -> **Prepare game assets** -> **Build playtest**.
 5. Keep the generated `scene.cue`, `scene.bin`, and `title.bin` together for local emulator or SAROO testing.
+
+### Reproduce the 19-map hardware test
+
+Use a **4 MB expansion** for this configuration. Choose **Live + adaptive (4 MB)**. Confirm **Use source mipmaps** is selected and enable **Blend source terrain detail**, **Prioritize playable areas** and **Filter lighting + color**. Install Blender before preparation for close-up vehicle meshes.
+
+Run **Check game files** and **Prepare game assets** again after upgrading, even if you have older prepared files. Earlier effect banks lack the Needler detonation. Then select **Build playtest**. Keep the resulting three disc files together and private. For a stock console choose **Standard** and prepare a separate set of assets. Frame rates vary, especially during vehicle combat and split screen.
 
 ## Developer Build & Tests
 

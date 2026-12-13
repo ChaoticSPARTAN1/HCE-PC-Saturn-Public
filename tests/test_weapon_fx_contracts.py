@@ -307,5 +307,135 @@ class WeaponFxContractTests(unittest.TestCase):
             self.assertIn("ALL WEAPON FX CONTRACT TESTS PASSED!", res.stdout)
 
 
+class SkyBlendTests(unittest.TestCase):
+    def test_glow_sky_occlusion_and_view_bounds(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest("Host C compiler unavailable")
+        root = ROOT / "target/saturn"
+        src = (root / "skybox_layer.c").read_text()
+        hdr = (root / "skybox_layer.h").read_text()
+        glow = hdr[hdr.index("typedef struct {"):hdr.index("HcStatus hc_sky_paint_glow")]
+        helpers = src[src.index("static struct { uint16_t yaw;"):src.index("static SkyWindow capture_window")]
+        code = r"""
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+enum { HC_VIEWS=2, HC_OK=0, SKY_LAST_ROW=254, SKY_HORIZON_ROW=168, SKY_ZMX_Q16=0x7000, SKY_ZMY_Q16=0x8ccc };
+typedef int HcStatus;
+typedef struct { int left, top, right, bottom, center_x, center_y; } jo_vdp1_window;
+static jo_vdp1_window __jo_vdp1_windows[2]={{0,0,7,3,4,1},{0,4,7,7,4,5}};
+static uint16_t bitmap_data[65536], colors[256], texture[64], frame[512*8];
+static bool sky_active;
+#define SKY_VRAM_BITMAP_ADDR ((uintptr_t)bitmap_data)
+#define SKY_CRAM_BANK1_ADDR ((uintptr_t)colors)
+#define JO_VDP1_VRAM ((uintptr_t)texture)
+#define JO_VDP1_FB ((uintptr_t)frame)
+""" + glow + helpers + r"""
+int main(void) {
+    const jo_vdp1_window *w = __jo_vdp1_windows;
+    hc_sky_paint_camera(0,0,0);
+    hc_sky_paint_camera(1,32768,0);
+    bitmap_data[168*256]=0x0102;
+    bitmap_data[168*256+128]=0x0304;
+    colors[1]=0x800e; colors[2]=0x87c0; colors[3]=0x8142; colors[4]=0x9010;
+    assert(!hc_sky_paint_pixel(w,4,2));
+    sky_active=true;
+    assert(hc_sky_paint_pixel(w,4,2)==colors[1]);
+    assert(hc_sky_paint_pixel(w,7,2)==colors[2]);
+    assert(hc_sky_paint_pixel(w+1,4,6)==colors[3]);
+    assert(hc_sky_paint_pixel(w+1,7,6)==colors[4]);
+    hc_sky_paint_camera(0,0,-9102);
+    bitmap_data[254*256]=0x0303;
+    bitmap_data[255*256]=0x0404;
+    assert(hc_sky_paint_pixel(w,4,2)==colors[3]);
+    hc_sky_paint_camera(0,0,0);
+    texture[0]=0x1110; texture[1]=0x1111;
+    texture[16+1]=0x801f;
+    HcSkyGlow g={4,2,0,4,8,1,8,1,0,0};
+    frame[2*512+5]=0x8840;
+    frame[2*512+6]=0x003f;
+    assert(hc_sky_paint_glow(&g,w)==HC_OK);
+    assert(frame[2*512+4]==0x801f);
+    assert(frame[2*512+5]==0x842f);
+    assert(frame[2*512+6]==0x003f);
+    assert(!frame[2*512+7] && !frame[2*512+8] && !frame[6*512+4]);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            c = Path(tmp) / "sky.c"
+            exe = c.with_suffix(".exe")
+            c.write_text(code)
+            subprocess.run([cc, "-std=c99", "-Wall", "-Werror", str(c), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
+class SupercombineTests(unittest.TestCase):
+    def test_unknown_emitters_are_rejected(self):
+        from installer.weapon_impact_runtime import _combine_frames
+        for event in [[], [{"particles": [], "systems": []}],
+                      [{"particles": [{}], "systems": [{"types": []}]}]]:
+            with self.assertRaises(SourceError):
+                _combine_frames({"events": event}, {}, None, None)
+
+    def test_saturated_cue_priority(self):
+        cc = _find_cc()
+        if not cc:
+            self.skipTest("Host C compiler unavailable")
+        src = (ROOT / "target/saturn/game_sfx_player.c").read_text()
+        body = src[src.index("static bool weapon_channels_protected("):src.index("HcStatus hc_saturn_weapon_audio_events(")]
+        code = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+enum { HC_OK, HC_MISSING_SOURCE, HC_INTEGRITY, HC_CAPACITY,
+       HC_SATURN_WEAPON_CHANNELS=8, HC_SATURN_WEAPON_CHANNEL=8, HC_SATURN_WEAPON_PARTS=2 };
+typedef int HcStatus;
+typedef int HcCollisionPoint;
+typedef struct { int volume, pan; } jo_sound;
+typedef struct { int parts, clips[2]; } HcSaturnWeaponCue;
+typedef struct {
+    unsigned next_channel, replaced, protected_channels;
+    uint8_t blast_mask, voice_group[8];
+    jo_sound clips[1];
+    HcSaturnWeaponCue needler_supercombine;
+} HcSaturnWeaponAudio;
+static unsigned playing=255, stopped=0, last=99;
+static bool jo_audio_is_channel_playing(unsigned n) {return (playing & (1u<<(n-8)))!=0;}
+static void jo_audio_stop_channel(unsigned n) {stopped |= 1u<<(n-8);}
+static void jo_audio_play_sound_on_channel(jo_sound *s,unsigned n) {last=n-8;}
+static void spatial_attenuate(int p,int v,int *a,int *b) {}
+""" + body + r"""
+int main(void) {
+    HcSaturnWeaponAudio a={0};
+    HcSaturnWeaponCue shot={1,{0,0}}, pair={2,{0,0}};
+    for(unsigned i=0;i<8;++i) a.voice_group[i]=1u<<i;
+    a.needler_supercombine=shot;
+    assert(play_weapon_cue(&a,&a.needler_supercombine,0,true,0)==HC_OK);
+    assert(!last && a.blast_mask==1);
+    a.next_channel=0; a.protected_channels=2; stopped=0;
+    assert(play_weapon_cue(&a,&pair,0,true,0)==HC_OK);
+    assert(last==3 && stopped==12 && a.blast_mask==1);
+    a.next_channel=0; playing=254; stopped=0;
+    assert(play_weapon_cue(&a,&shot,0,true,0)==HC_OK);
+    assert(!last && !a.blast_mask && !stopped);
+    a.blast_mask=255; playing=255; a.next_channel=1;
+    assert(play_weapon_cue(&a,&shot,0,true,0)==HC_OK);
+    assert(last==2 && stopped==12);
+    a.protected_channels=255;
+    assert(play_weapon_cue(&a,&shot,0,true,0)==HC_CAPACITY);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            c = Path(tmp) / "cue.c"
+            exe = c.with_suffix(".exe")
+            c.write_text(code)
+            subprocess.run([cc, "-std=c99", "-Wall", "-Werror", str(c), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

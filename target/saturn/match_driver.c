@@ -124,18 +124,8 @@ HcStatus hc_saturn_match_driver_camera(const HcSaturnMatchDriver *driver, uint8_
     if (!driver || !out) return HC_INVALID_ARGUMENT;
     HcStatus status = HC_NOT_READY;
 #ifdef HC_MATCH_WARTHOGS
-    HcVehicleSeat seat = HC_VSEAT_NONE;
-    const HcMatchWarthog *veh = hc_match_vehicle_occupant(&driver->game.match, actor, &seat);
     const bool split_screen = driver->game.match.config.roster.humans > 1u;
     status = hc_match_warthog_camera_ex(&driver->game.match, actor, split_screen, &eye, &forward);
-    if (status == HC_OK && veh && veh->source &&
-        seat == HC_VSEAT_DRIVER && veh->source->chassis.vehicle_class == HC_VCLASS_WARTHOG) {
-        /* Authentic 3P Warthog chase-cam pitch (~5 deg downward) so chassis, spinning tires,
-           and road ahead frame cleanly without affecting gunner or passenger reticle aim. */
-        forward.x = (int32_t)(((int64_t)forward.x * 65286) >> 16);
-        forward.y = (int32_t)(((int64_t)forward.y * 65286) >> 16);
-        forward.z = -5712;
-    }
 #endif
     if (status == HC_NOT_READY) {
         status = hc_match_camera(&driver->game.match,actor,&eye);

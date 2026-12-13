@@ -150,17 +150,38 @@ size_t hc_saturn_scene_workspace(uint32_t command_capacity)
     return command_capacity * (sizeof(jo_vdp1_command) + 3u * sizeof(uint16_t) + sizeof(uint8_t));
 }
 
-__attribute__((cold)) HcStatus hc_saturn_scene_enable(void *arena, size_t bytes, uint32_t command_capacity)
+static void scene_arrays(void *arena, uint32_t command_capacity)
 {
-    size_t needed = hc_saturn_scene_workspace(command_capacity);
-    if (scene.enabled || !arena || ((uintptr_t)arena & 3u) || !needed || bytes < needed)
-        return HC_INVALID_ARGUMENT;
     scene.commands = arena;
     scene.keys = (uint16_t *)(scene.commands + command_capacity);
     scene.order = scene.keys + command_capacity;
     scene.scratch = scene.order + command_capacity;
     scene.views = (uint8_t *)(scene.scratch + command_capacity);
     scene.capacity = command_capacity;
+}
+
+/* Only between matches, before allocating any map data behind the arrays.
+   Physical VDP1 lists and command submission limits are unchanged. */
+__attribute__((cold)) HcStatus hc_saturn_scene_resize_idle(size_t bytes, uint32_t command_capacity)
+{
+    size_t needed = hc_saturn_scene_workspace(command_capacity);
+    if (!needed || bytes < needed) return HC_INVALID_ARGUMENT;
+    if (!scene.enabled || scene.building || scene.resolving || scene.reserved ||
+        scene.dma_pending || scene.draw_pending || manual_init || scene.fault ||
+        hc_render_published_tag != scene.metrics.completed) return HC_NOT_READY;
+    if (scene.capacity != command_capacity) {
+        hc_saturn_scene_abort();
+        scene_arrays(scene.commands,command_capacity);
+    }
+    return HC_OK;
+}
+
+__attribute__((cold)) HcStatus hc_saturn_scene_enable(void *arena, size_t bytes, uint32_t command_capacity)
+{
+    size_t needed = hc_saturn_scene_workspace(command_capacity);
+    if (scene.enabled || !arena || ((uintptr_t)arena & 3u) || !needed || bytes < needed)
+        return HC_INVALID_ARGUMENT;
+    scene_arrays(arena,command_capacity);
     scene.batch_limit = LIST_LIMIT;
     scene.enabled = 1;
 
@@ -721,10 +742,51 @@ static uint32_t depth_boundary(const uint16_t *order, uint32_t first, uint32_t e
     return first;
 }
 
+#ifdef HC_NEAR32
+#include "relief.h"
+
+/* A ray from the eye inside a convex floor column to a linked surface
+   crosses that floor. Draw these map patches behind all its visible strips.
+   Leave the commands intact if a floor was not emitted for this view. */
+static void order_under_floor(unsigned view, HcSaturnViewCommands range)
+{
+    const uint16_t *ids=NULL;
+    const HcFloorRegion *f=hc_relief_floor(view,&ids);
+    if (!f || scene.resolve!=hc_saturn_patch_bind_batch || !scene.resolve_context) return;
+    const HcSaturnPatchCache *cache=scene.resolve_context;
+    if (cache->proxy<0) return;
+    const uint16_t proxy=__jo_sprite_def[cache->proxy].adr;
+    unsigned limit=0;
+    for (unsigned j=range.first;j<range.end;++j) {
+        const jo_vdp1_command *c=scene.commands+j;
+        if (c->colr!=f->patch || c->srca!=proxy || scene.views[j]!=view ||
+            (c->ctrl&15u)!=JO_VDP1_CMD_DISTORTED_SPRITE) continue;
+        if (scene.keys[j]>=limit) limit=(unsigned)scene.keys[j]+1u;
+    }
+    if (!limit || limit>JO_VDP1_MAX_KEY) return;
+    const unsigned first=ids[0],last=ids[f->count-1u];
+    for (unsigned j=range.first;j<range.end;++j) {
+        const jo_vdp1_command *c=scene.commands+j;
+        if (scene.keys[j]>=limit || c->colr<first || c->colr>last || c->srca!=proxy ||
+            scene.views[j]!=view || (c->ctrl&15u)!=JO_VDP1_CMD_DISTORTED_SPRITE) continue;
+        unsigned low=0,high=f->count;
+        while (low<high) {
+            unsigned mid=(low+high)>>1;
+            if (ids[mid]<c->colr) low=mid+1u;
+            else high=mid;
+        }
+        if (low<f->count && ids[low]==c->colr) scene.keys[j]=(uint16_t)limit;
+    }
+}
+#endif
+
 static HcStatus draw_view(unsigned view, unsigned *paint_index, int right, int bottom, int *first)
 {
     const uint32_t sort_start = hc_render_profile_time();
     const HcSaturnViewCommands range = scene.view_commands[view];
+#ifdef HC_NEAR32
+    order_under_floor(view,range);
+#endif
     const uint16_t *order = hc_saturn_order_view(scene.keys,scene.views,range,view,scene.order,scene.scratch);
     hc_render_profile_add(HC_PROFILE_SORT,sort_start);
     uint32_t start = 0;

@@ -20,6 +20,19 @@ bool hc_saturn_skybox_active(void);
 void hc_saturn_skybox_angles_from_camera(const jo_camera *cam,
                                          uint16_t *yaw_out, int16_t *pitch_out);
 
+/* Snapshot the camera used by the scene being drawn, including sequential views.
+   The VBlank state can still describe the previously displayed scene. */
+void hc_sky_paint_camera(unsigned view, uint16_t yaw, int16_t pitch);
+uint16_t hc_sky_paint_pixel(const jo_vdp1_window *window, int x, int y);
+
+typedef struct {
+    int16_t left, top;
+    uint16_t srca, lut;
+    uint8_t width, height, tex_width, tex_height, flip_x, flip_y;
+} HcSkyGlow;
+
+HcStatus hc_sky_paint_glow(void *context, const jo_vdp1_window *w);
+
 /* Stage VDP2 LSTA0 scroll parameters for atomic VBlank application once VDP1
    publishes scene_tag (scene_tag == 0 applies on the next VBlank). */
 void hc_saturn_skybox_stage(unsigned views, const uint16_t yaws[HC_VIEWS],
